@@ -502,40 +502,115 @@ const chatAsAnthropicBody = `{"type":"message","id":"c1","role":"assistant","mod
 	`"content":[{"type":"text","text":"你好"}],"stop_reason":"end_turn",` +
 	`"stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":5}}`
 
-// TestResponseConversionPinsOutputBytesAndLoss 钉住非流式回译的两件事：
-//
-//  1. 输出字节与黄金样本**逐字节**相同（正文由 AppendCompact 直出，不经 string 中转）；
-//  2. 回译的 Decode/Encode 损失进审计（direction=response），不再被丢弃。
-//
-// 为何要钉：此前结算与回译各解一遍同一份字节，而回译那条路把 `DecodeResult.Loss` 与
-// `EncodeResult.Loss` 直接扔了——响应侧丢了什么在生产上完全不可见。
-func TestResponseConversionPinsOutputBytesAndLoss(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// responseDeliverySpy 记下「审计回调发生时」客户端已收到的字节与 flush 次数。
+type responseDeliverySpy struct {
+	*httptest.ResponseRecorder
+	flushes int
+}
+
+func (s *responseDeliverySpy) Flush() {
+	s.flushes++
+	s.ResponseRecorder.Flush()
+}
+
+// plainResponseWriter 有意不实现 http.Flusher：交付路径不得因此失败或漏审计。
+type plainResponseWriter struct {
+	header http.Header
+	status int
+	body   []byte
+}
+
+func (w *plainResponseWriter) Header() http.Header    { return w.header }
+func (w *plainResponseWriter) WriteHeader(status int) { w.status = status }
+func (w *plainResponseWriter) Write(payload []byte) (int, error) {
+	w.body = append(w.body, payload...)
+	return len(payload), nil
+}
+
+// brokenResponseWriter 模拟「正文写出前客户端已断开」：头与 flush 仍可观察，写正文必失败。
+type brokenResponseWriter struct {
+	header  http.Header
+	status  int
+	flushes int
+}
+
+func (w *brokenResponseWriter) Header() http.Header    { return w.header }
+func (w *brokenResponseWriter) WriteHeader(status int) { w.status = status }
+func (w *brokenResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("客户端已断开")
+}
+func (w *brokenResponseWriter) Flush() { w.flushes++ }
+
+// newChatUpstream 起一个按固定正文作答的 chat 方言上游。
+func newChatUpstream(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, chatNonStreamBody)
+		_, _ = io.WriteString(w, body)
 	}))
-	defer upstream.Close()
+	t.Cleanup(server.Close)
+	return server
+}
 
-	handler := newConversionHandler(t, upstream.URL, convert.ProviderOpenAICompatible, true).(*Handler)
-	var appended []byte
-	appends := 0
-	handler.options.ResponseFix.AppendSpecialSettings = func(_ context.Context, _ int64, entries []byte) error {
-		appends++
-		appended = entries
-		return nil
-	}
-	recorder := httptest.NewRecorder()
+// newNonStreamConversionRequest 是「Anthropic 入站、上游 chat 方言」的非流式请求。
+func newNonStreamConversionRequest() *http.Request {
 	request := httptest.NewRequest(http.MethodPost, "/v1/messages",
 		strings.NewReader(`{"model":"gpt-5.6","max_tokens":16,"messages":[{"role":"user","content":"x"}]}`))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-Api-Key", "fake-client-key")
-	handler.ServeHTTP(recorder, request)
+	return request
+}
 
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，收到 %d（%s）", recorder.Code, recorder.Body.String())
+// assertShortAuditDeadline 钉住审计写入的耗时上界：有截止时间且落在 1s 内。
+func assertShortAuditDeadline(t *testing.T, ctx context.Context) {
+	t.Helper()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Error("落库上下文必须有截止时间")
+		return
 	}
-	if got := recorder.Body.String(); got != chatAsAnthropicBody {
+	if remaining := time.Until(deadline); remaining <= 0 || remaining > time.Second {
+		t.Errorf("落库上下文上界应在 (0, 1s]，实际 %v", remaining)
+	}
+}
+
+// TestResponseConversionPinsOutputBytesAndLoss 钉住非流式回译的三件事：
+//
+//  1. 输出字节与黄金样本**逐字节**相同（正文由 AppendCompact 直出，不经 string 中转）；
+//  2. 回译的 Decode/Encode 损失进审计（direction=response），不再被丢弃；
+//  3. 审计在**交付之后**：回调进来时正文已完整写出并 flush 过，上下文带 1s 上界。
+//
+// 为何要钉：此前结算与回译各解一遍同一份字节，而回译那条路把 `DecodeResult.Loss` 与
+// `EncodeResult.Loss` 直接扔了——响应侧丢了什么在生产上完全不可见。而审计若在首字节前
+// 同步写，一次卡在 DB 上的 UPDATE 就会把整个响应拖在写头之前。
+func TestResponseConversionPinsOutputBytesAndLoss(t *testing.T) {
+	upstream := newChatUpstream(t, chatNonStreamBody)
+	handler := newConversionHandler(t, upstream.URL, convert.ProviderOpenAICompatible, true).(*Handler)
+	var appended []byte
+	appends := 0
+	delivered := &responseDeliverySpy{ResponseRecorder: httptest.NewRecorder()}
+	handler.options.ResponseFix.AppendSpecialSettings = func(ctx context.Context, _ int64, entries []byte) error {
+		appends++
+		appended = entries
+		if got := delivered.Body.String(); got != chatAsAnthropicBody {
+			t.Errorf("审计回调时正文应已完整交付\n got: %s\nwant: %s", got, chatAsAnthropicBody)
+		}
+		if delivered.flushes != 1 {
+			t.Errorf("有损失的非流式响应应在审计前 flush 一次，实际 %d 次", delivered.flushes)
+		}
+		if ctx.Err() != nil {
+			t.Errorf("落库上下文不得沿用已取消的请求上下文：%v", ctx.Err())
+		}
+		assertShortAuditDeadline(t, ctx)
+		return nil
+	}
+	handler.ServeHTTP(delivered, newNonStreamConversionRequest())
+
+	if delivered.Code != http.StatusOK {
+		t.Fatalf("状态码应为 200，收到 %d（%s）", delivered.Code, delivered.Body.String())
+	}
+	if got := delivered.Body.String(); got != chatAsAnthropicBody {
 		t.Fatalf("回译输出必须与黄金样本逐字节相同\n got: %s\nwant: %s", got, chatAsAnthropicBody)
 	}
 	if appends != 1 {
@@ -572,6 +647,186 @@ func TestResponseConversionPinsOutputBytesAndLoss(t *testing.T) {
 		t.Errorf("detail 不得进审计条目：%s", appended)
 	}
 }
+
+// TestResponseConversionLossAuditAfterFailedDelivery 钉住「正文写失败也照写审计且能结束」。
+//
+// 客户端断开时正文写不出去，而这恰是响应侧损失最需要留痕的时候：审计仍在最后一次
+// write/flush 之后追加一次，请求正常结束（不因交付失败重试或挂住）。
+func TestResponseConversionLossAuditAfterFailedDelivery(t *testing.T) {
+	upstream := newChatUpstream(t, chatNonStreamBody)
+	handler := newConversionHandler(t, upstream.URL, convert.ProviderOpenAICompatible, true).(*Handler)
+	appends := 0
+	handler.options.ResponseFix.AppendSpecialSettings = func(context.Context, int64, []byte) error {
+		appends++
+		return nil
+	}
+	writer := &brokenResponseWriter{header: http.Header{}}
+
+	handler.ServeHTTP(writer, newNonStreamConversionRequest())
+
+	if appends != 1 {
+		t.Fatalf("写失败时仍应追加一次响应侧损失，实际 %d 次", appends)
+	}
+	if writer.flushes != 1 {
+		t.Errorf("写失败后仍应在审计前尝试 flush，实际 %d 次", writer.flushes)
+	}
+}
+
+// TestResponseConversionLossAuditWithoutFlusher 钉住「writer 不支持 flush 时照常交付与审计」。
+func TestResponseConversionLossAuditWithoutFlusher(t *testing.T) {
+	upstream := newChatUpstream(t, chatNonStreamBody)
+	handler := newConversionHandler(t, upstream.URL, convert.ProviderOpenAICompatible, true).(*Handler)
+	appends := 0
+	handler.options.ResponseFix.AppendSpecialSettings = func(context.Context, int64, []byte) error {
+		appends++
+		return nil
+	}
+	writer := &plainResponseWriter{header: http.Header{}}
+
+	handler.ServeHTTP(writer, newNonStreamConversionRequest())
+
+	if writer.status != http.StatusOK {
+		t.Fatalf("状态码应为 200，收到 %d", writer.status)
+	}
+	if got := string(writer.body); got != chatAsAnthropicBody {
+		t.Fatalf("不支持 flush 的 writer 仍应收到完整回译正文\n got: %s\nwant: %s", got, chatAsAnthropicBody)
+	}
+	if appends != 1 {
+		t.Fatalf("不支持 flush 的 writer 仍应追加一次响应侧损失，实际 %d 次", appends)
+	}
+}
+
+// TestResponseConversionLossAuditSurvivesCanceledRequest 钉住「客户端已取消也照写审计」。
+func TestResponseConversionLossAuditSurvivesCanceledRequest(t *testing.T) {
+	appends := 0
+	handler := &Handler{
+		options: Options{ResponseFix: ResponseFixWiring{
+			AppendSpecialSettings: func(ctx context.Context, _ int64, _ []byte) error {
+				appends++
+				if ctx.Err() != nil {
+					t.Errorf("落库上下文不得沿用已取消的请求上下文：%v", ctx.Err())
+				}
+				assertShortAuditDeadline(t, ctx)
+				return nil
+			},
+		}},
+		logger: logx.New(nil),
+	}
+	state := requestStateWithRowID(t, 4321)
+	state.Format = convert.FormatClaude
+	delivered := &responseDeliverySpy{ResponseRecorder: httptest.NewRecorder()}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	handler.writeForwardResult(delivered, ctx, &forward.StreamResult{Result: forward.Result{
+		Plan: &forward.Plan{
+			Protocol: convert.ProtocolOpenAIChat,
+			Conversion: &convert.ConversionPlan{
+				ClientProtocol: convert.ProtocolAnthropicMessages,
+				TargetProtocol: convert.ProtocolOpenAIChat,
+			},
+		},
+		StatusCode: http.StatusOK,
+		Headers:    http.Header{"Content-Type": []string{"application/json"}},
+		Body:       []byte(chatNonStreamBody),
+	}}, state)
+
+	if appends != 1 {
+		t.Fatalf("客户端取消时仍应追加一次响应侧损失，实际 %d 次", appends)
+	}
+	if got := delivered.Body.String(); got != chatAsAnthropicBody {
+		t.Fatalf("回译输出必须与黄金样本逐字节相同\n got: %s\nwant: %s", got, chatAsAnthropicBody)
+	}
+}
+
+// TestResponseConversionLossAuditBoundedByShortTimeout 钉住「审计写入慢也拖不住请求」。
+func TestResponseConversionLossAuditBoundedByShortTimeout(t *testing.T) {
+	upstream := newChatUpstream(t, chatNonStreamBody)
+	handler := newConversionHandler(t, upstream.URL, convert.ProviderOpenAICompatible, true).(*Handler)
+	appends := 0
+	handler.options.ResponseFix.AppendSpecialSettings = func(ctx context.Context, _ int64, _ []byte) error {
+		appends++
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	delivered := &responseDeliverySpy{ResponseRecorder: httptest.NewRecorder()}
+	started := time.Now()
+
+	handler.ServeHTTP(delivered, newNonStreamConversionRequest())
+
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("审计写入卡住时必须由 1s 上界截断，实际耗时 %v", elapsed)
+	}
+	if appends != 1 {
+		t.Fatalf("慢写也只该尝试一次，实际 %d 次", appends)
+	}
+	if got := delivered.Body.String(); got != chatAsAnthropicBody {
+		t.Fatalf("审计慢写不得影响已交付正文\n got: %s\nwant: %s", got, chatAsAnthropicBody)
+	}
+}
+
+// TestResponseConversionSkipsFlushWithoutLoss 钉住「无损与原生都不额外 flush、不写审计」。
+//
+// flush 只为「有损失时先把小响应送出去、再等审计」而存在：给无损/原生流量加 flush 会把
+// 压缩包装器从「攒够再压」打成直通，属于本次接缝之外的交付变化。
+func TestResponseConversionSkipsFlushWithoutLoss(t *testing.T) {
+	upstream := newChatUpstream(t, chatCleanNonStreamBody)
+	handler := newConversionHandler(t, upstream.URL, convert.ProviderOpenAICompatible, true).(*Handler)
+	appends := 0
+	handler.options.ResponseFix.AppendSpecialSettings = func(context.Context, int64, []byte) error {
+		appends++
+		return nil
+	}
+	delivered := &responseDeliverySpy{ResponseRecorder: httptest.NewRecorder()}
+
+	handler.ServeHTTP(delivered, newNonStreamConversionRequest())
+
+	if delivered.Body.String() == chatCleanNonStreamBody {
+		t.Fatal("前置不成立：无损样本也必须真的走了跨线回译")
+	}
+	if delivered.flushes != 0 {
+		t.Errorf("无损回译不得额外 flush，实际 %d 次", delivered.flushes)
+	}
+	if appends != 0 {
+		t.Errorf("零损失不得追加审计，实际 %d 次", appends)
+	}
+}
+
+// TestResponseConversionNativeDeliveryDoesNotFlush 钉住原生直通不因本次接缝新增 flush。
+func TestResponseConversionNativeDeliveryDoesNotFlush(t *testing.T) {
+	appends := 0
+	handler := &Handler{
+		options: Options{ResponseFix: ResponseFixWiring{
+			AppendSpecialSettings: func(context.Context, int64, []byte) error {
+				appends++
+				return nil
+			},
+		}},
+		logger: logx.New(nil),
+	}
+	body := []byte(`{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5"}`)
+	delivered := &responseDeliverySpy{ResponseRecorder: httptest.NewRecorder()}
+
+	handler.writeForwardResult(delivered, context.Background(), &forward.StreamResult{Result: forward.Result{
+		Plan:       &forward.Plan{Protocol: convert.ProtocolAnthropicMessages},
+		StatusCode: http.StatusOK,
+		Headers:    http.Header{"Content-Type": []string{"application/json"}},
+		Body:       body,
+	}}, requestStateWithRowID(t, 4321))
+
+	if got := delivered.Body.String(); got != string(body) {
+		t.Fatalf("原生直通应逐字节交付，收到 %s", got)
+	}
+	if delivered.flushes != 0 || appends != 0 {
+		t.Errorf("原生直通不得 flush 或写转换损失审计，实际 flush=%d appends=%d", delivered.flushes, appends)
+	}
+}
+
+// chatCleanNonStreamBody 是 chatNonStreamBody 去掉 logprobs（唯一响应侧损失来源）的样本。
+const chatCleanNonStreamBody = `{"id":"c1","object":"chat.completion","model":"gpt-5.6",` +
+	`"choices":[{"index":0,"message":{"role":"assistant","content":"你好"},` +
+	`"finish_reason":"stop"}],` +
+	`"usage":{"prompt_tokens":3,"completion_tokens":5}}`
 
 // TestResponseConversionReParsesAfterFixerRewrite 钉住「修复器改过字节则重解」。
 //

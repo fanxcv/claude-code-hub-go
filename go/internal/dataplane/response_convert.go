@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
@@ -173,11 +174,20 @@ func mergeResponseLoss(decoded, encoded convert.LossReport) *convert.LossReport 
 	return &convert.LossReport{Entries: entries}
 }
 
+// responseLossAuditTimeout 是响应侧损失审计写入的上限（流式与非流式共用同一个口径）。
+//
+// WithoutCancel 只脱开取消、不脱开截止时间：客户端中断恰好是响应侧损失最常发生的场景，
+// 但一次卡在连接池/DB 上的 UPDATE 不能无限占住交付的收尾路径。有界是必须的。
+const responseLossAuditTimeout = time.Second
+
 // recordResponseConversionLoss 写响应侧回译的损失审计（只在真有损失时）。
 //
 // 与请求侧那条同名条目（specialsettings.ConversionLossEntry）靠 direction 区分：请求侧记
 // 「发出去的正文丢了什么」，本条记「回来的正文丢了什么」；同一个请求两段都可能丢东西，
 // 故两条并存、互不覆盖。detail 一律不进条目（聚合口径见 ConversionLossEntry）。
+//
+// 时点由调用方保证在交付之后（非流式：最后一字节写出/flush 之后；流式：流结束），
+// 故这里只负责「怎么写」：脱取消后套 1s 上界，慢写拖不住请求。
 func (h *Handler) recordResponseConversionLoss(
 	ctx context.Context,
 	state *RequestState,
@@ -189,7 +199,9 @@ func (h *Handler) recordResponseConversionLoss(
 		return
 	}
 	entry["direction"] = "response"
-	h.appendResponseAudit(ctx, state, entry)
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), responseLossAuditTimeout)
+	defer cancel()
+	h.appendResponseAudit(auditCtx, state, entry)
 }
 
 // newStreamPipe 建逐帧回译管道；本层缺任一端编解码器时不转换（不猜、不降级）。

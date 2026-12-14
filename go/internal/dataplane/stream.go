@@ -31,12 +31,6 @@ const pumpChunkBytes = forward.DefaultPumpChunkBytes
 // 超过上限的部分交给 settlementTracker：退出序列在关依赖之前会再等一次（有界）。
 const settleBarrierTimeout = 5 * time.Second
 
-// streamLossAuditTimeout 是流式损失审计写入的上限。
-//
-// WithoutCancel 只脱开取消、不脱开截止时间：请求没有 deadline 时，一次卡在连接池/DB 上的
-// UPDATE 会无限占住泵的收尾路径（handler 返回被拖住）。有界是必须的。
-const streamLossAuditTimeout = time.Second
-
 // pumpStream 把已提交的流交付给客户端。
 func (h *Handler) pumpStream(
 	writer http.ResponseWriter,
@@ -216,8 +210,8 @@ func (h *Handler) pumpStream(
 
 // recordStreamConversionLoss 把本流的响应侧转换损失追加一次（零损失不追加）。
 //
-// 脱开请求上下文的取消：客户端中断恰是流式损失最常发生的场景，而取消的 ctx 会让那次
-// UPDATE 直接失败——流都断了才更需要留下「丢了什么」。
+// 脱开请求上下文取消与写入上界由 recordResponseConversionLoss 统一给：客户端中断恰是
+// 流式损失最常发生的场景，而那一次 UPDATE 必须照写、且不得无限占住泵的收尾路径。
 func (h *Handler) recordStreamConversionLoss(
 	ctx context.Context,
 	state *RequestState,
@@ -231,9 +225,7 @@ func (h *Handler) recordStreamConversionLoss(
 	if loss == nil {
 		return
 	}
-	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), streamLossAuditTimeout)
-	defer cancel()
-	h.recordResponseConversionLoss(auditCtx, state, plan, loss)
+	h.recordResponseConversionLoss(ctx, state, plan, loss)
 }
 
 // hasStreamContentType 判定交付头是否已是流形态：SSE 与 NDJSON 都不再改写。

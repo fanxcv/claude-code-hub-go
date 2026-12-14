@@ -92,6 +92,7 @@ func (h *Handler) writeForwardResult(
 		)
 	}
 	converted := false
+	var loss *convert.LossReport
 	switch {
 	case state == nil:
 	case !isSuccessStatus(result.StatusCode):
@@ -103,15 +104,10 @@ func (h *Handler) writeForwardResult(
 		// 只在真实回译时才碰解析：原生直通不建转换器，不为此解第二遍。
 		if conversion != nil {
 			// 复用结算那一份解析（同一请求只解一次）；修复器改过字节时 nonStreamParseFor 会重解。
-			var loss *convert.LossReport
 			body, converted, loss = conversion.applyNonStream(
 				body, state.nonStreamParseFor(result.Plan, body))
 			// 解析结果只服务本次交付：消费后立即解除引用，不让整棵响应树随请求状态驻留。
 			state.nonStream = nil
-			if converted {
-				// 响应侧的 Decode/Encode 损失：与请求侧同源、不同方向，走终态之后的追加接缝。
-				h.recordResponseConversionLoss(ctx, state, result.Plan.Conversion, loss)
-			}
 		}
 	}
 	copyUpstreamHeaders(writer.Header(), result.Headers)
@@ -136,6 +132,18 @@ func (h *Handler) writeForwardResult(
 		if _, err := writer.Write(body); err != nil {
 			h.logger.Debug("dataplane.body_write_failed", map[string]any{"error": err.Error()})
 		}
+	}
+	if converted {
+		// 响应侧的 Decode/Encode 损失：与请求侧同源、不同方向，走终态之后的追加接缝。
+		// 只在真有损失时先把已写完的小响应推给客户端：审计那次 UPDATE 慢到 1s 上界时，
+		// 不 flush 的话小响应会压在 net/http 的缓冲区里陪它一起等（无损与原生不碰 flush）。
+		if loss != nil && len(loss.Entries) > 0 {
+			if err := http.NewResponseController(writer).Flush(); err != nil {
+				h.logger.Debug("dataplane.response_flush_failed", map[string]any{"error": err.Error()})
+			}
+		}
+		// 写失败/取消也照写：审计在最后一次 write/flush 之后、handler 返回之前。
+		h.recordResponseConversionLoss(ctx, state, result.Plan.Conversion, loss)
 	}
 }
 
