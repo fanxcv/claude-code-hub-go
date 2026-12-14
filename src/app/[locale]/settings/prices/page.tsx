@@ -1,28 +1,27 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "next/navigation";
 import { useTranslations } from "next-intl";
+import { useEffect } from "react";
 import { Section } from "@/components/section";
 import { QueryErrorState } from "@/components/ui/query-error-state";
 import { UiSessionGate } from "@/components/ui-session-gate";
-import { getModelPrices } from "@/lib/api-client/v1/actions/model-prices";
-import { apiClient } from "@/lib/api-client/v1/client";
-import type { ModelPrice, ModelPriceSource } from "@/types/model-price";
+import { getModelPricesPaginated, getPriceVendors } from "@/lib/api-client/v1/actions/model-prices";
+import type { ModelPriceSource } from "@/types/model-price";
 import { SettingsPageHeader } from "../_components/settings-page-header";
 import { ModelPriceDrawer } from "./_components/model-price-drawer";
-import { PriceList } from "./_components/price-list";
+import { DEFAULT_PRICE_PAGE_SIZE, PriceList } from "./_components/price-list";
 import { PricesSkeleton } from "./_components/prices-skeleton";
 import { SyncLiteLLMButton } from "./_components/sync-litellm-button";
 import { UploadPriceDialog } from "./_components/upload-price-dialog";
 
 /**
- * 价格表页。改造前服务端读 `searchParams` 并取分页数据；现在分页参数改由
- * `useSearchParams()` 读取（静态导出下无 `searchParams` prop），数据经 api-client 拉取。
+ * 价格表页。分页/搜索/source/vendor 的唯一真源是 URL：本页读 query 拉一页，
+ * 列表组件只把交互写回 query，两边不各存一份。
  *
- * 分页端点不经 `actions/model-prices` 的 `getModelPricesPaginated` 封装：那条封装的
- * `toQuery` 不透传 `vendor`，会静默丢掉 vendor 过滤；这里直接走同一个 api-client 与端点，
- * 参数集合与原服务端调用逐个对齐（page/pageSize/search/source/vendor）。
+ * 取数失败就是失败：不再退回全量列表——那会把「第 3 页取不到」悄悄变成
+ * 「整表都显示出来」，既看不出错了，也随表变大越拉越慢。
  */
 export default function SettingsPricesPage() {
   const t = useTranslations("settings");
@@ -39,22 +38,15 @@ export default function SettingsPricesPage() {
   );
 }
 
-interface PaginatedPriceResponse {
-  items?: ModelPrice[];
-  total?: number;
-  page?: number;
-  pageSize?: number;
-}
-
 function SettingsPricesContent() {
   const t = useTranslations("settings");
   const tErrors = useTranslations("settings.errors");
   const searchParams = useSearchParams();
+  const queryClient = useQueryClient();
 
-  // 解析分页参数（口径与原服务端页一致）
   const requestedPage = parseInt(searchParams.get("page") || "1", 10);
   const requestedPageSize = parseInt(
-    searchParams.get("pageSize") || searchParams.get("size") || "50",
+    searchParams.get("pageSize") || searchParams.get("size") || String(DEFAULT_PRICE_PAGE_SIZE),
     10
   );
   const search = searchParams.get("search")?.trim() || undefined;
@@ -66,46 +58,30 @@ function SettingsPricesContent() {
   const vendor = searchParams.get("vendor")?.trim() || undefined;
   const isRequired = searchParams.get("required") === "true";
 
-  const pricesQuery = useQuery({
-    queryKey: [
-      "model-prices",
-      "paginated",
-      requestedPage,
-      requestedPageSize,
-      search,
-      source,
-      vendor,
-    ],
-    queryFn: async () => {
-      const query = new URLSearchParams();
-      query.set("page", String(requestedPage));
-      query.set("pageSize", String(requestedPageSize));
-      if (search) query.set("search", search);
-      if (source) query.set("source", source);
-      if (vendor) query.set("vendor", vendor);
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
+  const pageSize =
+    Number.isSafeInteger(requestedPageSize) && requestedPageSize > 0 && requestedPageSize <= 100
+      ? requestedPageSize
+      : DEFAULT_PRICE_PAGE_SIZE;
 
-      try {
-        const body = await apiClient.get<PaginatedPriceResponse>(
-          `/api/v1/model-prices?${query.toString()}`
-        );
-        return {
-          prices: body.items ?? [],
-          total: body.total ?? 0,
-          page: body.page ?? requestedPage,
-          pageSize: body.pageSize ?? requestedPageSize,
-        };
-      } catch {
-        // 与原服务端页同一降级口径：分页取数失败则退回全量列表（此时显示所有数据）。
-        const allPrices = ((await getModelPrices()) ?? []) as ModelPrice[];
-        return {
-          prices: allPrices,
-          total: allPrices.length,
-          page: 1,
-          pageSize: allPrices.length,
-        };
-      }
-    },
+  const vendorsQuery = useQuery({
+    queryKey: ["model-prices", "vendors"],
+    queryFn: getPriceVendors,
   });
+  const pricesQuery = useQuery({
+    queryKey: ["model-prices", "paginated", page, pageSize, search, source, vendor],
+    queryFn: () => getModelPricesPaginated({ page, pageSize, search, source, vendor }),
+    placeholderData: keepPreviousData,
+  });
+
+  // 价格写入（同步/上传/增删改）后统一由这里失效重取，组件不再各自重拉。
+  useEffect(() => {
+    const handlePriceUpdated = () => {
+      void queryClient.invalidateQueries({ queryKey: ["model-prices"] });
+    };
+    window.addEventListener("price-data-updated", handlePriceUpdated);
+    return () => window.removeEventListener("price-data-updated", handlePriceUpdated);
+  }, [queryClient]);
 
   if (pricesQuery.isLoading) return <PricesSkeleton />;
 
@@ -135,13 +111,15 @@ function SettingsPricesContent() {
       }
     >
       <PriceList
-        initialPrices={data.prices}
-        initialTotal={data.total}
-        initialPage={data.page}
-        initialPageSize={data.pageSize}
-        initialSearchTerm={search ?? ""}
-        initialSourceFilter={source ?? ""}
-        initialVendorFilter={vendor ?? ""}
+        prices={data.items}
+        vendors={vendorsQuery.data}
+        total={data.total}
+        page={page}
+        pageSize={pageSize}
+        search={search ?? ""}
+        source={source ?? ""}
+        vendor={vendor ?? ""}
+        isFetching={pricesQuery.isFetching}
       />
     </Section>
   );

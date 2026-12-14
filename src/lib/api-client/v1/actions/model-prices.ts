@@ -1,6 +1,8 @@
+import type { CloudVendorSummary } from "@/lib/price-sync/cpt-convert";
 import type {
   AvailableModelCatalogItem,
   AvailableModelCatalogScope,
+  ModelPrice,
   PriceUpdateResult,
   SyncConflictCheckResult,
 } from "@/types/model-price";
@@ -34,7 +36,17 @@ export function getAvailableModelCatalog(options?: { scope?: AvailableModelCatal
 }
 
 export function getModelPricesPaginated(params?: Record<string, unknown>) {
-  return apiGet(`/api/v1/model-prices${searchParams(toQuery(params))}`);
+  return apiGet<{ items: ModelPrice[]; total: number }>(
+    `/api/v1/model-prices${searchParams(toQuery(params))}`
+  );
+}
+
+export async function getPriceVendors() {
+  const response = await apiGet<{ data: { vendors: CloudVendorSummary[] } }>(
+    "/api/prices/vendors",
+    { cache: "no-store" }
+  );
+  return response.data.vendors;
 }
 
 export function hasPriceTable(): Promise<boolean> {
@@ -83,6 +95,7 @@ function toQuery(params?: Record<string, unknown>) {
     pageSize: asQuery(params?.pageSize),
     search: asQuery(params?.search),
     source: asQuery(params?.source),
+    vendor: asQuery(params?.vendor),
     litellmProvider: asQuery(params?.litellmProvider),
   };
 }

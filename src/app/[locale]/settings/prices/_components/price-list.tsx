@@ -22,7 +22,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useLocale, useTimeZone, useTranslations } from "next-intl";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { ModelVendorIcon } from "@/components/customs/model-vendor-icon";
 import { Badge } from "@/components/ui/badge";
@@ -42,7 +42,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useDebounce } from "@/lib/hooks/use-debounce";
 import type { CloudVendorSummary } from "@/lib/price-sync/cpt-convert";
 import { copyToClipboard } from "@/lib/utils/clipboard";
 import { resolvePricingForModelRecords } from "@/lib/utils/pricing-resolution";
@@ -52,189 +51,109 @@ import { ModelPriceDetailsDialog } from "./model-price-details-dialog";
 import { ModelPriceDrawer } from "./model-price-drawer";
 import { ProviderPricingDialog } from "./provider-pricing-dialog";
 
+/** 分页页宽默认值（与 `settings/prices/page.tsx` 的 URL 解析同口径）。 */
+export const DEFAULT_PRICE_PAGE_SIZE = 50;
+
 interface PriceListProps {
-  initialPrices: ModelPrice[];
-  initialTotal: number;
-  initialPage: number;
-  initialPageSize: number;
-  initialSearchTerm: string;
-  initialSourceFilter: ModelPriceSource | "";
-  initialVendorFilter: string;
+  prices: ModelPrice[];
+  vendors?: CloudVendorSummary[];
+  total: number;
+  page: number;
+  pageSize: number;
+  search: string;
+  source: ModelPriceSource | "";
+  vendor: string;
+  /** 上层查询是否在拉取（翻页/筛选时保留旧行并提示）。 */
+  isFetching: boolean;
 }
 
 // 快捷筛选按钮最多展示的 vendor 数,其余进入下拉
 const QUICK_VENDOR_BUTTON_COUNT = 12;
 
 /**
- * 价格列表组件（支持分页）
+ * 价格列表。分页/搜索/筛选的唯一真源是 URL：组件只负责把交互写成 query，
+ * 数据由 `settings/prices/page.tsx` 的同一个查询按键拉取，不在组件内再存一份。
  */
 export function PriceList({
-  initialPrices,
-  initialTotal,
-  initialPage,
-  initialPageSize,
-  initialSearchTerm,
-  initialSourceFilter,
-  initialVendorFilter,
+  prices,
+  vendors = [],
+  total,
+  page,
+  pageSize,
+  search,
+  source,
+  vendor,
+  isFetching,
 }: PriceListProps) {
   const t = useTranslations("settings.prices");
   const tCommon = useTranslations("common");
   const _locale = useLocale();
   const timeZone = useTimeZone() ?? "UTC";
-  const [searchTerm, setSearchTerm] = useState(initialSearchTerm);
-  const [sourceFilter, setSourceFilter] = useState<ModelPriceSource | "">(initialSourceFilter);
-  const [vendorFilter, setVendorFilter] = useState(initialVendorFilter);
-  const [vendors, setVendors] = useState<CloudVendorSummary[]>([]);
-  const [prices, setPrices] = useState<ModelPrice[]>(initialPrices);
-  const [total, setTotal] = useState(initialTotal);
-  const [page, setPage] = useState(initialPage);
-  const [pageSize, setPageSize] = useState(initialPageSize);
-  const [isLoading, setIsLoading] = useState(false);
-
-  // 使用防抖，避免频繁请求
-  const debouncedSearchTerm = useDebounce(searchTerm, 500);
-  const lastDebouncedSearchTerm = useRef(debouncedSearchTerm);
-  const pendingRefreshPage = useRef<number | null>(null);
+  const [searchTerm, setSearchTerm] = useState(search);
 
   // 计算总页数
   const totalPages = Math.ceil(total / pageSize);
 
-  // 更新 URL 搜索参数
-  const updateURL = useCallback(
-    (
-      newSearchTerm: string,
-      newPage: number,
-      newPageSize: number,
-      newSourceFilter: ModelPriceSource | "",
-      newVendorFilter: string
-    ) => {
-      const url = new URL(window.location.href);
-      if (newSearchTerm) {
-        url.searchParams.set("search", newSearchTerm);
-      } else {
-        url.searchParams.delete("search");
-      }
-      if (newPage > 1) {
-        url.searchParams.set("page", newPage.toString());
-      } else {
-        url.searchParams.delete("page");
-      }
-      if (newPageSize !== 50) {
-        url.searchParams.set("pageSize", newPageSize.toString());
-        url.searchParams.delete("size");
-      } else {
-        url.searchParams.delete("pageSize");
-        url.searchParams.delete("size");
-      }
+  /** 把分页/搜索/筛选写成 URL 参数；其余入口参数（如 required）原样保留。 */
+  const applyQuery = useCallback(
+    (next: {
+      page?: number;
+      pageSize?: number;
+      search?: string;
+      source?: ModelPriceSource | "";
+      vendor?: string;
+    }) => {
+      const params = new URLSearchParams(window.location.search);
+      const setOrDelete = (key: string, value: string) => {
+        if (value) params.set(key, value);
+        else params.delete(key);
+      };
 
-      if (newSourceFilter) {
-        url.searchParams.set("source", newSourceFilter);
-      } else {
-        url.searchParams.delete("source");
-      }
+      setOrDelete("search", (next.search ?? search).trim());
+      setOrDelete("source", next.source ?? source);
+      setOrDelete("vendor", next.vendor ?? vendor);
 
-      if (newVendorFilter) {
-        url.searchParams.set("vendor", newVendorFilter);
-      } else {
-        url.searchParams.delete("vendor");
-      }
-      url.searchParams.delete("litellmProvider");
-      window.history.replaceState({}, "", url.toString());
+      const nextPage = next.page ?? page;
+      const nextPageSize = next.pageSize ?? pageSize;
+      setOrDelete("page", nextPage > 1 ? String(nextPage) : "");
+      setOrDelete("pageSize", nextPageSize !== DEFAULT_PRICE_PAGE_SIZE ? String(nextPageSize) : "");
+      params.delete("size");
+      params.delete("litellmProvider");
+
+      const query = params.toString();
+      const { pathname, hash } = window.location;
+      window.history.replaceState(null, "", pathname + (query ? `?${query}` : "") + hash);
     },
-    []
+    [page, pageSize, search, source, vendor]
   );
 
-  // 获取价格数据
-  const fetchPrices = useCallback(
-    async (
-      newPage: number,
-      newPageSize: number,
-      newSearchTerm: string,
-      newSourceFilter: ModelPriceSource | "",
-      newVendorFilter: string
-    ) => {
-      setIsLoading(true);
-      try {
-        const url = new URL("/api/prices", window.location.origin);
-        url.searchParams.set("page", newPage.toString());
-        url.searchParams.set("pageSize", newPageSize.toString());
-        url.searchParams.set("search", newSearchTerm);
-
-        if (newSourceFilter) {
-          url.searchParams.set("source", newSourceFilter);
-        }
-        if (newVendorFilter) {
-          url.searchParams.set("vendor", newVendorFilter);
-        }
-
-        const response = await fetch(url.toString());
-        const result = await response.json();
-
-        if (result.ok) {
-          setPrices(result.data.data);
-          setTotal(result.data.total);
-          setPage(result.data.page);
-          setPageSize(result.data.pageSize);
-        }
-      } catch (error) {
-        console.error("获取价格数据失败:", error);
-      } finally {
-        setIsLoading(false);
-      }
-    },
-    []
-  );
-
-  // 监听价格数据变化事件（由其他组件触发）
+  // URL 里的搜索词变了（返回/前进、清除筛选）时同步输入框
   useEffect(() => {
-    const handlePriceUpdate = () => {
-      const forcedPage = pendingRefreshPage.current;
-      if (typeof forcedPage === "number") {
-        pendingRefreshPage.current = null;
-        fetchPrices(forcedPage, pageSize, debouncedSearchTerm, sourceFilter, vendorFilter);
-        return;
-      }
+    setSearchTerm(search);
+  }, [search]);
 
-      fetchPrices(page, pageSize, debouncedSearchTerm, sourceFilter, vendorFilter);
-    };
-
-    window.addEventListener("price-data-updated", handlePriceUpdate);
-    return () => window.removeEventListener("price-data-updated", handlePriceUpdate);
-  }, [page, pageSize, debouncedSearchTerm, fetchPrices, sourceFilter, vendorFilter]);
-
-  // 当防抖后的搜索词变化时，触发搜索（重置到第一页）
+  // 防抖后的搜索词与 URL 不一致才写入（避免与上面回填互相触发）
   useEffect(() => {
-    if (debouncedSearchTerm === lastDebouncedSearchTerm.current) {
-      return;
-    }
-    lastDebouncedSearchTerm.current = debouncedSearchTerm;
+    if (searchTerm.trim() === search) return;
+    const timer = setTimeout(() => applyQuery({ search: searchTerm, page: 1 }), 500);
+    return () => clearTimeout(timer);
+  }, [applyQuery, searchTerm, search]);
 
-    const newPage = 1; // 搜索时重置到第一页
-    setPage(newPage);
-    updateURL(debouncedSearchTerm, newPage, pageSize, sourceFilter, vendorFilter);
-    fetchPrices(newPage, pageSize, debouncedSearchTerm, sourceFilter, vendorFilter);
-  }, [debouncedSearchTerm, fetchPrices, vendorFilter, pageSize, sourceFilter, updateURL]);
-
-  // 搜索输入处理（只更新状态，不触发请求）
+  // 搜索输入处理（只更新输入框，防抖后再写 URL）
   const handleSearchChange = (value: string) => {
     setSearchTerm(value);
   };
 
   // 页面大小变化处理
   const handlePageSizeChange = (newPageSize: number) => {
-    const newPage = Math.max(1, Math.min(page, Math.ceil(total / newPageSize)));
-    setPageSize(newPageSize);
-    setPage(newPage);
-    updateURL(debouncedSearchTerm, newPage, newPageSize, sourceFilter, vendorFilter);
-    fetchPrices(newPage, newPageSize, debouncedSearchTerm, sourceFilter, vendorFilter);
+    const lastPage = Math.max(1, Math.ceil(total / newPageSize));
+    applyQuery({ pageSize: newPageSize, page: Math.min(page, lastPage) });
   };
 
   // 页面跳转处理
   const handlePageChange = (newPage: number) => {
     if (newPage < 1 || newPage > totalPages) return;
-    setPage(newPage);
-    updateURL(debouncedSearchTerm, newPage, pageSize, sourceFilter, vendorFilter);
-    fetchPrices(newPage, pageSize, debouncedSearchTerm, sourceFilter, vendorFilter);
+    applyQuery({ page: newPage });
   };
 
   // 移除客户端过滤逻辑（现在由后端处理）
@@ -329,39 +248,14 @@ export function PriceList({
 
   const applyFilters = useCallback(
     (next: { source: ModelPriceSource | ""; vendor: string }) => {
-      setSourceFilter(next.source);
-      setVendorFilter(next.vendor);
-
-      const newPage = 1;
-      setPage(newPage);
-      updateURL(debouncedSearchTerm, newPage, pageSize, next.source, next.vendor);
-      fetchPrices(newPage, pageSize, debouncedSearchTerm, next.source, next.vendor);
+      applyQuery({ ...next, search: searchTerm, page: 1 });
     },
-    [debouncedSearchTerm, fetchPrices, pageSize, updateURL]
+    [applyQuery, searchTerm]
   );
-
-  // 云端 vendor 汇总(筛选按钮数据源);同步/上传后随 price-data-updated 事件刷新
-  const loadVendors = useCallback(async () => {
-    try {
-      const response = await fetch("/api/prices/vendors", { cache: "no-store" });
-      const payload = await response.json();
-      if (payload?.ok && Array.isArray(payload.data?.vendors)) {
-        setVendors(payload.data.vendors as CloudVendorSummary[]);
-      }
-    } catch (error) {
-      console.error("获取云端 vendor 列表失败:", error);
-    }
-  }, []);
-
-  useEffect(() => {
-    loadVendors();
-    window.addEventListener("price-data-updated", loadVendors);
-    return () => window.removeEventListener("price-data-updated", loadVendors);
-  }, [loadVendors]);
 
   const quickVendors = vendors.slice(0, QUICK_VENDOR_BUTTON_COUNT);
   const moreVendors = vendors.slice(QUICK_VENDOR_BUTTON_COUNT);
-  const activeVendorInMore = moreVendors.some((item) => item.vendor === vendorFilter);
+  const activeVendorInMore = moreVendors.some((item) => item.vendor === vendor);
 
   return (
     <div className="space-y-4">
@@ -369,7 +263,7 @@ export function PriceList({
       <div className="flex flex-wrap items-center gap-2">
         <Button
           type="button"
-          variant={!sourceFilter && !vendorFilter ? "default" : "outline"}
+          variant={!source && !vendor ? "default" : "outline"}
           size="sm"
           onClick={() => applyFilters({ source: "", vendor: "" })}
         >
@@ -378,11 +272,11 @@ export function PriceList({
 
         <Button
           type="button"
-          variant={sourceFilter === "manual" ? "default" : "outline"}
+          variant={source === "manual" ? "default" : "outline"}
           size="sm"
           onClick={() =>
             applyFilters({
-              source: sourceFilter === "manual" ? "" : "manual",
+              source: source === "manual" ? "" : "manual",
               vendor: "",
             })
           }
@@ -395,12 +289,12 @@ export function PriceList({
           <Button
             key={item.vendor}
             type="button"
-            variant={vendorFilter === item.vendor ? "default" : "outline"}
+            variant={vendor === item.vendor ? "default" : "outline"}
             size="sm"
             onClick={() =>
               applyFilters({
                 source: "",
-                vendor: vendorFilter === item.vendor ? "" : item.vendor,
+                vendor: vendor === item.vendor ? "" : item.vendor,
               })
             }
           >
@@ -417,7 +311,7 @@ export function PriceList({
 
         {moreVendors.length > 0 ? (
           <Select
-            value={activeVendorInMore ? vendorFilter : ""}
+            value={activeVendorInMore ? vendor : ""}
             onValueChange={(value) =>
               applyFilters({ source: "", vendor: value === "__none__" ? "" : value })
             }
@@ -476,7 +370,6 @@ export function PriceList({
               <SelectItem value="20">20</SelectItem>
               <SelectItem value="50">50</SelectItem>
               <SelectItem value="100">100</SelectItem>
-              <SelectItem value="200">200</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -511,7 +404,7 @@ export function PriceList({
             </tr>
           </thead>
           <tbody>
-            {isLoading ? (
+            {isFetching ? (
               <tr>
                 <td colSpan={7} className="text-center py-8">
                   <div className="flex items-center justify-center gap-2 text-muted-foreground">
@@ -780,19 +673,9 @@ export function PriceList({
                           <DeleteModelDialog
                             modelName={price.modelName}
                             onSuccess={() => {
+                              // 删掉本页最后一行时退一页（同一 URL 真源，刷新由上层查询负责）
                               const willBeEmpty = filteredPrices.length <= 1 && page > 1;
-                              const targetPage = willBeEmpty ? page - 1 : page;
-                              if (targetPage !== page) {
-                                pendingRefreshPage.current = targetPage;
-                                setPage(targetPage);
-                                updateURL(
-                                  debouncedSearchTerm,
-                                  targetPage,
-                                  pageSize,
-                                  sourceFilter,
-                                  vendorFilter
-                                );
-                              }
+                              if (willBeEmpty) applyQuery({ page: page - 1 });
                             }}
                             trigger={
                               <DropdownMenuItem
@@ -849,7 +732,7 @@ export function PriceList({
               variant="outline"
               size="sm"
               onClick={() => handlePageChange(page - 1)}
-              disabled={page <= 1 || isLoading}
+              disabled={page <= 1 || isFetching}
             >
               <ChevronLeft className="h-4 w-4" />
               {t("pagination.previous")}
@@ -875,7 +758,7 @@ export function PriceList({
                     variant={page === pageNum ? "default" : "outline"}
                     size="sm"
                     onClick={() => handlePageChange(pageNum)}
-                    disabled={isLoading}
+                    disabled={isFetching}
                     className="w-8 h-8"
                   >
                     {pageNum}
@@ -888,7 +771,7 @@ export function PriceList({
               variant="outline"
               size="sm"
               onClick={() => handlePageChange(page + 1)}
-              disabled={page >= totalPages || isLoading}
+              disabled={page >= totalPages || isFetching}
             >
               {t("pagination.next")}
               <ChevronRight className="h-4 w-4" />

@@ -52,13 +52,14 @@ describe("PriceList: formatPrice 应正确处理 0", () => {
     const { unmount } = render(
       <NextIntlClientProvider locale="en" messages={messages}>
         <PriceList
-          initialPrices={prices}
-          initialTotal={prices.length}
-          initialPage={1}
-          initialPageSize={50}
-          initialSearchTerm=""
-          initialSourceFilter=""
-          initialLitellmProviderFilter=""
+          isFetching={false}
+          prices={prices}
+          total={prices.length}
+          page={1}
+          pageSize={50}
+          search=""
+          source=""
+          vendor=""
         />
       </NextIntlClientProvider>
     );

@@ -74,6 +74,7 @@
     "noMatch": "未找到匹配的模型",
     "noConflicts": "无冲突项",
     "applyOverwrite": "应用覆盖",
+    "skipAll": "保留全部手动价格并继续同步",
     "applying": "应用中..."
   },
   "table": {

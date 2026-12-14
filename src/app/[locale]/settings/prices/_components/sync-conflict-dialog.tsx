@@ -2,7 +2,7 @@
 
 import { AlertTriangle, ChevronLeft, ChevronRight, Eye, Search } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -195,6 +195,14 @@ export function SyncConflictDialog({
   const [searchTerm, setSearchTerm] = useState("");
   const [page, setPage] = useState(1);
 
+  // 每次打开都清空勾选：上一轮的选中项不能默默带到下一轮，变成“没勾也覆盖”。
+  useEffect(() => {
+    if (!open) return;
+    setSelectedModels(new Set());
+    setSearchTerm("");
+    setPage(1);
+  }, [open]);
+
   // 过滤冲突列表
   const filteredConflicts = useMemo(() => {
     if (!searchTerm.trim()) return conflicts;
@@ -235,12 +243,13 @@ export function SyncConflictDialog({
   };
 
   const handleConfirm = () => {
+    if (selectedModels.size === 0) return;
     onConfirm(Array.from(selectedModels));
   };
 
+  // 关闭弹窗只是关闭：不同步、不覆盖。
   const handleCancel = () => {
-    // 取消时不覆盖任何手动模型
-    onConfirm([]);
+    onOpenChange(false);
   };
 
   // 搜索时重置页码
@@ -381,8 +390,11 @@ export function SyncConflictDialog({
           <Button variant="outline" onClick={handleCancel} disabled={isLoading}>
             {tCommon("cancel")}
           </Button>
-          <Button onClick={handleConfirm} disabled={isLoading}>
-            {isLoading ? t("applying") : t("applyOverwrite")}
+          <Button variant="ghost" onClick={() => onConfirm([])} disabled={isLoading}>
+            {t("skipAll")}
+          </Button>
+          <Button onClick={handleConfirm} disabled={isLoading || selectedModels.size === 0}>
+            {isLoading ? t("applying") : `${t("applyOverwrite")} (${selectedModels.size})`}
           </Button>
         </DialogFooter>
       </DialogContent>

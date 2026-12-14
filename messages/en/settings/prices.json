@@ -74,6 +74,7 @@
     "noMatch": "No matching models found",
     "noConflicts": "No conflicts",
     "applyOverwrite": "Apply Overwrite",
+    "skipAll": "Keep all manual prices and sync anyway",
     "applying": "Applying..."
   },
   "table": {

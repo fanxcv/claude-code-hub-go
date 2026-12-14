@@ -10,28 +10,29 @@ import {
   checkLiteLLMSyncConflicts,
   syncLiteLLMPrices,
 } from "@/lib/api-client/v1/actions/model-prices";
+import { useSubmitLock } from "@/lib/hooks/use-submit-lock";
 import type { SyncConflict } from "@/types/model-price";
 import { SyncConflictDialog } from "./sync-conflict-dialog";
 
+type SyncPhase = "idle" | "checking" | "syncing";
+
 /**
- * 云端价格表同步按钮组件
+ * 云端价格表同步按钮。
+ *
+ * 冲突检查与同步共用一把在途锁：连点、或在同步进行中确认冲突弹窗，都只会发一次请求。
+ * 结果口径：只要有模型失败就只报「部分失败」（已写入数量放在描述里），不另发成功提示。
  */
 export function SyncLiteLLMButton() {
   const t = useTranslations("settings");
   const router = useRouter();
-  const [syncing, setSyncing] = useState(false);
-  const [checking, setChecking] = useState(false);
+  const { pending, run } = useSubmitLock();
+  const [phase, setPhase] = useState<SyncPhase>("idle");
 
-  // 冲突弹窗状态
   const [conflictDialogOpen, setConflictDialogOpen] = useState(false);
   const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
 
-  /**
-   * 执行同步（可选覆盖列表）
-   */
   const doSync = async (overwriteManual?: string[]) => {
-    setSyncing(true);
-
+    setPhase("syncing");
     try {
       const response = await syncLiteLLMPrices(overwriteManual);
 
@@ -47,99 +48,81 @@ export function SyncLiteLLMButton() {
       }
 
       const { added, updated, unchanged, failed, skippedConflicts } = response.data;
+      const summary = t("prices.sync.successWithChanges", {
+        added: added.length,
+        updated: updated.length,
+        unchanged: unchanged.length,
+      });
 
-      // 优先显示失败信息（更明显）
       if (failed.length > 0) {
-        toast.error(
-          t("prices.sync.partialFailure", { failed: failed.length }) +
-            (failed.length <= 5
-              ? `\n${t("prices.sync.failedModels", { models: failed.join(", ") })}`
-              : ""),
-          {
-            duration: 5000, // 失败消息显示更长时间
-          }
-        );
-      }
-
-      // 显示成功信息
-      if (added.length > 0 || updated.length > 0) {
-        let message = t("prices.sync.successWithChanges", {
-          added: added.length,
-          updated: updated.length,
-          unchanged: unchanged.length,
+        // 失败优先且唯一：不再同时弹「同步成功」，避免把部分失败说成全部成功。
+        toast.error(t("prices.sync.partialFailure", { failed: failed.length }), {
+          description:
+            failed.length <= 5
+              ? `${summary}\n${t("prices.sync.failedModels", { models: failed.join(", ") })}`
+              : summary,
+          duration: 5000,
         });
-        // 如果有跳过的冲突，追加提示
-        if (skippedConflicts && skippedConflicts.length > 0) {
-          message += ` (${t("prices.sync.skippedConflicts", { count: skippedConflicts.length })})`;
-        }
-        toast.success(message);
+      } else if (added.length > 0 || updated.length > 0) {
+        const skipped = skippedConflicts?.length
+          ? ` (${t("prices.sync.skippedConflicts", { count: skippedConflicts.length })})`
+          : "";
+        toast.success(`${summary}${skipped}`);
       } else if (unchanged.length > 0) {
         toast.info(t("prices.sync.successNoChanges", { unchanged: unchanged.length }));
-      } else if (failed.length === 0) {
+      } else {
         toast.warning(t("prices.sync.noModels"));
       }
 
-      // 刷新页面数据
       router.refresh();
       window.dispatchEvent(new Event("price-data-updated"));
     } catch (error) {
       console.error("云端价格表同步失败:", error);
       toast.error(t("prices.sync.failed"));
     } finally {
-      setSyncing(false);
+      setPhase("idle");
     }
   };
 
-  /**
-   * 处理同步按钮点击 - 先检查冲突
-   */
-  const handleSync = async () => {
-    setChecking(true);
+  const handleSync = () =>
+    run(async () => {
+      setPhase("checking");
+      try {
+        const checkResult = await checkLiteLLMSyncConflicts();
 
-    try {
-      // 先检查是否有冲突
-      const checkResult = await checkLiteLLMSyncConflicts();
+        if (!checkResult.ok) {
+          console.error("云端价格表冲突检查失败:", checkResult.error);
+          toast.error(t("prices.sync.failed"));
+          return;
+        }
 
-      if (!checkResult.ok) {
-        console.error("云端价格表冲突检查失败:", checkResult.error);
-        toast.error(t("prices.sync.failed"));
-        return;
-      }
+        if (checkResult.data?.hasConflicts && checkResult.data.conflicts.length > 0) {
+          setConflicts(checkResult.data.conflicts);
+          setConflictDialogOpen(true);
+          return;
+        }
 
-      if (checkResult.data?.hasConflicts && checkResult.data.conflicts.length > 0) {
-        // 有冲突，显示弹窗
-        setConflicts(checkResult.data.conflicts);
-        setConflictDialogOpen(true);
-      } else {
-        // 无冲突，直接同步
         await doSync();
+      } catch (error) {
+        console.error("云端价格表冲突检查失败:", error);
+        toast.error(t("prices.sync.failed"));
+      } finally {
+        setPhase("idle");
       }
-    } catch (error) {
-      console.error("云端价格表冲突检查失败:", error);
-      toast.error(t("prices.sync.failed"));
-    } finally {
-      setChecking(false);
-    }
-  };
+    });
 
-  /**
-   * 处理冲突弹窗确认
-   */
-  const handleConflictConfirm = async (selectedModels: string[]) => {
+  const handleConflictConfirm = (selectedModels: string[]) => {
     setConflictDialogOpen(false);
-    // 执行同步，传入要覆盖的模型列表
-    await doSync(selectedModels);
+    void run(() => doSync(selectedModels));
   };
-
-  const isLoading = syncing || checking;
 
   return (
     <>
-      <Button variant="outline" size="sm" onClick={handleSync} disabled={isLoading}>
-        <RefreshCw className={`h-4 w-4 mr-2 ${isLoading ? "animate-spin" : ""}`} />
-        {checking
+      <Button variant="outline" size="sm" onClick={handleSync} disabled={pending}>
+        <RefreshCw className={`h-4 w-4 mr-2 ${pending ? "animate-spin" : ""}`} />
+        {phase === "checking"
           ? t("prices.sync.checking")
-          : syncing
+          : phase === "syncing"
             ? t("prices.sync.syncing")
             : t("prices.sync.button")}
       </Button>
@@ -149,7 +132,7 @@ export function SyncLiteLLMButton() {
         onOpenChange={setConflictDialogOpen}
         conflicts={conflicts}
         onConfirm={handleConflictConfirm}
-        isLoading={syncing}
+        isLoading={phase === "syncing"}
       />
     </>
   );
