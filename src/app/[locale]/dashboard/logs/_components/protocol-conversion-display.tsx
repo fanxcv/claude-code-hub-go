@@ -71,7 +71,7 @@ export function ProtocolConversionDisplay({
     return successBadge;
   }
 
-  // 有损失时纵向排两枚徽章：该列宽度仅 84px，横排会溢出到隔壁列。
+  // 有损失时纵向排两枚徽章：该列默认 min-w-[64px]，筛「有转换损失」时 96px，横排会溢出到隔壁列。
   return (
     <span className="inline-flex flex-col items-start gap-0.5">
       {successBadge}
@@ -209,7 +209,7 @@ function ProtocolConversionTierOnlyBadge({
           >
             <Badge
               variant="outline"
-              className="w-fit gap-0 border-dashed bg-muted/40 px-1 text-[10px] leading-tight font-normal text-muted-foreground dark:border-muted-foreground/40"
+              className="w-fit gap-0 border-dashed bg-muted/40 px-0 text-[10px] leading-tight font-mono font-normal text-muted-foreground dark:border-muted-foreground/40"
             >
               {t(`lossTierOnly.${tier}`)}
               <span className="text-muted-foreground/70">·{t(`lossDirectionShort.${scope}`)}</span>

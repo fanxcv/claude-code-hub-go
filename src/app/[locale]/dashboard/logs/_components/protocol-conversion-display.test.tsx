@@ -404,7 +404,7 @@ describe("ProtocolConversionDisplay 筛「有转换损失」时的档位提示",
     expect(html).not.toContain('data-slot="protocol-conversion-tier-only"');
   });
 
-  test("档位提示排在已转换徽章之下，且徽章不换行（该列宽 84px）", () => {
+  test("档位提示排在已转换徽章之下，且徽章等宽 10px 不换行、内边距不挤压文案", () => {
     const html = renderLoss([converted, degradeOnly], "loss");
     const container = document.createElement("div");
     container.innerHTML = html;
@@ -434,7 +434,11 @@ describe("ProtocolConversionDisplay 筛「有转换损失」时的档位提示",
     // 紧凑 + 不换行 + 虚线低干扰：宽度不得超过同列的损失徽章。
     expect(badge.className).toContain("whitespace-nowrap");
     expect(badge.className).toContain("text-[10px]");
+    expect(badge.className).toContain("font-mono");
     expect(badge.className).toContain("border-dashed");
     expect(badge.className).toContain("gap-0");
+    // 英文最长组合 Degraded·both 为 13 个等宽字符：96px 列宽去掉 px-1.5 后仅剩 84px，
+    // 去掉徽章内边距避免内容被 overflow-hidden 截断或溢出到 Tokens 列。
+    expect(badge.className).toContain("px-0");
   });
 });

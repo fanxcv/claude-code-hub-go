@@ -533,6 +533,41 @@ describe("virtualized-logs-table protocol conversion", () => {
     expect(html).not.toContain('data-slot="protocol-conversion-tier-only"');
   });
 
+  test("协议转换列宽在表头与行上随「有转换损失」筛选同步切换", () => {
+    const cases: Array<{
+      filters: ComponentProps<typeof VirtualizedLogsTable>["filters"];
+      expected: "min-w-[96px]" | "min-w-[64px]";
+      unexpected: "min-w-[96px]" | "min-w-[64px]";
+    }> = [
+      { filters: {}, expected: "min-w-[64px]", unexpected: "min-w-[96px]" },
+      {
+        filters: { conversionFilter: "failed" },
+        expected: "min-w-[64px]",
+        unexpected: "min-w-[96px]",
+      },
+      {
+        filters: { conversionFilter: "loss" },
+        expected: "min-w-[96px]",
+        unexpected: "min-w-[64px]",
+      },
+    ];
+
+    for (const { filters, expected, unexpected } of cases) {
+      const html = renderWithSettings([...CONVERTED, ...DEGRADE_ONLY], undefined, filters);
+      const container = document.createElement("div");
+      container.innerHTML = html;
+      const header = container.querySelector('[data-slot="protocol-conversion-header"]');
+      const cell = container.querySelector('[data-slot="protocol-conversion-cell"]');
+
+      expect(header, "协议转换列表头").not.toBeNull();
+      expect(cell, "协议转换列行").not.toBeNull();
+      expect(header?.className).toContain(expected);
+      expect(header?.className).not.toContain(unexpected);
+      expect(cell?.className).toContain(expected);
+      expect(cell?.className).not.toContain(unexpected);
+    }
+  });
+
   test("切换筛选后按新筛选重新取数（档位提示随筛选重绘）", () => {
     useInfiniteQuerySpy.mockClear();
     const before = renderWithSettings([...CONVERTED, ...DEGRADE_ONLY]);

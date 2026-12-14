@@ -203,6 +203,8 @@ export function VirtualizedLogsTable({
   const hideProviderColumn = hiddenColumns?.includes("provider") ?? false;
   const hideReasoningEffortColumn = hiddenColumns?.includes("reasoningEffort") ?? false;
   const hideProtocolConversionColumn = hiddenColumns?.includes("protocolConversion") ?? false;
+  const protocolConversionColumnMinWidth =
+    filters.conversionFilter === "loss" ? "min-w-[96px]" : "min-w-[64px]";
   const hideUserColumn = hiddenColumns?.includes("user") ?? false;
   const hideKeyColumn = hiddenColumns?.includes("key") ?? false;
   const hideSessionIdColumn = hiddenColumns?.includes("sessionId") ?? false;
@@ -792,7 +794,8 @@ export function VirtualizedLogsTable({
               )}
               {hideProtocolConversionColumn ? null : (
                 <div
-                  className="flex-[0.6] min-w-[64px] px-1.5 truncate"
+                  data-slot="protocol-conversion-header"
+                  className={cn("flex-[0.6] px-1.5 truncate", protocolConversionColumnMinWidth)}
                   title={t("logs.columns.protocolConversionTooltip")}
                 >
                   {t("logs.columns.protocolConversion")}
@@ -1192,7 +1195,13 @@ export function VirtualizedLogsTable({
 
                     {/* Protocol Conversion */}
                     {hideProtocolConversionColumn ? null : (
-                      <div className="relative z-20 flex-[0.6] min-w-[64px] overflow-visible px-1.5 font-mono text-xs">
+                      <div
+                        data-slot="protocol-conversion-cell"
+                        className={cn(
+                          "relative z-20 flex-[0.6] overflow-visible px-1.5 font-mono text-xs",
+                          protocolConversionColumnMinWidth
+                        )}
+                      >
                         <ProtocolConversionDisplay
                           specialSettings={log.specialSettings}
                           conversionFilter={filters.conversionFilter}
