@@ -354,7 +354,8 @@ func (e *anthropicStreamEncoder) skeletonFor(block *Block) *Value {
 		}
 		return skeleton
 	default:
-		// opaque 块在流式下不适用
+		// opaque 块在流式下不适用：整块丢，记一条。
+		e.ctx.reportDroppedBlock(block)
 		return nil
 	}
 }

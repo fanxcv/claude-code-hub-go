@@ -51,6 +51,13 @@ func (h *Handler) pumpStream(
 			converter = pipe
 		}
 	}
+	if converter != nil {
+		// 流式损失在流结束（含客户端中断）统一追加一次：不按帧写、不存原文；收集器只在本
+		// goroutine 内读写，结算协程不碰它。
+		defer func() {
+			h.recordStreamConversionLoss(request.Context(), state, result.Plan.Conversion, converter)
+		}()
+	}
 	// 回放 owner：建 spool 必须在**第一字节写回客户端之前**，否则首帧之后的字节会永远
 	// 不在缓存里（重放命中时客户端就看到截断的流）。建不成（并发上限/不匹配/开关关）
 	// 由 startStream 自己释放 owner 租约，本层不再重试。
@@ -184,6 +191,24 @@ func (h *Handler) pumpStream(
 			stream.ClientCancel(request.Context().Err())
 			return
 		}
+	}
+}
+
+// recordStreamConversionLoss 把本流的响应侧转换损失追加一次（零损失不追加）。
+//
+// 脱开请求上下文的取消：客户端中断恰是流式损失最常发生的场景，而取消的 ctx 会让那次
+// UPDATE 直接失败——流都断了才更需要留下「丢了什么」。
+func (h *Handler) recordStreamConversionLoss(
+	ctx context.Context,
+	state *RequestState,
+	plan *convert.ConversionPlan,
+	pipe *convert.StreamPipe,
+) {
+	if pipe == nil {
+		return
+	}
+	if loss := pipe.Loss(); loss != nil {
+		h.recordResponseConversionLoss(context.WithoutCancel(ctx), state, plan, loss)
 	}
 }
 

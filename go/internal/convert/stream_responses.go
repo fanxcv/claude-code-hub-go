@@ -1044,7 +1044,8 @@ func (e *responsesStreamEncoder) openBlock(out *[][]byte, chunk Chunk) {
 		}
 	}
 
-	// 其余块（外线 opaque 等）在本线流式下无表示：整块忽略
+	// 其余块（外线 opaque 等）在本线流式下无表示：整块忽略并记一条损失
+	e.ctx.reportDroppedBlock(block)
 	state := &responsesEncoderBlockState{
 		blockIndex:  blockIndex,
 		outputIndex: outputIndex,

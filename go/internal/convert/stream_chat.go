@@ -316,7 +316,8 @@ func chatReconcile(emitted string, text string, declared bool, emittedParts int)
 
 func (d *chatStreamDecoder) emitReasoning(text string, out *[]Chunk) {
 	if d.textStarted {
-		// 文本块已开，推理只能排在其后 → 客户端侧会顺序错乱，放弃该增量并计数
+		// 文本块已开，推理只能排在其后 → 客户端侧会顺序错乱，放弃该增量并记损
+		d.ctx.reportStreamLoss(LossThinkingBlock, "thinking.after_text")
 		return
 	}
 	if d.openBlock == nil || d.openBlock.kind != chatBlockThinking {
@@ -688,7 +689,12 @@ func (e *chatStreamEncoder) startPayloadFrames(block *Block) [][]byte {
 			return nil
 		}
 		return [][]byte{e.frame(NewObject().Set("reasoning_content", NewString(block.Text)))}
+	case BlockToolCall:
+		// 工具起始帧不携带可搬的正文（id/name 已另成帧，参数走增量）。
+		return nil
 	default:
+		// 本线无承载位的块（外线 opaque 等）：整块丢，记一条。
+		e.ctx.reportDroppedBlock(block)
 		return nil
 	}
 }

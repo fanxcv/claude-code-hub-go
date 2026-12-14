@@ -339,14 +339,71 @@ func (e *reasoningSeparatorEncoder) Flush() [][]byte { return e.inner.Flush() }
 type StreamPipe struct {
 	decoder StreamDecoder
 	encoder StreamEncoder
+	// loss 是本流的损失收集点，解码器与编码器共用同一份（经 ConvertCtx 传递）。
+	loss *streamLoss
 	// pending 是跨块残字，恒为 pendingScratch 的切片（自有存储，不别名调用方的读缓冲）。
 	pending []byte
 	// pendingScratch 是 pending 的存储本体：splitCompleteUTF8 最多留下 4 字节残字。
 	pendingScratch [4]byte
 }
 
+// streamLoss 收集一条流里**实际**发生的损失。
+//
+// 三条纪律：
+//   - direction 恒为 response：记的是「回来的正文丢了什么」，与请求侧同名条目靠方向区分；
+//   - action 恒为 dropped：本层只认「整块或整段没交付」这一种事实，改写/降级不在此列；
+//   - 每类只记一次：记的是「这条流丢了这类能力」而不是「丢了多少帧」——按帧追加会让条目随
+//     正文长度膨胀，而审计要的是固定有界的事实（detail 也只留首次的来源）。
+type streamLoss struct {
+	entries []LossEntry
+	seen    map[string]bool
+}
+
+// dropped 记一条丢弃；同一类别在一条流里只留第一条。
+func (s *streamLoss) dropped(capability, detail string) {
+	if s == nil {
+		return
+	}
+	if s.seen == nil {
+		s.seen = map[string]bool{}
+	}
+	if s.seen[capability] {
+		return
+	}
+	s.seen[capability] = true
+	s.entries = append(s.entries, LossEntry{
+		Capability: capability,
+		Direction:  "response",
+		Action:     LossDropped,
+		Detail:     detail,
+	})
+}
+
+// reportStreamLoss 记一条本流的流式损失；未经管道（streamLoss 为 nil）时是空操作。
+func (ctx ConvertCtx) reportStreamLoss(capability, detail string) {
+	ctx.streamLoss.dropped(capability, detail)
+}
+
+// reportDroppedBlock 记一条「目标线没有承载位、整块被丢」的损失。
+//
+// 分类与非流式编码器同源：外线 opaque 走 nonFunctionToolLossClass（MCP / web_search / 其余
+// 非 function 工具各自成类），其余块（图片/文档/音视频等流式无承载位）记 unknown_field。
+func (ctx ConvertCtx) reportDroppedBlock(block *Block) {
+	if block == nil {
+		return
+	}
+	if block.Kind == BlockOpaque {
+		capability, detail := nonFunctionToolLossClass(block.Wire, block.Value)
+		ctx.reportStreamLoss(capability, detail)
+		return
+	}
+	ctx.reportStreamLoss(LossUnknownField, "block:"+string(block.Kind))
+}
+
 // NewStreamPipe 建一条「上游协议线 → 客户端协议线」的字节转换器。
 func NewStreamPipe(upstream WireProtocol, client WireProtocol, ctx ConvertCtx) (*StreamPipe, bool) {
+	loss := &streamLoss{}
+	ctx.streamLoss = loss
 	decoder, ok := NewStreamDecoder(upstream, ctx)
 	if !ok {
 		return nil, false
@@ -355,7 +412,15 @@ func NewStreamPipe(upstream WireProtocol, client WireProtocol, ctx ConvertCtx) (
 	if !ok {
 		return nil, false
 	}
-	return &StreamPipe{decoder: decoder, encoder: encoder}, true
+	return &StreamPipe{decoder: decoder, encoder: encoder, loss: loss}, true
+}
+
+// Loss 给出本流累计的实际损失；零损失返回 nil（调用方据此零追加）。
+func (p *StreamPipe) Loss() *LossReport {
+	if p == nil || p.loss == nil || len(p.loss.entries) == 0 {
+		return nil
+	}
+	return &LossReport{Entries: p.loss.entries}
 }
 
 // Push 喂入一块上游字节，产出一块客户端字节（可能为空，表示本块尚未构成完整帧）。

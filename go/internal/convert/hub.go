@@ -328,6 +328,11 @@ type ConvertCtx struct {
 	// 愿意显示它。只影响响应编码，见 thinking_placeholder.go。
 	PlaceholderThinkingSignature bool
 
+	// streamLoss 是流式损失的唯一收集点，只由 NewStreamPipe 填充（见 stream.go）：三条线的
+	// 解码/编码器把「整块或整段没交付出去」这一事实记到这里，交付线程在流结束时统一取一次。
+	// nil 表示不在管道里（单建编解码器），此时记损是空操作。
+	streamLoss *streamLoss
+
 	// GatewayInjectedBodyFields 是**网关注入**（客户端原文里没有）的正文顶层字段名。
 	//
 	// 为何需要：Codex 客户端用 `session_id` 头表达会话身份时，守卫链会把 `prompt_cache_key`
