@@ -63,6 +63,14 @@ export const USAGE_LOGS_QUERY_KEY_PREFIX = "usage-logs-batch";
 const MAX_FIRST_PAGE_ROWS = 200;
 
 /**
+ * 尾行缺时间戳时的硬上限。
+ *
+ * 缺时间戳 ⇒ 重建不出游标 ⇒ 不能裁剪（裁了就是断链），但也不能无界并入：超过这个上限就
+ * 放弃本轮新行，等首页兜底重取（它能以服务端页安全重起链）把窗口拉回正常尺寸。
+ */
+const MAX_UNCHAINABLE_FIRST_PAGE_ROWS = MAX_FIRST_PAGE_ROWS * 2;
+
+/**
  * 推送信号里允许的 id 跨度上界（`maxId - minId`）。
  *
  * `minId` 用来把「晚结算的低 id 行」重新拉一遍（见 `usage-logs-stream.ts` 的 `minId` 说明）。
@@ -388,12 +396,10 @@ export function planNonTerminalRefresh(
       // 区间顶就是列表首行：没有「前一行」可作游标，服务端从最新一行起算。
       windows.push({ limit: end + 1 });
     } else {
-      const above = flat[start - 1];
-      if (above.createdAt === null || above.createdAt === undefined) break;
-      windows.push({
-        cursor: { createdAt: new Date(above.createdAt).toISOString(), id: above.id },
-        limit: end - start + 1,
-      });
+      // 游标必须用微秒原始时间：截到毫秒会指向同毫秒更早的位置，把该段首行整行跳过。
+      const cursor = cursorFromLog(flat[start - 1]);
+      if (cursor === null) break;
+      windows.push({ cursor, limit: end - start + 1 });
     }
     start = end + 1;
   }
@@ -415,7 +421,8 @@ function routeBelowFront(
 ): { pageList: UsageLogsBatchResult[]; placed: number } {
   if (pageList.length <= 1 || rows.length === 0) return { pageList, placed: 0 };
   const out = [...pageList];
-  let placed = 0;
+  // 先归组、每页只排一次：逐行 sort 是 O(行数 × 页行数 log)，一轮 50 行就白排几十次。
+  const routed = new Map<number, UsageLogRow[]>();
   for (const row of rows) {
     for (let index = 1; index < out.length; index += 1) {
       const upper = out[index - 1].logs[out[index - 1].logs.length - 1];
@@ -423,10 +430,16 @@ function routeBelowFront(
       // 比上一页尾行新 ⇒ 属于更上面那页；比本页尾行旧 ⇒ 属于更下面那页。
       if (upper !== undefined && compareLogsDesc(row, upper) < 0) break;
       if (lower !== undefined && compareLogsDesc(row, lower) > 0) continue;
-      out[index] = { ...out[index], logs: sortLogsDesc([row, ...out[index].logs]) };
-      placed += 1;
+      const bucket = routed.get(index);
+      if (bucket === undefined) routed.set(index, [row]);
+      else bucket.push(row);
       break;
     }
+  }
+  let placed = 0;
+  for (const [index, bucket] of routed) {
+    out[index] = { ...out[index], logs: sortLogsDesc([...bucket, ...out[index].logs]) };
+    placed += bucket.length;
   }
   return { pageList: out, placed };
 }
@@ -582,8 +595,10 @@ function mergeLogPages(
     if (trimmed === null) {
       if (options.serverPage) return restartFromPage(pages, incoming);
       // 增量没有可信的服务端页可重起：这一轮不裁剪、不动游标与后页（不拼断链），
-      // 下一次首页重取会带着真实尾行把它裁好。
-      pageList = [{ ...firstPage, logs: merged }, ...pageList.slice(1)];
+      // 下一次首页重取会带着真实尾行把它裁好；但在那之前也不许无界增长。
+      if (merged.length <= MAX_UNCHAINABLE_FIRST_PAGE_ROWS) {
+        pageList = [{ ...firstPage, logs: merged }, ...pageList.slice(1)];
+      }
     } else {
       // 裁剪丢掉原尾行 ⇒ 后页与新游标重叠，必须原子丢弃（连 pageParams 一起）。
       pageList = trimmed.droppedTail ? [trimmed.page] : [trimmed.page, ...pageList.slice(1)];
@@ -653,6 +668,38 @@ interface UseLogsRefreshEngineOptions {
 }
 
 /**
+ * 一次「已提交的筛选」对应的刷新代次。
+ *
+ * 只快照 queryKey 拦不住 A→B→A 与同筛选的手刷：返回时「当前 key」又与请求发出时相等了。
+ * 代次是**对象身份**：换代即新对象，旧请求返回后与当前代次不相等 ⇒ 一律丢弃；
+ * 它 `finally` 里释放的也是旧对象上的锁，饿不死新代。
+ */
+interface RefreshGeneration {
+  seq: number;
+  signature: string;
+  /** 本代的不可变快照：读缓存、发请求、写缓存都用它。 */
+  key: readonly unknown[];
+  filters: object;
+  /** 三路自动刷新各一把锁：互不饿死，也不跨代。 */
+  pull: boolean;
+  firstPage: boolean;
+  nonTerminal: boolean;
+  /** 非终态窗口的轮转下标（按代独立，换代从头开始）。 */
+  nonTerminalWindow: number;
+  /** 手刷重取期间只挡住本代的自动写入。 */
+  paused: boolean;
+}
+
+export interface LogsRefreshEngine {
+  streamStatus: UsageLogsStreamStatus;
+  /**
+   * 手刷协调：先同步换代（作废此前发出的自动请求），再执行重取；重取期间暂停本代自动写入，
+   * 完成后仅当本代仍是当前代时才恢复。
+   */
+  manualRefresh: (refetch: () => Promise<void>) => Promise<void>;
+}
+
+/**
  * 页面是否可见（后台标签页 = 不可见）。
  *
  * 用 `useSyncExternalStore` 订阅 `visibilitychange`：SSR/首帧快照取 true，客户端以真实值订正，
@@ -683,16 +730,28 @@ export function useLogsRefreshEngine({
   intervalMs,
   enabled,
   onStreamStatusChange,
-}: UseLogsRefreshEngineOptions): { streamStatus: UsageLogsStreamStatus } {
+}: UseLogsRefreshEngineOptions): LogsRefreshEngine {
   const queryClient = useQueryClient();
   const [streamStatus, setStreamStatus] = useState<UsageLogsStreamStatus>("idle");
   const pageVisible = usePageVisible();
   const active = enabled && pageVisible;
-  const inFlightRef = useRef(false);
-  const filtersRef = useRef(filters);
-  filtersRef.current = filters;
-  const queryKeyRef = useRef(queryKey);
-  queryKeyRef.current = queryKey;
+  // 换代判据是「已提交的筛选语义」，故用序列化后的 key 签名；每次渲染都算，但只在变化时换代。
+  const keySignature = JSON.stringify(queryKey);
+  const generationRef = useRef<RefreshGeneration | null>(null);
+  if (generationRef.current === null || generationRef.current.signature !== keySignature) {
+    generationRef.current = {
+      seq: (generationRef.current?.seq ?? 0) + 1,
+      signature: keySignature,
+      key: queryKey,
+      filters,
+      pull: false,
+      firstPage: false,
+      nonTerminal: false,
+      nonTerminalWindow: 0,
+      paused: false,
+    };
+  }
+  const generation = generationRef.current;
   // 「暂停」与间隔都放 ref：它们要参与信号处理却又不应重建回调（重建会被 useUsageLogsStream
   // 当作新回调，而该 hook 内部已用 ref 挡住，不必要地重建徒增可读性成本）。
   const enabledRef = useRef(active);
@@ -706,76 +765,90 @@ export function useLogsRefreshEngine({
 
   const pullNewRows = useCallback(
     async (sinceIdOverride?: number) => {
-      if (inFlightRef.current) return;
+      const generation = generationRef.current;
+      if (generation === null || generation.paused || generation.pull) return;
       let sinceId = sinceIdOverride;
       if (sinceId === undefined) {
-        const cached = queryClient.getQueryData<UsageLogsPages>(queryKeyRef.current);
+        const cached = queryClient.getQueryData<UsageLogsPages>(generation.key);
         const watermark = newestLogId(cached);
         // 首屏还没落地：让首屏自己负责，这里不发请求。
         if (watermark === null) return;
         sinceId = watermark;
       }
 
-      inFlightRef.current = true;
+      generation.pull = true;
       try {
         const result = await getUsageLogsBatch({
-          ...filtersRef.current,
+          ...generation.filters,
           sinceId,
           asc: true,
           limit: LOGS_PAGE_SIZE,
         });
         // 一次增量失败不弹错：下一个 tick 会重试，弹错只会在弱网下刷屏。
         if (!result.ok) return;
-        queryClient.setQueryData<UsageLogsPages>(queryKeyRef.current, (previous) =>
+        // 迟到响应（已换代）：丢弃，不写新代的缓存。
+        if (generationRef.current !== generation) return;
+        queryClient.setQueryData<UsageLogsPages>(generation.key, (previous) =>
           mergeNewLogs(previous, result.data)
         );
       } finally {
-        inFlightRef.current = false;
+        generation.pull = false;
       }
     },
     [queryClient]
   );
 
   const refreshFirstPage = useCallback(async () => {
-    const result = await getUsageLogsBatch({ ...filtersRef.current, limit: LOGS_PAGE_SIZE });
-    if (!result.ok) return;
-    queryClient.setQueryData<UsageLogsPages>(queryKeyRef.current, (previous) =>
-      replaceFirstPage(previous, result.data)
-    );
+    const generation = generationRef.current;
+    if (generation === null || generation.paused || generation.firstPage) return;
+    generation.firstPage = true;
+    try {
+      const result = await getUsageLogsBatch({
+        ...generation.filters,
+        limit: LOGS_PAGE_SIZE,
+      });
+      if (!result.ok) return;
+      if (generationRef.current !== generation) return;
+      queryClient.setQueryData<UsageLogsPages>(generation.key, (previous) =>
+        replaceFirstPage(previous, result.data)
+      );
+    } finally {
+      generation.firstPage = false;
+    }
   }, [queryClient]);
 
   // 非终态行的定向重读：增量读带不回终态（结算不改 id），首页兜底又只覆盖最新 limit 行 ⇒
   // 被新行挤出该窗口的在途行会永久停在「请求中」。这里按「非终态行所在的窗口」精确重读一段
   // （段与**在途行数**成正比，见 planNonTerminalRefresh），命中后由 refreshRowsInPlace 就地换值。
-  const nonTerminalRefreshingRef = useRef(false);
-  const nonTerminalWindowRef = useRef(0);
   const refreshNonTerminalRows = useCallback(async () => {
+    const generation = generationRef.current;
     // 重入保护：间隔短于上一次请求的往返时，不叠加第二个同义请求。
-    if (nonTerminalRefreshingRef.current) return;
-    const cached = queryClient.getQueryData<UsageLogsPages>(queryKeyRef.current);
+    if (generation === null || generation.paused || generation.nonTerminal) return;
+    const cached = queryClient.getQueryData<UsageLogsPages>(generation.key);
     const windows = planNonTerminalRefresh(cached);
     // 没有非终态行就不发请求：空闲时这一路零开销。
     if (windows.length === 0) return;
 
     // 逐轮轮转：带子宽于一段时（忙碌中常见——最新一行本身就在途），每轮推进一步，
     // 保证每一段都有机会被刷新，不会让滞后的那几行饿死。单段时恒为 0。
-    const index = nonTerminalWindowRef.current % windows.length;
-    nonTerminalWindowRef.current = (index + 1) % windows.length;
+    const index = generation.nonTerminalWindow % windows.length;
+    generation.nonTerminalWindow = (index + 1) % windows.length;
     const window = windows[index];
 
-    nonTerminalRefreshingRef.current = true;
+    generation.nonTerminal = true;
     try {
       const result = await getUsageLogsBatch({
-        ...filtersRef.current,
+        ...generation.filters,
         cursor: window.cursor,
         limit: window.limit,
       });
       if (!result.ok) return;
-      queryClient.setQueryData<UsageLogsPages>(queryKeyRef.current, (previous) =>
+      if (generationRef.current !== generation) return;
+      queryClient.setQueryData<UsageLogsPages>(generation.key, (previous) =>
         refreshRowsInPlace(previous, result.data.logs)
       );
     } finally {
-      nonTerminalRefreshingRef.current = false;
+      generation.nonTerminal = false;
     }
   }, [queryClient]);
 
@@ -817,8 +890,9 @@ export function useLogsRefreshEngine({
               maxId: Math.max(pending.maxId, event.maxId),
               minId: minOfOptional(pending.minId, event.minId),
             };
-      // 暂停期间（浏览历史/关掉开关）不拉取，但把窗口攒下来——恢复时补一次就够，不会缺一段。
-      if (!enabledRef.current) return;
+      // 暂停期间（浏览历史/关掉开关/详情展开）不拉取，但把窗口攒下来——恢复时补一次就够，
+      // 不会缺一段。
+      if (!enabledRef.current || generationRef.current?.paused) return;
       if (flushTimerRef.current !== null) return;
       const wait = Math.max(0, intervalMsRef.current - (Date.now() - lastFlushAtRef.current));
       if (wait === 0) {
@@ -839,15 +913,19 @@ export function useLogsRefreshEngine({
     onStatusChange: handleStreamStatusChange,
   });
 
-  // 卸载时清掉待执行的那一拍（否则组件消失后仍会拉一次）。
+  // 换代（筛选语义变化、手刷）与卸载：丢掉上一代攒下的信号与尚未执行的那一拍，
+  // 否则旧筛选的回补会打到新筛选上。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 只在换代时重挂；待处理信号与定时器都是稳定 ref
   useEffect(
     () => () => {
+      pendingSignalRef.current = null;
+      lastFlushAtRef.current = 0;
       if (flushTimerRef.current !== null) {
         clearTimeout(flushTimerRef.current);
         flushTimerRef.current = null;
       }
     },
-    []
+    [generation.seq]
   );
 
   // 轮询模式：按间隔取新行。
@@ -891,5 +969,39 @@ export function useLogsRefreshEngine({
     else void pullNewRows();
   }, [active, flushPendingSignal, pullNewRows]);
 
-  return { streamStatus };
+  const manualRefresh = useCallback(
+    async (refetch: () => Promise<void>) => {
+      const previous = generationRef.current;
+      if (previous === null) return;
+      // 同步换代：此前发出的自动请求返回时一律作废（其 finally 只释放上一代的锁）。
+      const generation: RefreshGeneration = {
+        ...previous,
+        seq: previous.seq + 1,
+        pull: false,
+        firstPage: false,
+        nonTerminal: false,
+        nonTerminalWindow: 0,
+        paused: true,
+      };
+      generationRef.current = generation;
+      pendingSignalRef.current = null;
+      lastFlushAtRef.current = 0;
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      try {
+        await refetch();
+      } finally {
+        // 重取期间又换了代（如切了筛选）：那个新代自己管自己，这里不碰。
+        if (generationRef.current === generation) {
+          generation.paused = false;
+          if (pendingSignalRef.current !== null && enabledRef.current) flushPendingSignal();
+        }
+      }
+    },
+    [flushPendingSignal]
+  );
+
+  return { streamStatus, manualRefresh };
 }

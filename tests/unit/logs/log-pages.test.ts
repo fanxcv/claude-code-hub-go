@@ -210,6 +210,32 @@ describe("LP03 突发与时间乱序", () => {
   });
 });
 
+describe("LP06 缺时间尾行的上界", () => {
+  test("尾行缺时间戳时首页有硬上限：既不裁剪拼断链，也不无限增长", () => {
+    const nullTimeRows = (ids: number[]) =>
+      ids.map((id) => ({ ...makeRow(id), createdAt: null }) as UsageLogRow);
+
+    let pages = pagesOf(serverPage([], { rows: nullTimeRows(ALL_IDS.slice(0, 200)) }));
+    const originalCursor = pages.pages[0].nextCursor;
+
+    // 五轮各 50 行新记录：前四轮把首页推到硬上限（400），第五轮必须不再增长。
+    for (let round = 0; round < 5; round += 1) {
+      const incomingIds = Array.from({ length: 50 }, (_, index) => 401 + round * 50 + index);
+      pages = mergeNewLogs(pages, {
+        logs: nullTimeRows(incomingIds),
+        nextCursor: null,
+        hasMore: false,
+      }) as UsageLogsPages;
+    }
+
+    expect(pages.pages).toHaveLength(1);
+    expect(pages.pages[0].logs).toHaveLength(400);
+    // 缺时间尾行重建不出游标，就不许伪造一个：原游标与后页保持不动。
+    expect(pages.pages[0].nextCursor).toEqual(originalCursor);
+    expect(pages.pageParams).toHaveLength(1);
+  });
+});
+
 describe("LP04 身份映射上界", () => {
   test("逐页只保留现存 sessionId 的映射，新值优先", () => {
     const first = serverPage([], {

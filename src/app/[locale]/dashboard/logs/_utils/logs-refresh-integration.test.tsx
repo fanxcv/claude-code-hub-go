@@ -12,6 +12,10 @@ import type { UsageLogsBatchResult } from "@/types/usage-logs";
 const i18nMock = vi.hoisted(() => ({ t: (key: string) => key }));
 const getUsageLogsBatchMock = vi.hoisted(() => vi.fn());
 const getUsageLogsStatsMock = vi.hoisted(() => vi.fn());
+// 手刷协调入口由引擎返回，用例里直接拿到它模拟「手刷」这个外部动作。
+const engineMocks = vi.hoisted(() => ({
+  manualRefresh: null as null | ((refetch: () => Promise<void>) => Promise<void>),
+}));
 
 vi.mock("next-intl", () => ({
   useTranslations: () => i18nMock.t,
@@ -54,6 +58,8 @@ interface HarnessProps {
   queryKey?: readonly unknown[];
   /** 自动刷新总开关（`false` = 正在浏览历史：暂停应用信号，但**不应**拆掉推送连接）。 */
   enabled?: boolean;
+  /** 请求用的筛选快照：真实页面里它与 queryKey 的第二段同源。 */
+  filters?: object;
 }
 
 function Harness({
@@ -61,14 +67,16 @@ function Harness({
   intervalMs,
   queryKey = ["usage-logs-batch", {}],
   enabled = intervalMs > 0,
+  filters = {},
 }: HarnessProps) {
-  useLogsRefreshEngine({
+  const engine = useLogsRefreshEngine({
     queryKey,
-    filters: {},
+    filters,
     mode,
     intervalMs,
     enabled,
   });
+  engineMocks.manualRefresh = engine.manualRefresh;
   return (
     <UsageLogsStatsPanel
       filters={{ userId: 1 }}
@@ -627,6 +635,219 @@ describe("使用记录页刷新引擎 + 统计面板", () => {
     });
     container.remove();
     window.localStorage.clear();
+  });
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  function idsOf(key: readonly unknown[]): number[] {
+    const cached = queryClient.getQueryData<{ pages: UsageLogsBatchResult[] }>(key);
+    return cached?.pages.flatMap((page) => page.logs.map((log) => log.id)) ?? [];
+  }
+
+  test("A 的增量悬挂时切 B：B 不被旧锁饿死，A 迟到不写 B 的缓存", async () => {
+    const keyA = ["usage-logs-batch", { model: "a" }];
+    const keyB = ["usage-logs-batch", { model: "b" }];
+    seedCache([10], keyA);
+    seedCache([20], keyB);
+
+    const pendingA = deferred<{ ok: true; data: UsageLogsBatchResult }>();
+    getUsageLogsBatchMock.mockImplementation((params: { model?: string }) =>
+      params.model === "a" ? pendingA.promise : Promise.resolve({ ok: true, data: batchOf([22]) })
+    );
+
+    await renderHarness({
+      mode: "pull",
+      intervalMs: 3000,
+      queryKey: keyA,
+      filters: { model: "a" },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(idsOf(keyA)).toEqual([10]);
+
+    // 切到 B：新代有自己的锁，不会被 A 的在途请求挡住。
+    await renderHarness({
+      mode: "pull",
+      intervalMs: 3000,
+      queryKey: keyB,
+      filters: { model: "b" },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(idsOf(keyB)).toEqual([22, 20]);
+
+    // A 迟到：既不写 A 的旧代缓存，也不污染 B。
+    await act(async () => {
+      pendingA.resolve({ ok: true, data: batchOf([11]) });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(idsOf(keyA)).toEqual([10]);
+    expect(idsOf(keyB)).toEqual([22, 20]);
+  });
+
+  test("A1→B→A2：A1 最后完成不覆盖 A2，旧 finally 也不释放 A2 的锁", async () => {
+    const keyA = ["usage-logs-batch", { model: "a" }];
+    const keyB = ["usage-logs-batch", { model: "b" }];
+    seedCache([10], keyA);
+    seedCache([20], keyB);
+
+    const firstA = deferred<{ ok: true; data: UsageLogsBatchResult }>();
+    const secondA = deferred<{ ok: true; data: UsageLogsBatchResult }>();
+    let aCalls = 0;
+    getUsageLogsBatchMock.mockImplementation((params: { model?: string }) => {
+      if (params.model !== "a") return Promise.resolve({ ok: true, data: batchOf([]) });
+      aCalls += 1;
+      return aCalls === 1 ? firstA.promise : secondA.promise;
+    });
+
+    await renderHarness({
+      mode: "pull",
+      intervalMs: 3000,
+      queryKey: keyA,
+      filters: { model: "a" },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await renderHarness({
+      mode: "pull",
+      intervalMs: 3000,
+      queryKey: keyB,
+      filters: { model: "b" },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    await renderHarness({
+      mode: "pull",
+      intervalMs: 3000,
+      queryKey: keyA,
+      filters: { model: "a" },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+
+    // A2 必须已经发出：A1 的锁只属于 A1 那一代。
+    expect(aCalls).toBe(2);
+
+    await act(async () => {
+      firstA.resolve({ ok: true, data: batchOf([11]) });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(idsOf(keyA)).toEqual([10]);
+
+    await act(async () => {
+      secondA.resolve({ ok: true, data: batchOf([12]) });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(idsOf(keyA)).toEqual([12, 10]);
+  });
+
+  test("手刷换代：旧响应作废，重取期间的自动触发不写缓存，完成后恢复", async () => {
+    const key = ["usage-logs-batch", { model: "a" }];
+    seedCache([10], key);
+
+    const oldAuto = deferred<{ ok: true; data: UsageLogsBatchResult }>();
+    let calls = 0;
+    getUsageLogsBatchMock.mockImplementation(() => {
+      calls += 1;
+      return calls === 1 ? oldAuto.promise : Promise.resolve({ ok: true, data: batchOf([13]) });
+    });
+
+    await renderHarness({ mode: "pull", intervalMs: 3000, queryKey: key, filters: { model: "a" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const refetch = deferred<void>();
+    let manualPromise: Promise<void> = Promise.resolve();
+    await act(async () => {
+      manualPromise =
+        engineMocks.manualRefresh?.(async () => {
+          await refetch.promise;
+        }) ?? Promise.resolve();
+    });
+
+    // 旧代的自动请求迟到：必须作废。
+    await act(async () => {
+      oldAuto.resolve({ ok: true, data: batchOf([11]) });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(idsOf(key)).toEqual([10]);
+
+    // 重取期间的自动 tick：不得发请求（否则与手刷争着写同一份缓存）。
+    getUsageLogsBatchMock.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(getUsageLogsBatchMock).not.toHaveBeenCalled();
+
+    // 重取完成 ⇒ 仅恢复仍为当前的这一代。
+    await act(async () => {
+      refetch.resolve();
+      await manualPromise;
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(getUsageLogsBatchMock).toHaveBeenCalled();
+    expect(idsOf(key)).toEqual([13, 10]);
+  });
+
+  test("三路锁按代隔离：A 的首页与非终态悬挂时，B 的对应路仍能发出", async () => {
+    const keyA = ["usage-logs-batch", { model: "a" }];
+    const keyB = ["usage-logs-batch", { model: "b" }];
+    const pendingPage = (id: number) => ({
+      pages: [{ logs: [{ id, statusCode: null }], nextCursor: null, hasMore: false }],
+      pageParams: [undefined],
+    });
+    queryClient.setQueryData(keyA, pendingPage(10));
+    queryClient.setQueryData(keyB, pendingPage(20));
+
+    getUsageLogsBatchMock.mockImplementation((params: { model?: string }) =>
+      params.model === "a"
+        ? new Promise(() => {})
+        : Promise.resolve({ ok: true, data: batchOf([]) })
+    );
+
+    // A 的增量（挂载补拉）、非终态（3s）与首页（30s）全部悬挂。
+    await renderHarness({
+      mode: "pull",
+      intervalMs: 3000,
+      queryKey: keyA,
+      filters: { model: "a" },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+
+    await renderHarness({
+      mode: "pull",
+      intervalMs: 3000,
+      queryKey: keyB,
+      filters: { model: "b" },
+    });
+    getUsageLogsBatchMock.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+
+    const bCalls = getUsageLogsBatchMock.mock.calls
+      .map(([params]) => params as { model?: string; sinceId?: number; limit?: number })
+      .filter((params) => params.model === "b");
+    // 首页兜底（limit=50、无 sinceId）与非终态定向（limit=1）都必须发出。
+    expect(bCalls.some((params) => params.limit === 50 && params.sinceId === undefined)).toBe(true);
+    expect(bCalls.some((params) => params.limit === 1 && params.sinceId === undefined)).toBe(true);
   });
 });
 

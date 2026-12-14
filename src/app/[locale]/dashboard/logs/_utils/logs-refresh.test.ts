@@ -10,6 +10,7 @@ import {
   mergeNewLogs,
   newestLogId,
   planNewRowsRefresh,
+  planNonTerminalRefresh,
   readLogsRefreshPreference,
   replaceFirstPage,
   resetUsageLogsPages,
@@ -107,6 +108,36 @@ describe("刷新偏好", () => {
  * 结算得晚；它结算时前端已知的高水位已经远在它之上。只用高水位作 `sinceId`，
  * 那一行的用量/计费就永远拉不回来。
  */
+describe("planNonTerminalRefresh 游标精度", () => {
+  function row(id: number, createdAtRaw: string | null, statusCode: number | null): UsageLogRow {
+    return { id, createdAt: createdAtRaw, createdAtRaw, statusCode } as unknown as UsageLogRow;
+  }
+
+  function pagesOfRows(logs: UsageLogRow[]): UsageLogsPages {
+    return {
+      pages: [{ logs, nextCursor: null, hasMore: false }],
+      pageParams: [undefined],
+    } as unknown as UsageLogsPages;
+  }
+
+  test("游标用微秒原始时间：截到毫秒会指向同毫秒更早的位置，跳过该段首行", () => {
+    const pages = pagesOfRows([
+      row(60, "2026-01-01T00:00:00.000500Z", 200),
+      row(59, "2026-01-01T00:00:00.000400Z", null),
+    ]);
+
+    expect(planNonTerminalRefresh(pages)).toEqual([
+      { cursor: { createdAt: "2026-01-01T00:00:00.000500Z", id: 60 }, limit: 1 },
+    ]);
+  });
+
+  test("上一行没有可用时间戳：不构造毫秒游标，该段及其更旧部分放弃", () => {
+    const pages = pagesOfRows([row(60, null, 200), row(59, "2026-01-01T00:00:00.000400Z", null)]);
+
+    expect(planNonTerminalRefresh(pages)).toEqual([]);
+  });
+});
+
 describe("planNewRowsRefresh", () => {
   test("跨度小：从 minId-1 重拉这一段（把低于高水位的行带回来）", () => {
     // 高水位场景：最大 300，而本次被通知的最小行是 287（它等了很久才结算）。
