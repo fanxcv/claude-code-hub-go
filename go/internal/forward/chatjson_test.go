@@ -56,15 +56,15 @@ func TestAdaptChatJSONStreamWrapsCompleteChatCompletion(t *testing.T) {
 	response := chatJSONResponse("application/json", chatJSONWithTools)
 	Deps{}.adaptChatJSONStream(response, chatJSONPlan())
 
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("读合成正文失败: %v", err)
+	}
 	if got := response.Header.Get("Content-Type"); got != "text/event-stream" {
 		t.Fatalf("Content-Type = %q，期望 text/event-stream", got)
 	}
 	if got := response.Header.Get("Content-Length"); got != "" {
 		t.Fatalf("Content-Length 必须抹掉（正文长度已变），实际 %q", got)
-	}
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		t.Fatalf("读合成正文失败: %v", err)
 	}
 	// 一帧载原始 JSON（message / tool_calls / finish_reason / usage 一字不改），一帧收尾。
 	want := "data: " + chatJSONWithTools + "\n\ndata: [DONE]\n\n"
@@ -380,4 +380,150 @@ func TestAdaptChatJSONStreamFeedsGate(t *testing.T) {
 	if joined := bytes.Join(result.Prefix, nil); !strings.Contains(string(joined), "PONG") {
 		t.Fatalf("门控前缀丢了正文：%q", joined)
 	}
+}
+
+// TestAdaptChatJSONStreamSilentBodyTimeout 钉住「分档不得早于门控」：上游一个字节都还没发时，
+// 包装正文必须立即返回（不预读），由门控的有界读驱动首次真正 Read 并覆盖静默期。
+//
+// 否则同步预读会把静默超时挡在门外：门控迟至读返回才启动计时，供应商静默被记成 502，
+// 而它应当是 524（与提交后的静默超时同一归因）。
+func TestAdaptChatJSONStreamSilentBodyTimeout(t *testing.T) {
+	reader, writer := io.Pipe()
+	t.Cleanup(func() { _ = writer.Close(); _ = reader.Close() })
+	response := &dial.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       reader,
+	}
+
+	adapted := make(chan struct{})
+	go func() {
+		defer close(adapted)
+		Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+	}()
+	select {
+	case <-adapted:
+	case <-time.After(500 * time.Millisecond):
+		_ = reader.Close()
+		t.Fatal("adaptChatJSONStream 在无字节正文上阻塞：预读必须留给门控驱动的首次 Read")
+	}
+
+	options := StreamOptions{IdleTimeoutFor: func(int64) time.Duration { return 20 * time.Millisecond }}.
+		gateOptions(gate.FamilyOpenAIChat, &AttemptOutcome{}, func() {})
+	gateStarted := time.Now()
+	_, err := gate.Run(context.Background(), response.Body, options)
+	gateElapsed := time.Since(gateStarted)
+	// 门控已返回：关闭正文即释放仍挂在源读上的门控 goroutine，且不得等那次读结束。
+	closeStarted := time.Now()
+	_ = response.Body.Close()
+	if closeElapsed := time.Since(closeStarted); closeElapsed > 160*time.Millisecond {
+		t.Fatalf("Close 等了 %v 才返回（未立刻中止源）", closeElapsed)
+	}
+
+	if err == nil {
+		t.Fatal("无字节正文必须由静默超时拒绝")
+	}
+	var precommit *gate.PrecommitError
+	if !errors.As(err, &precommit) || precommit.Reason != gate.FailIdleTimeout {
+		t.Fatalf("门控失败 = %v，期望 FailIdleTimeout", err)
+	}
+	if gateElapsed > 160*time.Millisecond {
+		t.Fatalf("门控等了 %v 才判静默超时（静默期被预读挡在门外）", gateElapsed)
+	}
+	failure := Deps{}.gateFailure(err, chatJSONPlan(), &AttemptOutcome{})
+	if failure.StatusCode != 524 || failure.Category != CategoryProviderError {
+		t.Fatalf("静默超时归因 = %d/%s，期望 524/CategoryProviderError", failure.StatusCode, failure.Category)
+	}
+}
+
+// TestAdaptChatJSONStreamWhitespaceSplitChunk 钉住「首片只有空白、下片才是完整 JSON」：
+// 首个非空白字节必须跨片继续找（仍只在有限窗口内），不能因为首片是空白就放过兼容。
+func TestAdaptChatJSONStreamWhitespaceSplitChunk(t *testing.T) {
+	reader, writer := io.Pipe()
+	t.Cleanup(func() { _ = writer.Close(); _ = reader.Close() })
+	response := &dial.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}, "Content-Length": []string{"1024"}},
+		Body:       reader,
+	}
+	go func() {
+		_, _ = writer.Write([]byte("\r\n"))
+		time.Sleep(10 * time.Millisecond)
+		_, _ = writer.Write([]byte(chatJSONPlainPONG))
+		_ = writer.Close()
+	}()
+	Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("读合成正文失败: %v", err)
+	}
+	want := "data: " + chatJSONPlainPONG + "\n\ndata: [DONE]\n\n"
+	if string(body) != want {
+		t.Fatalf("空白拆片后没有兼容成 Chat SSE：%q", body)
+	}
+	if got := response.Header.Get("Content-Type"); got != "text/event-stream" {
+		t.Fatalf("Content-Type = %q，期望 text/event-stream", got)
+	}
+}
+
+// failAfterFirstReadBody 在首次 Read 交回完整载荷与一个错误，记录源被读的次数。
+//
+// 分档撞到的 EOF / 读错误都必须就地交回，不得为了「再看一眼」重读源：那会把一次
+// 传输失败换成第二次读的结果，错误被洗掉、字节也可能对不上。
+type failAfterFirstReadBody struct {
+	payload []byte
+	err     error
+	calls   int
+}
+
+func (b *failAfterFirstReadBody) Read(buffer []byte) (int, error) {
+	b.calls++
+	if b.calls > 1 {
+		return 0, io.EOF
+	}
+	return copy(buffer, b.payload), b.err
+}
+
+func (b *failAfterFirstReadBody) Close() error { return nil }
+
+// TestAdaptChatJSONStreamDoesNotRereadAfterError 钉住「已遇到的 EOF / 非 EOF 错误不重读」：
+// 源只被读一次；EOF 时仍可完成转换，非 EOF 错误时保持原字节与错误（不伪装成正常流）。
+func TestAdaptChatJSONStreamDoesNotRereadAfterError(t *testing.T) {
+	errBoom := errors.New("upstream read failed")
+	t.Run("EOF", func(t *testing.T) {
+		body := &failAfterFirstReadBody{payload: []byte(chatJSONPlainPONG), err: io.EOF}
+		response := &dial.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body}
+		Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+
+		got, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatalf("读正文失败: %v", err)
+		}
+		if body.calls != 1 {
+			t.Fatalf("源被读 %d 次，遇到 EOF 后不得重读", body.calls)
+		}
+		if want := "data: " + chatJSONPlainPONG + "\n\ndata: [DONE]\n\n"; string(got) != want {
+			t.Fatalf("EOF 同批到达时没完成转换：%q", got)
+		}
+	})
+	t.Run("非EOF错误", func(t *testing.T) {
+		body := &failAfterFirstReadBody{payload: []byte(chatJSONPlainPONG), err: errBoom}
+		response := &dial.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body}
+		Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+
+		got, err := io.ReadAll(response.Body)
+		if !errors.Is(err, errBoom) {
+			t.Fatalf("错误 = %v，期望原样交回 %v", err, errBoom)
+		}
+		if body.calls != 1 {
+			t.Fatalf("源被读 %d 次，遇到读错误后不得重读", body.calls)
+		}
+		if string(got) != chatJSONPlainPONG {
+			t.Fatalf("未成功转换必须保持原字节：%q", got)
+		}
+		if got := response.Header.Get("Content-Type"); got != "application/json" {
+			t.Fatalf("未成功转换不得改头：%q", got)
+		}
+	})
 }
