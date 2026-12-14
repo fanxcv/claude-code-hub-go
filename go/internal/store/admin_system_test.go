@@ -16,6 +16,44 @@ import (
 // 那个库（cch_loadtest）与其它包/其它进程共用，留下一个被改过的站点标题会影响别人的用例
 // 与本地压测的期望值。写入的标记值带唯一后缀，便于事后识别是否残留。
 
+func TestAdminSystemSettingsConcurrentInit(t *testing.T) {
+	settingsIntegrationLock(t)
+	pools := openTestPools(t)
+	pool, err := pools.Control()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	countRows := func() int {
+		var count int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM system_settings").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	before := countRows()
+	start := make(chan struct{})
+	const readers = 6
+	done := make(chan error, readers)
+	for range readers {
+		go func() {
+			<-start
+			_, err := pools.EnsureAdminSystemSettings(ctx)
+			done <- err
+		}()
+	}
+	close(start)
+	for range readers {
+		if err := <-done; err != nil {
+			t.Errorf("并发初始化系统设置失败: %v", err)
+		}
+	}
+	if after := countRows(); after != max(1, before) {
+		t.Fatalf("初始化前 %d 行，初始化后 %d 行", before, after)
+	}
+	t.Logf("系统设置初始行数 %d，并发读取 %d 次", before, readers)
+}
+
 func TestAdminSystemSettingsRoundTrip(t *testing.T) {
 	settingsIntegrationLock(t)
 	pools := openTestPools(t)

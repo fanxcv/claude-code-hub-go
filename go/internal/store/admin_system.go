@@ -220,7 +220,7 @@ var ErrAdminSystemSettingsMissing = errors.New("store: system_settings 没有可
 func (p *Pools) FindAdminSystemSettings(ctx context.Context) (*AdminSystemSettings, error) {
 	var settings AdminSystemSettings
 	if err := p.readSingleRowAs(ctx, adminSystemSettingsSingleRow, &settings, []any{}); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, ErrNotFound) {
 			return nil, ErrAdminSystemSettingsMissing
 		}
 		return nil, err
@@ -231,8 +231,7 @@ func (p *Pools) FindAdminSystemSettings(ctx context.Context) (*AdminSystemSettin
 // EnsureAdminSystemSettings 读回单行；一行都没有时先插默认行再读。
 //
 // 与 Node 的 getSystemSettings 同义（repository/system-config.ts:545-600）：设置页与数据面都
-// 假定「总有一行」，缺行时由读取方补默认行，而不是让调用方到处判空。插入用 on conflict do nothing，
-// 并发下最多白插一次。
+// 假定「总有一行」。只有空表才串行初始化：自增主键不能防止并发创建多行，锁后须再判空。
 //
 // 默认值与 Node 的 insert 逐字段一致（注意 allowGlobalUsageView 在**插入**时是 false，
 // 而 toSystemSettings 的**读取**缺省是 true——两者不同源，这里照抄插入侧）。
@@ -248,23 +247,24 @@ func (p *Pools) EnsureAdminSystemSettings(ctx context.Context) (*AdminSystemSett
 	if err != nil {
 		return nil, err
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO system_settings (
+	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "LOCK TABLE system_settings IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+			return fmt.Errorf("锁定系统设置表失败: %w", err)
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO system_settings (
 			site_title, allow_global_usage_view, currency_display, billing_model_source,
 			codex_priority_billing_source, pass_through_upstream_error_message,
 			allow_non_conversation_endpoint_provider_fallback, enable_high_concurrency_mode,
 			public_status_window_hours, public_status_aggregation_interval_minutes,
 			replay_cache_ttl_minutes
-		) VALUES ($1, false, 'USD', 'original', 'requested', true, true, false, 24, 5, 30)
-		ON CONFLICT DO NOTHING`,
-		DefaultSiteTitle,
-	); err != nil {
+		) SELECT $1, false, 'USD', 'original', 'requested', true, true, false, 24, 5, 30
+		WHERE NOT EXISTS (SELECT 1 FROM system_settings)`, DefaultSiteTitle)
+		return err
+	})
+	if err != nil {
 		return nil, fmt.Errorf("store: 初始化 system_settings 失败: %w", err)
 	}
-	settings, err = p.FindAdminSystemSettings(ctx)
-	if err != nil {
-		return nil, ErrAdminSystemSettingsMissing
-	}
-	return settings, nil
+	return p.FindAdminSystemSettings(ctx)
 }
 
 // DefaultSiteTitle 逐字取自 UI 的 DEFAULT_SITE_TITLE（src/lib/site-title.ts:1）。
