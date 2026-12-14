@@ -766,7 +766,6 @@ type responsesStreamEncoder struct {
 	started         bool
 	finished        bool
 	nextOutputIndex int
-	hasToolCall     bool
 	usage           *Usage
 	stopReason      *StopReason
 
@@ -963,7 +962,6 @@ func (e *responsesStreamEncoder) openBlock(out *[][]byte, chunk Chunk) {
 		}
 		e.states[blockIndex] = state
 		e.openOrder = append(e.openOrder, blockIndex)
-		e.hasToolCall = true
 		// 先发带 id/name 的块起始事件，再发参数分片
 		*out = append(*out, e.frame("response.output_item.added", NewObject().
 			Set("output_index", NewNumberInt(int64(outputIndex))).
@@ -1107,7 +1105,7 @@ func (e *responsesStreamEncoder) finish(out *[][]byte) {
 	if e.stopReason != nil {
 		reason = *e.stopReason
 	}
-	status := stopReasonToResponses(reason, e.hasToolCall)
+	status := stopReasonToResponses(reason)
 	response := NewObject().
 		Set("id", NewString(e.responseID)).
 		Set("object", NewString("response")).

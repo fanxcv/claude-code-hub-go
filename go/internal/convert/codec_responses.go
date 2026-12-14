@@ -1322,7 +1322,7 @@ func encodeResponsesResponse(response *Response, ctx ConvertCtx) EncodeResult {
 	out.Set("object", NewString("response"))
 	out.Set("model", NewString(firstString(response.Model, ctx.Model)))
 
-	status := stopReasonToResponses(response.StopReason, false)
+	status := stopReasonToResponses(response.StopReason)
 	out.Set("status", NewString(status.Status))
 	if status.IncompleteDetails != nil {
 		out.Set("incomplete_details", status.IncompleteDetails)

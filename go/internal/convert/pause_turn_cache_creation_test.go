@@ -14,7 +14,7 @@ func TestPauseTurnIsTruncationFamily(t *testing.T) {
 	if got := stopReasonToOpenAIChat(StopMaxTokens, false); got != "length" {
 		t.Fatalf("chat finish_reason 应为 length，实际 %q", got)
 	}
-	if status := stopReasonToResponses(StopMaxTokens, false); status.Status != "incomplete" {
+	if status := stopReasonToResponses(StopMaxTokens); status.Status != "incomplete" {
 		t.Fatalf("responses status 应为 incomplete，实际 %q", status.Status)
 	}
 }

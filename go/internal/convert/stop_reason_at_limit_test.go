@@ -1,6 +1,7 @@
 package convert
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -42,7 +43,7 @@ func TestStopReasonExplicitBeatsToolFallback(t *testing.T) {
 			if got := stopReasonToOpenAIChat(testCase.reason, true); got != testCase.chat {
 				t.Fatalf("chat finish_reason 应为 %q，实际 %q", testCase.chat, got)
 			}
-			status := stopReasonToResponses(testCase.reason, true)
+			status := stopReasonToResponses(testCase.reason)
 			if status.Status != testCase.status {
 				t.Fatalf("responses status 应为 %q，实际 %q", testCase.status, status.Status)
 			}
@@ -63,16 +64,26 @@ func TestStopReasonExplicitBeatsToolFallback(t *testing.T) {
 	if got := stopReasonToOpenAIChat(StopEndTurn, true); got != "tool_calls" {
 		t.Fatalf("end_turn + 工具块应兜底为 tool_calls，实际 %q", got)
 	}
-	if status := stopReasonToResponses(StopEndTurn, true); status.Status != "completed" {
+	if status := stopReasonToResponses(StopEndTurn); status.Status != "completed" {
 		t.Fatalf("end_turn 应为 completed，实际 %q", status.Status)
 	}
 }
 
+// chatToolCallsResponse 造一个指定 finish_reason 与工具调用的 chat 上游响应；arguments 已是 JSON 字符串字面量。
+func chatToolCallsResponse(finishReason string, calls ...[2]string) string {
+	toolCalls := make([]string, 0, len(calls))
+	for _, call := range calls {
+		toolCalls = append(toolCalls, `{"id":"`+call[0]+`","type":"function","function":`+
+			`{"name":"f","arguments":`+call[1]+`}}`)
+	}
+	return `{"id":"chatcmpl-1","object":"chat.completion","model":"m","choices":[{"index":0,` +
+		`"message":{"role":"assistant","content":null,"tool_calls":[` + strings.Join(toolCalls, ",") + `]},` +
+		`"finish_reason":"` + finishReason + `"}]}`
+}
+
 // chatResponseWithArgs 造一个 finish_reason=length 的 chat 上游响应；arguments 已是 JSON 字符串字面量。
 func chatResponseWithArgs(arguments string) string {
-	return `{"id":"chatcmpl-1","object":"chat.completion","model":"m","choices":[{"index":0,` +
-		`"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_9","type":"function",` +
-		`"function":{"name":"f","arguments":` + arguments + `}}]},"finish_reason":"length"}]}`
+	return chatToolCallsResponse("length", [2]string{"call_9", arguments})
 }
 
 func anthropicToolUseInputs(t *testing.T, body *Value) []*Value {
@@ -139,6 +150,113 @@ func TestAnthropicResponseAtLimitHalfArgsNotToolUse(t *testing.T) {
 				t.Fatalf("合法参数应原样解码，实际 %s", string(inputs[0].MarshalCompact()))
 			}
 		}
+	}
+}
+
+// hasDroppedToolInputLoss 报告结果里是否记了一条「工具输入被丢弃」的损失。
+func hasDroppedToolInputLoss(result EncodeResult) bool {
+	for _, entry := range result.Loss.Entries {
+		if entry.Capability == LossUnknownFieldTool && entry.Action == LossDropped {
+			return true
+		}
+	}
+	return false
+}
+
+// TestAnthropicResponseAtLimitToolCallsWithoutDeliverableTool 钉住：上游 finish_reason=tool_calls 但没有任何
+// 可交付工具时，Anthropic 出口不得宣称 tool_use（StopToolUse 字面会绕过兜底）。
+func TestAnthropicResponseAtLimitToolCallsWithoutDeliverableTool(t *testing.T) {
+	ctx := ConvertCtx{ClientFormat: FormatClaude, TargetProto: ProtocolOpenAIChat}
+	cases := []struct {
+		name       string
+		upstream   string
+		wantReason string
+		wantLoss   bool
+	}{
+		{
+			name:       "half-args",
+			upstream:   chatToolCallsResponse("tool_calls", [2]string{"call_9", jsonString(`{"city":"`)}),
+			wantReason: "max_tokens",
+			wantLoss:   true,
+		},
+		{
+			name:       "no-tool-block",
+			upstream:   chatToolCallsResponse("tool_calls"),
+			wantReason: "max_tokens",
+		},
+		{
+			name:       "content-filter-wins",
+			upstream:   chatToolCallsResponse("content_filter", [2]string{"call_9", jsonString(`{"city":"`)}),
+			wantReason: "refusal",
+			wantLoss:   true,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			decoded, ok := DecodeResponse(ProtocolOpenAIChat, mustParsePayload(t, testCase.upstream), ctx)
+			if !ok {
+				t.Fatal("chat 线无响应解码器")
+			}
+			encoded, ok := EncodeResponse(ProtocolAnthropicMessages, decoded.Value, ctx)
+			if !ok {
+				t.Fatal("anthropic 线无响应编码器")
+			}
+			body := encoded.Body.MarshalCompact()
+			if inputs := anthropicToolUseInputs(t, encoded.Body); len(inputs) != 0 {
+				t.Fatalf("没有可交付工具时不得渲染 tool_use，实际 %d 个：%s", len(inputs), string(body))
+			}
+			if reason := anthropicStopReasonOf(t, body); reason != testCase.wantReason {
+				t.Fatalf("stop_reason 应为 %q，实际 %q：%s", testCase.wantReason, reason, string(body))
+			}
+			if dropped := hasDroppedToolInputLoss(encoded); dropped != testCase.wantLoss {
+				t.Fatalf("丢弃半截工具输入的记损应为 %v，实际 %v：%+v", testCase.wantLoss, dropped, encoded.Loss.Entries)
+			}
+		})
+	}
+}
+
+// TestAnthropicResponseAtLimitToolCallsMixedArgsKeepsValidTool 钉住：坏参数只丢那一块，合法工具照旧交付并报 tool_use。
+func TestAnthropicResponseAtLimitToolCallsMixedArgsKeepsValidTool(t *testing.T) {
+	ctx := ConvertCtx{ClientFormat: FormatClaude, TargetProto: ProtocolOpenAIChat}
+	decoded, ok := DecodeResponse(ProtocolOpenAIChat, mustParsePayload(t, chatToolCallsResponse("tool_calls",
+		[2]string{"call_bad", jsonString(`{"city":"`)},
+		[2]string{"call_ok", jsonString(`{"city":"sf"}`)})), ctx)
+	if !ok {
+		t.Fatal("chat 线无响应解码器")
+	}
+	encoded, ok := EncodeResponse(ProtocolAnthropicMessages, decoded.Value, ctx)
+	if !ok {
+		t.Fatal("anthropic 线无响应编码器")
+	}
+	body := encoded.Body.MarshalCompact()
+	toolUses := 0
+	for _, block := range encoded.Body.ArrayField("content") {
+		if kind, _ := block.StringField("type"); kind != "tool_use" {
+			continue
+		}
+		toolUses++
+		if id, _ := block.StringField("id"); id != "call_ok" {
+			t.Fatalf("应保留合法工具的 id=call_ok，实际 %q：%s", id, string(body))
+		}
+		if name, _ := block.StringField("name"); name != "f" {
+			t.Fatalf("应保留合法工具的名字 f，实际 %q：%s", name, string(body))
+		}
+		input := block.ObjectField("input")
+		if input == nil {
+			t.Fatalf("合法工具必须带 input 对象：%s", string(body))
+		}
+		if city, _ := input.StringField("city"); city != "sf" {
+			t.Fatalf("合法工具参数应原样保留，实际 %s", string(input.MarshalCompact()))
+		}
+	}
+	if toolUses != 1 {
+		t.Fatalf("应恰好交付 1 个合法 tool_use，实际 %d 个：%s", toolUses, string(body))
+	}
+	if reason := anthropicStopReasonOf(t, body); reason != "tool_use" {
+		t.Fatalf("仍有合法工具时应报 tool_use，实际 %q：%s", reason, string(body))
+	}
+	if !hasDroppedToolInputLoss(encoded) {
+		t.Fatalf("丢弃半截工具调用必须记一条 tool 类丢弃损失：%+v", encoded.Loss.Entries)
 	}
 }
 

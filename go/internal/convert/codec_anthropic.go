@@ -904,17 +904,32 @@ func encodeAnthropicResponse(response *Response, ctx ConvertCtx) EncodeResult {
 	out.Set("model", NewString(firstString(response.Model, ctx.Model)))
 
 	content := []*Value{}
+	toolUse := false
+	droppedTool := false
 	options := &anthropicRenderOptions{
 		direction: "response", seed: "0", idMap: idMap, loss: loss,
 		placeholderThinkingSignature: ctx.shouldPlaceholderThinkingSignature(),
 	}
 	for index, block := range response.Blocks {
-		if encoded, ok := encodeAnthropicBlock(block, "0:"+strconv.Itoa(index), options); ok {
-			content = append(content, encoded)
+		encoded, ok := encodeAnthropicBlock(block, "0:"+strconv.Itoa(index), options)
+		if !ok {
+			if block.Kind == BlockToolCall {
+				droppedTool = true
+			}
+			continue
 		}
+		if kind, _ := encoded.StringField("type"); kind == "tool_use" {
+			toolUse = true
+		}
+		content = append(content, encoded)
 	}
 	out.Set("content", NewArray(content...))
-	out.Set("stop_reason", NewString(stopReasonToAnthropic(response.StopReason, containsToolCall(response.Blocks))))
+	reason := response.StopReason
+	if !toolUse && (droppedTool || reason == StopToolUse) && reason != StopContentFilte {
+		// 参数不可交付的工具不是可执行的 tool_use，且 StopToolUse 字面会绕过兜底；按截断收尾。
+		reason = StopMaxTokens
+	}
+	out.Set("stop_reason", NewString(stopReasonToAnthropic(reason, toolUse)))
 	out.Set("stop_sequence", NewNull())
 	if response.Usage != nil && !response.Usage.IsEmpty() {
 		out.Set("usage", usageToAnthropic(response.Usage))

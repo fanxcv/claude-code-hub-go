@@ -1036,9 +1036,8 @@ type responsesStatus struct {
 
 // stopReasonToResponses 渲染 Responses 的 status / incomplete_details。
 //
-// 第二个参数是历史遗留的「响应里有工具调用」开关（流式调用点仍在传 hasToolCall）：截断优先，
-// 不再参与判定——把带半截参数的截断响应报成 completed，客户端会当成功结果吞下。
-func stopReasonToResponses(reason StopReason, _ bool) responsesStatus {
+// 截断 / 过滤必须报 incomplete：把带半截参数的截断响应报成 completed，客户端会当成功结果吞下。
+func stopReasonToResponses(reason StopReason) responsesStatus {
 	switch reason {
 	case StopMaxTokens:
 		return responsesStatus{
