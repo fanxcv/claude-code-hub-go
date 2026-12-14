@@ -4,6 +4,7 @@ import { AlertTriangle, ArrowRight, TrendingDown } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import type { ConversionFilter } from "@/lib/constants/usage-logs.constants";
 import {
   getProtocolConversion,
   getProtocolConversionFailure,
@@ -13,12 +14,21 @@ import {
   type ProtocolConversionFailureInfo,
   type ProtocolConversionLossInfo,
 } from "@/lib/utils/protocol-conversion";
-import type { ConversionLossSeverity, SpecialSetting } from "@/types/special-settings";
+import type {
+  ConversionLossDirection,
+  ConversionLossSeverity,
+  SpecialSetting,
+} from "@/types/special-settings";
 
 /** 协议转换展示属性。 */
 interface ProtocolConversionDisplayProps {
   /** 使用记录中的请求审计。 */
   specialSettings: SpecialSetting[] | null | undefined;
+  /**
+   * 当前筛选的转换档位。只在 `loss` 时补一枚档位提示徽章：该筛选按**审计条目**命中，与档位无关，
+   * 而损失徽章只数改写档，故「只降级/只信息」的行在列表里看不出为什么命中（默认列表不画它）。
+   */
+  conversionFilter?: ConversionFilter;
 }
 
 /**
@@ -34,26 +44,55 @@ interface ProtocolConversionDisplayProps {
  *  - **转换失败**：`protocol_conversion_failed` 存在 —— 画一个**显式失败徽章**并在 tooltip 里
  *    给出阶段与原因。这一态若是留空，界面上就和「没转换」完全一样；
  *  - 未转换（原生同协议）：三者都不存在 → 留空。
+ *
+ * 另有一枚**只在 `conversionFilter=loss` 时**出现的档位提示徽章（见 `ProtocolConversionTierOnlyBadge`），
+ * 与「已转换」徽章并存：它解释的是列表行的**命中原因**，不是又一档损失。
  */
-export function ProtocolConversionDisplay({ specialSettings }: ProtocolConversionDisplayProps) {
+export function ProtocolConversionDisplay({
+  specialSettings,
+  conversionFilter,
+}: ProtocolConversionDisplayProps) {
   const failure = getProtocolConversionFailure(specialSettings);
   if (failure) {
     return <ProtocolConversionFailureBadge failure={failure} />;
   }
 
   const loss = getProtocolConversionLoss(specialSettings);
-  // 改写档为 0 就不画损失徽章（降级/信息档的账仍留在 tooltip 与详情里）。
-  if (!loss || loss.rewriteTotal === 0) {
-    return <ProtocolConversionSuccessBadge specialSettings={specialSettings} />;
+  const successBadge = <ProtocolConversionSuccessBadge specialSettings={specialSettings} />;
+  if (!loss) {
+    return successBadge;
+  }
+
+  // 改写档为 0 就不画损失徽章（降级/信息档的账仍留在 tooltip 与详情里）；
+  // 只有筛「有转换损失」时才补档位提示，默认列表因此一字不变。
+  const tierOnly =
+    loss.rewriteTotal === 0 && conversionFilter === "loss" ? tierOnlySeverity(loss) : null;
+  if (loss.rewriteTotal === 0 && tierOnly === null) {
+    return successBadge;
   }
 
   // 有损失时纵向排两枚徽章：该列宽度仅 84px，横排会溢出到隔壁列。
   return (
     <span className="inline-flex flex-col items-start gap-0.5">
-      <ProtocolConversionSuccessBadge specialSettings={specialSettings} />
-      <ProtocolConversionLossBadge loss={loss} />
+      {successBadge}
+      {tierOnly === null ? (
+        <ProtocolConversionLossBadge loss={loss} />
+      ) : (
+        <ProtocolConversionTierOnlyBadge loss={loss} tier={tierOnly} />
+      )}
     </span>
   );
+}
+
+/**
+ * 改写档为 0 时，命中「有转换损失」筛选的差异落在哪一档：有降级就报降级（可能同时有信息档），
+ * 全信息档才报信息。两档皆无（脏记录只给了总数与零合计）时返回 null —— 不编造档位。
+ */
+function tierOnlySeverity(loss: ProtocolConversionLossInfo): ConversionLossSeverity | null {
+  if (loss.directions.some((direction) => direction.degradeTotal > 0)) {
+    return "degrade";
+  }
+  return loss.directions.some((direction) => direction.infoTotal > 0) ? "info" : null;
 }
 
 /** 已转换徽章（与 Node 同形，保持既有外观）。 */
@@ -111,10 +150,6 @@ function ProtocolConversionSuccessBadge({
 function ProtocolConversionLossBadge({ loss }: { loss: ProtocolConversionLossInfo }) {
   const t = useTranslations("dashboard.logs.protocolConversion");
 
-  // 未知动作原样展示（机器标识符）：剔除整组会让损失被少报，而少报比难看严重。
-  const actionLabel = (action: string): string =>
-    LOSS_ACTIONS.some((known) => known === action) ? t(`lossAction.${action}`) : action;
-
   return (
     <TooltipProvider>
       <Tooltip delayDuration={250}>
@@ -134,64 +169,128 @@ function ProtocolConversionLossBadge({ loss }: { loss: ProtocolConversionLossInf
         </TooltipTrigger>
         <TooltipContent className="max-w-sm space-y-1">
           <p className="text-xs">{t("lossTooltip")}</p>
-          {loss.directions.map((direction) => {
-            const tierTotals: Record<ConversionLossSeverity, number> = {
-              rewrite: direction.rewriteTotal,
-              degrade: direction.degradeTotal,
-              info: direction.infoTotal,
-            };
-
-            return (
-              <div key={direction.direction} className="space-y-1">
-                <p className="text-xs font-medium">{t(`lossDirection.${direction.direction}`)}</p>
-                {direction.clientProtocol && direction.targetProtocol ? (
-                  <p className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground">
-                    <span>{direction.clientProtocol}</span>
-                    <ArrowRight className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    <span>{direction.targetProtocol}</span>
-                  </p>
-                ) : null}
-                <p className="text-xs">
-                  <span className="text-muted-foreground">{t("lossTotalLabel")}：</span>
-                  {direction.total}
-                </p>
-                {direction.groups.length > 0 ? (
-                  <div className="space-y-1">
-                    {LOSS_SEVERITIES.map((severity) => {
-                      const tierGroups = direction.groups.filter(
-                        (group) => group.severity === severity
-                      );
-                      if (tierGroups.length === 0) {
-                        return null;
-                      }
-
-                      return (
-                        <div key={severity} className="space-y-0.5">
-                          <p className="text-xs">
-                            <span className="text-muted-foreground">
-                              {t(`lossTier.${severity}`)}：
-                            </span>
-                            {tierTotals[severity]}
-                          </p>
-                          {tierGroups.map((group) => (
-                            <p
-                              key={`${group.capability}:${group.action}`}
-                              className="font-mono text-xs text-muted-foreground"
-                            >
-                              {group.capability} × {actionLabel(group.action)} × {group.count}
-                            </p>
-                          ))}
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : null}
-              </div>
-            );
-          })}
+          <ProtocolConversionLossBreakdown loss={loss} />
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>
+  );
+}
+
+/**
+ * 档位提示徽章：只说明「这一行为什么算有损失」，不重复数字、不说请求成败。
+ *
+ * 为何按筛选项开关：`conversionFilter=loss` 按**审计条目**命中，与档位无关；而损失徽章只数改写档，
+ * 于是「只降级/只信息」的行在列表里与干净转换长得一模一样，用户查不到命中原因。默认列表不画它，
+ * 免得给每一行都挂一枚没有筛选语境的说明。
+ * 故刻意低干扰：虚线灰边、无图标、无数字——它是筛选说明，不是又一条损失计数。
+ * 方向线索只指向真正带该档条目的方向：请求侧有降级、响应侧只有信息时不该说「双向」。
+ */
+function ProtocolConversionTierOnlyBadge({
+  loss,
+  tier,
+}: {
+  loss: ProtocolConversionLossInfo;
+  tier: ConversionLossSeverity;
+}) {
+  const t = useTranslations("dashboard.logs.protocolConversion");
+  const directions = loss.directions.filter(
+    (direction) => (tier === "degrade" ? direction.degradeTotal : direction.infoTotal) > 0
+  );
+  const scope: ConversionLossDirection | "both" =
+    directions.length > 1 ? "both" : (directions[0]?.direction ?? "request");
+
+  return (
+    <TooltipProvider>
+      <Tooltip delayDuration={250}>
+        <TooltipTrigger asChild>
+          <span
+            className="relative z-20 inline-flex items-center gap-1 whitespace-nowrap"
+            data-slot="protocol-conversion-tier-only"
+          >
+            <Badge
+              variant="outline"
+              className="w-fit gap-0 border-dashed bg-muted/40 px-1 text-[10px] leading-tight font-normal text-muted-foreground dark:border-muted-foreground/40"
+            >
+              {t(`lossTierOnly.${tier}`)}
+              <span className="text-muted-foreground/70">·{t(`lossDirectionShort.${scope}`)}</span>
+            </Badge>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent className="max-w-sm space-y-1">
+          <p className="text-xs">{t("lossTierOnlyTooltip")}</p>
+          <ProtocolConversionLossBreakdown loss={loss} />
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
+
+/**
+ * 逐方向、逐档位的损失明细：损失徽章与档位提示徽章的 tooltip 共用同一份，口径不得两处各写一份。
+ */
+function ProtocolConversionLossBreakdown({ loss }: { loss: ProtocolConversionLossInfo }) {
+  const t = useTranslations("dashboard.logs.protocolConversion");
+
+  // 未知动作原样展示（机器标识符）：剔除整组会让损失被少报，而少报比难看严重。
+  const actionLabel = (action: string): string =>
+    LOSS_ACTIONS.some((known) => known === action) ? t(`lossAction.${action}`) : action;
+
+  return (
+    <>
+      {loss.directions.map((direction) => {
+        const tierTotals: Record<ConversionLossSeverity, number> = {
+          rewrite: direction.rewriteTotal,
+          degrade: direction.degradeTotal,
+          info: direction.infoTotal,
+        };
+
+        return (
+          <div key={direction.direction} className="space-y-1">
+            <p className="text-xs font-medium">{t(`lossDirection.${direction.direction}`)}</p>
+            {direction.clientProtocol && direction.targetProtocol ? (
+              <p className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground">
+                <span>{direction.clientProtocol}</span>
+                <ArrowRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>{direction.targetProtocol}</span>
+              </p>
+            ) : null}
+            <p className="text-xs">
+              <span className="text-muted-foreground">{t("lossTotalLabel")}：</span>
+              {direction.total}
+            </p>
+            {direction.groups.length > 0 ? (
+              <div className="space-y-1">
+                {LOSS_SEVERITIES.map((severity) => {
+                  const tierGroups = direction.groups.filter(
+                    (group) => group.severity === severity
+                  );
+                  if (tierGroups.length === 0) {
+                    return null;
+                  }
+
+                  return (
+                    <div key={severity} className="space-y-0.5">
+                      <p className="text-xs">
+                        <span className="text-muted-foreground">{t(`lossTier.${severity}`)}：</span>
+                        {tierTotals[severity]}
+                      </p>
+                      {tierGroups.map((group) => (
+                        <p
+                          key={`${group.capability}:${group.action}`}
+                          className="font-mono text-xs text-muted-foreground"
+                        >
+                          {group.capability} × {actionLabel(group.action)} × {group.count}
+                        </p>
+                      ))}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+    </>
   );
 }
 

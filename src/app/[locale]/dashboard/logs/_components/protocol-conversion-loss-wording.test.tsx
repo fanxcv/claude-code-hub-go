@@ -58,7 +58,11 @@ interface LossWordingTable {
   logs: {
     protocolConversion: {
       lossTooltip: string;
+      lossBadge: string;
       lossAction: { rewritten: string };
+      lossTierOnly: { degrade: string; info: string };
+      lossTierOnlyTooltip: string;
+      lossDirectionShort: { request: string; response: string; both: string };
     };
   };
 }
@@ -106,6 +110,100 @@ describe("转换损失说明对 rewritten 的概括", () => {
       // 中性化 tooltip 不等于抹掉信息：动作语义仍须在逐组明细里出现。
       expect(html).toContain(table.logs.protocolConversion.lossAction.rewritten);
       expect(html).toContain("tool_call.id.rewritten");
+    });
+  }
+});
+
+/**
+ * 筛「有转换损失」时的档位提示：该筛选按**审计条目**命中，改写档为 0 的行也在结果里。
+ *
+ * 这枚提示只说「哪一档、哪个方向」，不是第二个数字徽章：回填一个「内容改写 0 项」
+ * 跟用户看到的东西对不上（列表本就不数降级/信息档），也容易把命中原因误导成「没损失」。
+ * 同理它不得顺势断言请求成功——同一行可能是 500，转换有损与请求成败本就是两件事。
+ */
+describe("档位提示徽章的措辞", () => {
+  const converted: SpecialSetting = {
+    type: "protocol_conversion",
+    scope: "request",
+    hit: true,
+    clientProtocol: "openai-responses",
+    targetProtocol: "openai-chat",
+  };
+
+  /** cache_control/dropped：降级档（缓存断点被丢），改写档为 0。 */
+  const requestDegrade: SpecialSetting = {
+    type: "protocol_conversion_loss",
+    scope: "request",
+    hit: true,
+    clientProtocol: "openai-responses",
+    targetProtocol: "openai-chat",
+    total: 2,
+    groups: [{ capability: "cache_control", action: "dropped", count: 2 }],
+  };
+
+  /** store/dropped：信息档（恒 +1 开关被丢），改写档同样为 0。 */
+  const requestInfo: SpecialSetting = {
+    type: "protocol_conversion_loss",
+    scope: "request",
+    hit: true,
+    clientProtocol: "openai-responses",
+    targetProtocol: "openai-chat",
+    total: 1,
+    groups: [{ capability: "store", action: "dropped", count: 1 }],
+  };
+
+  const responseDegrade: SpecialSetting = {
+    ...requestDegrade,
+    direction: "response",
+    clientProtocol: "openai-chat",
+    targetProtocol: "openai-responses",
+  };
+
+  function renderHint(...settings: SpecialSetting[]): {
+    html: string;
+    hintText: string;
+    paragraphs: Array<string | null>;
+  } {
+    const html = renderToStaticMarkup(
+      <ProtocolConversionDisplay specialSettings={settings} conversionFilter="loss" />
+    );
+    const container = document.createElement("div");
+    container.innerHTML = html;
+    const hint = container.querySelector('[data-slot="protocol-conversion-tier-only"]');
+
+    return {
+      html,
+      hintText: hint?.textContent ?? "",
+      paragraphs: [...container.querySelectorAll("p")].map((node) => node.textContent),
+    };
+  }
+
+  for (const [locale, table] of locales) {
+    test(`${locale}：只降级时给「仅降级」+ 双向线索，不报改写 0 项`, () => {
+      i18nState.table = { dashboard: table };
+      const copy = table.logs.protocolConversion;
+      // 先把真文案钉进渲染结果：接线或本文件的 mock 断了，下面的语义断言就没有意义。
+      const { html, hintText } = renderHint(converted, requestDegrade, responseDegrade);
+
+      expect(html).toContain(copy.lossTierOnly.degrade);
+      expect(hintText).toContain(`${copy.lossTierOnly.degrade}·${copy.lossDirectionShort.both}`);
+      // 命中原因不能回填一个计数：否则就会写出「内容改写 0 项」这类与列表口径打架的噪声。
+      expect(html).not.toContain(copy.lossBadge.replace("{count}", "0"));
+      expect(hintText).not.toMatch(/\d/);
+    });
+
+    test(`${locale}：全信息档时报「仅信息」，且说明不称请求成功`, () => {
+      i18nState.table = { dashboard: table };
+      const copy = table.logs.protocolConversion;
+      const { hintText, paragraphs } = renderHint(converted, requestInfo);
+
+      expect(hintText).toContain(`${copy.lossTierOnly.info}·${copy.lossDirectionShort.request}`);
+      expect(hintText).not.toContain(copy.lossTierOnly.degrade);
+      // 真文案在场（而非掉出键名）：方向分组与档位明细仍由既有 tooltip 承担。
+      expect(paragraphs).toContain(copy.lossTierOnlyTooltip);
+      // 不得顺势断言请求成败：同一行可能是 500，转换有损与请求成败是两件事。
+      expect(copy.lossTierOnlyTooltip).not.toMatch(/成功|完成|succe|complet/i);
+      expect(hintText).not.toMatch(/成功|完成|succe|complet/i);
     });
   }
 });

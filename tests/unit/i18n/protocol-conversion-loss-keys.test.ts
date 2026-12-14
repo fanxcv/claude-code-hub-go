@@ -24,6 +24,13 @@ const LOSS_SEVERITIES = ["rewrite", "degrade", "info"] as const;
  */
 const LOSS_DIRECTIONS = ["request", "response"] as const;
 
+/**
+ * 档位提示徽章的键域：改写档为 0 时它说明该行为什么命中「有转换损失」筛选。
+ * 只可能报降级/信息两档（画它的前提就是改写档为 0），方向线索三取一。
+ */
+const TIER_ONLY = ["degrade", "info"] as const;
+const DIRECTION_SHORT = ["request", "response", "both"] as const;
+
 const dashboards = {
   en: enDashboard,
   "zh-CN": zhCNDashboard,
@@ -65,6 +72,26 @@ describe("dashboard protocol conversion loss translations", () => {
       expect(conversion.lossBadge).toContain("{count}");
       expect(conversion.lossTooltip.trim()).not.toBe("");
       expect(conversion.lossTotalLabel.trim()).not.toBe("");
+    });
+
+    it(`${locale} covers the tier-only hint keys`, () => {
+      // 筛「有转换损失」时的档位提示：档位与方向都是动态拼键，缺一个就掉出键名。
+      expect(Object.keys(conversion.lossTierOnly).sort(), `${locale} tier-only keys`).toEqual(
+        [...TIER_ONLY].sort()
+      );
+      for (const tier of TIER_ONLY) {
+        expect(conversion.lossTierOnly[tier].trim(), `${locale} ${tier}`).not.toBe("");
+      }
+      expect(
+        Object.keys(conversion.lossDirectionShort).sort(),
+        `${locale} direction-short keys`
+      ).toEqual([...DIRECTION_SHORT].sort());
+      for (const direction of DIRECTION_SHORT) {
+        expect(conversion.lossDirectionShort[direction].trim(), `${locale} ${direction}`).not.toBe(
+          ""
+        );
+      }
+      expect(conversion.lossTierOnlyTooltip.trim(), `${locale} tier-only tooltip`).not.toBe("");
     });
   }
 });

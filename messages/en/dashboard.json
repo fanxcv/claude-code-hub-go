@@ -243,6 +243,16 @@
         "dropped": "dropped",
         "downgraded": "downgraded",
         "rewritten": "rewritten"
+      },
+      "lossTierOnly": {
+        "degrade": "Degrade only",
+        "info": "Info only"
+      },
+      "lossTierOnlyTooltip": "This conversion differs only in the downgrade/informational tiers: the capabilities below differ from the client request, which is why this row matched the loss filter",
+      "lossDirectionShort": {
+        "request": "req",
+        "response": "resp",
+        "both": "both"
       }
     },
     "details": {

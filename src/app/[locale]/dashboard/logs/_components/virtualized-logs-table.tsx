@@ -1193,7 +1193,10 @@ export function VirtualizedLogsTable({
                     {/* Protocol Conversion */}
                     {hideProtocolConversionColumn ? null : (
                       <div className="relative z-20 flex-[0.6] min-w-[64px] overflow-visible px-1.5 font-mono text-xs">
-                        <ProtocolConversionDisplay specialSettings={log.specialSettings} />
+                        <ProtocolConversionDisplay
+                          specialSettings={log.specialSettings}
+                          conversionFilter={filters.conversionFilter}
+                        />
                       </div>
                     )}
 

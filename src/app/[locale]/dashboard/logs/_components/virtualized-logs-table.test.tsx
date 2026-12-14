@@ -405,7 +405,8 @@ describe("virtualized-logs-table thinking effort", () => {
 describe("virtualized-logs-table protocol conversion", () => {
   function renderWithSettings(
     specialSettings: UsageLogRow["specialSettings"],
-    hiddenColumns?: ComponentProps<typeof VirtualizedLogsTable>["hiddenColumns"]
+    hiddenColumns?: ComponentProps<typeof VirtualizedLogsTable>["hiddenColumns"],
+    filters: ComponentProps<typeof VirtualizedLogsTable>["filters"] = {}
   ): string {
     mockIsLoading = false;
     mockIsError = false;
@@ -415,7 +416,11 @@ describe("virtualized-logs-table protocol conversion", () => {
     mockLogs = [makeLog({ id: 1, specialSettings })];
 
     return renderToStaticMarkup(
-      <VirtualizedLogsTable filters={{}} autoRefreshEnabled={false} hiddenColumns={hiddenColumns} />
+      <VirtualizedLogsTable
+        filters={filters}
+        autoRefreshEnabled={false}
+        hiddenColumns={hiddenColumns}
+      />
     );
   }
 
@@ -451,6 +456,100 @@ describe("virtualized-logs-table protocol conversion", () => {
 
     expect(html).not.toContain("logs.columns.protocolConversion");
     expect(html).not.toContain('data-slot="protocol-conversion"');
+  });
+
+  // cache_control/dropped 归降级档（改写档为 0），store/dropped 归信息档。
+  const DEGRADE_ONLY: NonNullable<UsageLogRow["specialSettings"]> = [
+    {
+      type: "protocol_conversion_loss",
+      scope: "request",
+      hit: true,
+      clientProtocol: "anthropic-messages",
+      targetProtocol: "openai-chat",
+      total: 2,
+      groups: [{ capability: "cache_control", action: "dropped", count: 2 }],
+    },
+  ];
+  const INFO_ONLY: NonNullable<UsageLogRow["specialSettings"]> = [
+    {
+      type: "protocol_conversion_loss",
+      scope: "request",
+      hit: true,
+      clientProtocol: "anthropic-messages",
+      targetProtocol: "openai-chat",
+      total: 1,
+      groups: [{ capability: "store", action: "dropped", count: 1 }],
+    },
+  ];
+
+  test("默认列表不给行加档位提示（筛选未开时与改动前一致）", () => {
+    const html = renderWithSettings([...CONVERTED, ...DEGRADE_ONLY]);
+
+    expect(html).toContain('data-slot="protocol-conversion"');
+    expect(html).not.toContain('data-slot="protocol-conversion-tier-only"');
+  });
+
+  test("筛「有转换损失」：改写档为 0 的行在已转换徽章下说明命中原因", () => {
+    const html = renderWithSettings([...CONVERTED, ...DEGRADE_ONLY], undefined, {
+      conversionFilter: "loss",
+    });
+
+    expect(html).toContain('data-slot="protocol-conversion-tier-only"');
+    expect(html).toContain("lossTierOnly.degrade");
+    expect(html).toContain("lossDirectionShort.request");
+    // 不补「内容改写 0 项」计数徽章：命中原因是档位，不是数量。
+    expect(html).not.toContain('data-slot="protocol-conversion-loss"');
+  });
+
+  test("筛「有转换损失」：全信息档的行报「仅信息」", () => {
+    const html = renderWithSettings([...CONVERTED, ...INFO_ONLY], undefined, {
+      conversionFilter: "loss",
+    });
+
+    expect(html).toContain("lossTierOnly.info");
+    expect(html).not.toContain("lossTierOnly.degrade");
+  });
+
+  test("筛「有转换损失」：改写档损失仍只画原改写徽章", () => {
+    const withRewrite: NonNullable<UsageLogRow["specialSettings"]> = [
+      {
+        type: "protocol_conversion_loss",
+        scope: "request",
+        hit: true,
+        clientProtocol: "anthropic-messages",
+        targetProtocol: "openai-chat",
+        total: 3,
+        groups: [
+          { capability: "tool_call.id.rewritten", action: "rewritten", count: 1 },
+          { capability: "cache_control", action: "dropped", count: 2 },
+        ],
+      },
+    ];
+    const html = renderWithSettings([...CONVERTED, ...withRewrite], undefined, {
+      conversionFilter: "loss",
+    });
+
+    expect(html).toContain('data-slot="protocol-conversion-loss"');
+    expect(html).not.toContain('data-slot="protocol-conversion-tier-only"');
+  });
+
+  test("切换筛选后按新筛选重新取数（档位提示随筛选重绘）", () => {
+    useInfiniteQuerySpy.mockClear();
+    const before = renderWithSettings([...CONVERTED, ...DEGRADE_ONLY]);
+    expect(before).not.toContain('data-slot="protocol-conversion-tier-only"');
+
+    const filters: ComponentProps<typeof VirtualizedLogsTable>["filters"] = {
+      conversionFilter: "loss",
+    };
+    const after = renderWithSettings([...CONVERTED, ...DEGRADE_ONLY], undefined, filters);
+    expect(after).toContain('data-slot="protocol-conversion-tier-only"');
+
+    // 筛选变了必须是一次新取数（queryKey 带整份 filters）：否则列表刷的还是旧筛选的行，
+    // 徽章就成了缓存行上的过期说明。
+    const options = useInfiniteQuerySpy.mock.calls.at(-1)?.[0] as
+      | { queryKey?: unknown[] }
+      | undefined;
+    expect(options?.queryKey?.[1]).toEqual(filters);
   });
 });
 

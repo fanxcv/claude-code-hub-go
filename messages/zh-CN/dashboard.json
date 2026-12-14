@@ -243,6 +243,16 @@
         "dropped": "丢弃",
         "downgraded": "降级",
         "rewritten": "改写"
+      },
+      "lossTierOnly": {
+        "degrade": "仅降级",
+        "info": "仅信息"
+      },
+      "lossTierOnlyTooltip": "本次转换的差异只在降级/信息档：下列能力与客户端请求存在差异，该行因此命中「仅有转换损失」筛选",
+      "lossDirectionShort": {
+        "request": "请求",
+        "response": "响应",
+        "both": "双向"
       }
     },
     "details": {
