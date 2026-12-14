@@ -241,8 +241,10 @@ type Config struct {
 	InflightBytesMultiplier int
 	// MaxStreams 是同时存在的流式响应数上限。
 	//
-	// Go 侧无消费方（CCH_GO_MAX_STREAMS 只装载、无任何代码读取本字段）：同 ENABLE_PROVIDER_CACHE
-	// 一类，属 Node 契约残留，保留以维持配置面完整；接线后请删掉本注释。
+	// 唯一消费方是 dataplane 的进程级流式名额（经 StoreOptions.MaxStreams 装配，只记并发
+	// 条数、不记字节）：名额按客户端流式意图申请，一次请求只占一个（重试/竞速/切换都在同一
+	// 条流生命周期内）；客户端断开后的分离引流不再占名额。WS 的每一轮 response.create 走
+	// stream:true 隧道，因此按轮计数，空闲连接不计。
 	MaxStreams int
 	// SameProtocolWeightK 是同协议候选的权重倍率（选路偏好）：优先级一致时优先走
 	// 不需要协议转换的供应商。1 表示不启用（与未设置同义）。

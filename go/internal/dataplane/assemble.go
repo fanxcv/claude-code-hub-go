@@ -147,6 +147,9 @@ type StoreOptions struct {
 	//
 	// 装配后进程内**只有一份** Admission：它按「在途总量」记账，每请求各建一份等于没有闸门。
 	MaxInflightBytes int64
+	// MaxStreams 是进程级流式响应并发上限（CCH_GO_MAX_STREAMS，见 config.Config.MaxStreams）；
+	// <=0 表示不限制。只记名额不记字节：正文驻留由 MaxInflightBytes 那份预算约束。
+	MaxStreams int
 	// ClientIP 覆盖客户端 IP 解析；nil 时用数据面的保守取值。
 	ClientIP func(*http.Request) string
 	// EndpointCircuitBreakerEnabled 取自 ENABLE_ENDPOINT_CIRCUIT_BREAKER：关闭时端点级与
@@ -646,7 +649,9 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 		},
 		// 与守卫链共用同一份：正文准入与解压限流器必须进程级共享。
 		BodyOptions: bodyOptions,
-		ClientIP:    options.ClientIP,
+		// 流式响应名额：进程级一个限流器，只数并发条数（字节预算在 BodyOptions 里）。
+		MaxStreams: options.MaxStreams,
+		ClientIP:   options.ClientIP,
 		// 有效分组来自密钥/用户缓存（与守卫链的分组过滤同一份读取），不另起一条查询链。
 		EffectiveGroup: func(pc *pctx.Context) string {
 			return adapters.Auth.ProviderGroup(context.Background(), pc)

@@ -236,6 +236,13 @@ type Options struct {
 	// 生产装配在这里传入进程级共享的一份（见 assemble.go 的 newBodyOptions）：正文准入与
 	// 解压限流器都按「在途总量」记账，本包的两个消费者（请求路径与模型列表路由）必须拿同一实例。
 	BodyOptions guard.BodyAccessOptions
+	// MaxStreams 是进程级流式响应并发上限（CCH_GO_MAX_STREAMS）；<=0 表示不限制。
+	//
+	// 只记名额不记字节：正文驻留由 BodyOptions 的在途预算管，这里管「同时有多少条流在交付」。
+	// 名额按客户端流式意图申请，一次请求只占一个（重试、竞速与切换都在同一条流生命周期内）。
+	// WS 的每一轮 response.create 被 ws/turn.go 强制成 stream:true 的隧道请求，故按轮占名额；
+	// 空闲的 WS 连接不占（它不持有数据面流）。
+	MaxStreams int
 	// ClientIP 解析客户端 IP；nil 时用 RemoteAddr 与 X-Forwarded-For 的首跳。
 	ClientIP func(*http.Request) string
 	// EffectiveGroup 取本次请求的有效分组（密钥级 > 用户级 > 默认）。
@@ -342,6 +349,8 @@ type Handler struct {
 	options     Options
 	logger      *logx.Logger
 	settlements *settlementTracker
+	// streams 是进程级流式响应名额（只记并发数）；nil 表示未配置上限。
+	streams *ingress.Limiter
 }
 
 // New 装配数据面处理器。
@@ -365,7 +374,14 @@ func New(options Options) (*Handler, error) {
 	if options.ClientIP == nil {
 		options.ClientIP = defaultClientIP
 	}
-	return &Handler{options: options, logger: logger, settlements: newSettlementTracker()}, nil
+	var streams *ingress.Limiter
+	if options.MaxStreams > 0 {
+		// 字节维度留 0：流式准入只数并发条数，正文驻留另由 BodyOptions 的预算约束。
+		streams = ingress.NewLimiter(options.MaxStreams, 0)
+	}
+	return &Handler{
+		options: options, logger: logger, settlements: newSettlementTracker(), streams: streams,
+	}, nil
 }
 
 // PendingSettlements 返回「已交付客户端但终态尚未落库」的流数，并**并入异步终态写队列
@@ -691,6 +707,20 @@ func (h *Handler) forward(
 		h.writeGuardResponse(writer, state, guard.BuildError(status, message, ""))
 		return
 	}
+	// 流式名额在正文已知后、首次上游尝试前申请：内层重试/竞速/切换共用这一个名额，
+	// defer 覆盖正常结束、失败、取消与结算屏障的整段交付期。
+	slot, err := h.acquireStreamSlot(pc, fwd.Facts.Client.Body)
+	if err != nil {
+		h.logger.Warn("dataplane.stream_admission_rejected", map[string]any{
+			"path": pc.Path(), "limit": h.streams.Stats().MaxConcurrent, "error": err.Error(),
+		})
+		h.settleFailure(requestCtx, state, http.StatusServiceUnavailable, streamConcurrencyRejectedMessage)
+		h.writeGuardResponse(writer, state, guard.BuildError(
+			http.StatusServiceUnavailable, streamConcurrencyRejectedMessage, "",
+		))
+		return
+	}
+	defer slot.Release()
 	// 正文树到此不再需要：选路（亲和指纹已在守卫阶段预算）、计划字节（planFacts 刚取走
 	// 补丁后的那份）与观测事实各已取所需。现在放掉它，省下一份与正文同量级的常驻；原文
 	// 与已物化的补丁字节保留，后续 Bytes（回放、定点重写）不受影响。
