@@ -25,8 +25,8 @@ type AdmissionOptions struct {
 
 // AdmissionStats 是准入层的可观测读数，供 /readyz 与日志使用。
 //
-// Body 的字节读数是**记账成本**（正文 × 系数）而 MaxBytes 是配置的正文预算：两者不能直接算
-// 占用率，要看 ActiveBytes/PeakBytes 与「预算 × 系数」比。
+// Body 的字节读数与 MaxBytes 是**同一把尺子**：两者都是记账成本（正文 × 系数），占用率直接
+// 相除，不需要再乘系数。Decompression 侧两个字节读数都是压缩体，与成本口径无关。
 type AdmissionStats struct {
 	Body          Stats
 	Decompression Stats
@@ -76,7 +76,9 @@ func NewAdmission(opts AdmissionOptions) *Admission {
 	return &Admission{
 		Body:          NewLimiter(0, maxBody), // 请求体不按条数限流：总量由字节预算表达
 		Decompression: NewLimiter(concurrent, inflight),
-		// 静态上限与字节预算同尺度：整份预算的记账成本（预算 × 系数，默认 160 MiB × 3）。
+		// 内存侧的静态上限按「预算 × 系数」取（默认 160 MiB × 3 = 480 MiB），与成本同尺度；
+		// 它宽于 160 MiB 的成本预算，故默认装配下不会先于字节闸触发——留着它是为了 GOMEMLIMIT
+		// 不可知时绝不退化成无条件放行。
 		Memory:     NewMemoryGuard(opts.Pressure, opts.MemoryRatio, InflightCostBytes(maxBody, multiplier)),
 		multiplier: multiplier,
 	}

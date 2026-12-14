@@ -18,24 +18,18 @@ type MemoryPressure func() (inUseBytes uint64, limitBytes uint64, limitKnown boo
 // heapObjectsMetric 是堆上存活对象字节数的采点。相对 runtime.ReadMemStats 无 STW 开销。
 const heapObjectsMetric = "/memory/classes/heap/objects:bytes"
 
-var (
-	heapSampleOnce sync.Once
-	heapSamples    []metrics.Sample
-)
-
 // DefaultMemoryPressure 读取真实的堆在用字节与 GOMEMLIMIT。
 //
 // GOMEMLIMIT 的读法：debug.SetMemoryLimit(-1) 传负值时不改变设置、只返回当前值——这是官方
-// 指定的读取方式，不去猜环境变量（runtime 会在未设置时使用 50% 物理内存的软上限，猜环境变量
-// 会算错）。
+// 指定的读取方式，不去读环境变量（GOMEMLIMIT 也可能由代码设定；未设置时环境里没有值可读）。
 func DefaultMemoryPressure() (uint64, uint64, bool) {
-	heapSampleOnce.Do(func() {
-		heapSamples = []metrics.Sample{{Name: heapObjectsMetric}}
-	})
-	metrics.Read(heapSamples)
+	// 缓冲必须每次调用独占：metrics.Read 把值直接写回 Sample，共用一份会让并发判定的读数
+	// 互相覆盖（数据竞争），判据随之串台。
+	samples := []metrics.Sample{{Name: heapObjectsMetric}}
+	metrics.Read(samples)
 	var inUse uint64
-	if heapSamples[0].Value.Kind() == metrics.KindUint64 {
-		inUse = heapSamples[0].Value.Uint64()
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		inUse = samples[0].Value.Uint64()
 	}
 	limit := debug.SetMemoryLimit(-1)
 	if limit <= 0 || limit == math.MaxInt64 {
@@ -50,9 +44,10 @@ func DefaultMemoryPressure() (uint64, uint64, bool) {
 // ErrInsufficientMemory，由调用方按 503 拒绝。headroomRatio 是允许动用的上限比例（默认 0.9），
 // 留出的余量给 GC 峰值与不可控的临时分配。
 //
-// GOMEMLIMIT 未设时没有可比的堆上限，判定改用 staticBytes（= 在途预算 × 放大系数，即整份
-// 预算的记账成本）：它是「单个请求的成本界」，不与堆在用字节相减——两者尺度不同，拿常态堆用量
-// 去顶一个百 MB 级的静态上限会变成一律拒绝。
+// GOMEMLIMIT 未设时没有可比的堆上限，判定改用 staticBytes（由调用方按「在途预算 × 放大系数」
+// 传入，默认 480 MiB）：它是单个请求的兜底成本界，宽于 160 MiB 的成本预算，故默认装配下不会
+// 先于字节闸触发；它不与堆在用字节相减——两者尺度不同，拿常态堆用量去顶一个百 MB 级的静态
+// 上限会变成一律拒绝。
 type MemoryGuard struct {
 	pressure    MemoryPressure
 	ratio       float64

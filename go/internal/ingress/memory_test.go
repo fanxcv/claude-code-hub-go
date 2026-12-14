@@ -3,6 +3,7 @@ package ingress
 import (
 	"errors"
 	"math"
+	"sync"
 	"testing"
 )
 
@@ -109,6 +110,130 @@ func TestDefaultMemoryPressureReadsRuntime(t *testing.T) {
 	}
 	if known && limit == 0 {
 		t.Fatal("上限已知却为 0")
+	}
+}
+
+// TestDefaultMemoryPressureConcurrent 钉住采样缓冲调用独占：并发调用不得互相覆盖读数。
+// 改前（包级共享一份 []metrics.Sample）此处必红：metrics.Read 往同一片内存写值，既是数据
+// 竞争，读数也会串台。
+func TestDefaultMemoryPressureConcurrent(t *testing.T) {
+	const (
+		callers = 8
+		rounds  = 64
+	)
+	release := make(chan struct{})
+	var ready, done sync.WaitGroup
+	ready.Add(callers)
+	done.Add(callers)
+	failures := make(chan string, callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer done.Done()
+			ready.Done()
+			<-release
+			for round := 0; round < rounds; round++ {
+				inUse, limit, known := DefaultMemoryPressure()
+				if inUse == 0 {
+					failures <- "堆在用字节读数为 0，疑似采样被并发覆盖"
+					return
+				}
+				if known && limit == 0 {
+					failures <- "上限已知却为 0"
+					return
+				}
+			}
+		}()
+	}
+	ready.Wait()
+	close(release)
+	done.Wait()
+	close(failures)
+	for failure := range failures {
+		t.Error(failure)
+	}
+}
+
+// TestAdmissionDefaultCostBoundary 钉住默认出厂口径的**成本预算**语义：Σ(正文 × 3) ≤ 160 MiB，
+// 等效在途正文上限 = 160 MiB / 3 = 55924053 字节（向下取整），而不是 160 MiB 正文。
+//
+// 屏障并发那一段是并发边界钉子：8 份 8 MiB 正文同时申请，各记 24 MiB，预算只容 6 份，
+// 第 7、8 份必须 503。这里比的是**准入记账成本**，不是 RSS 实测。
+func TestAdmissionDefaultCostBoundary(t *testing.T) {
+	t.Setenv(EnvMaxInflightBodyBytes, "")
+	t.Setenv(EnvInflightBytesMultiplier, "")
+	admission := NewAdmission(AdmissionOptions{Pressure: fixedPressure(0, 1<<40, true)})
+
+	if got := admission.Stats().Body.MaxBytes; got != DefaultMaxInflightBodyBytes {
+		t.Fatalf("成本预算 = %d，期望 %d", got, DefaultMaxInflightBodyBytes)
+	}
+
+	equivalentBody := DefaultMaxInflightBodyBytes / DefaultInflightBytesMultiplier
+	lease, err := admission.AcquireBody(equivalentBody)
+	if err != nil {
+		t.Fatalf("等效正文上限 %d 字节应放行: %v", equivalentBody, err)
+	}
+	if got, want := admission.Stats().Body.ActiveBytes, equivalentBody*DefaultInflightBytesMultiplier; got != want {
+		t.Fatalf("等效上限的记账成本 = %d，期望 正文 × 3 = %d", got, want)
+	}
+	lease.Release()
+
+	if over, err := admission.AcquireBody(equivalentBody + 1); over != nil || !errors.Is(err, ErrBodyBudgetExhausted) {
+		t.Fatalf("多 1 字节正文应被成本预算拒绝，收到 lease=%v err=%v", over, err)
+	} else if StatusOf(err) != StatusUnavailable {
+		t.Fatalf("StatusOf = %d，期望 503", StatusOf(err))
+	}
+	if got := admission.Stats().Body.ActiveBytes; got != 0 {
+		t.Fatalf("拒绝后不得留下占位：在途成本 = %d", got)
+	}
+
+	const (
+		inflightBody = 8 << 20
+		attempts     = 8
+	)
+	cost := int64(inflightBody) * DefaultInflightBytesMultiplier
+	admitted := int(DefaultMaxInflightBodyBytes / cost)
+
+	release := make(chan struct{})
+	var ready, done sync.WaitGroup
+	ready.Add(attempts)
+	done.Add(attempts)
+	leases := make([]*Lease, attempts)
+	errs := make([]error, attempts)
+	for i := 0; i < attempts; i++ {
+		go func(index int) {
+			defer done.Done()
+			ready.Done()
+			<-release
+			leases[index], errs[index] = admission.AcquireBody(inflightBody)
+		}(i)
+	}
+	ready.Wait()
+	close(release)
+	done.Wait()
+
+	granted := 0
+	for i, lease := range leases {
+		if lease != nil {
+			granted++
+			continue
+		}
+		if !IsCapacityError(errs[i]) || StatusOf(errs[i]) != StatusUnavailable {
+			t.Fatalf("第 %d 份失败原因 = %v，期望容量拒绝 503", i+1, errs[i])
+		}
+	}
+	if granted != admitted {
+		t.Fatalf("并发放行 %d 份，期望 %d 份（160 MiB / (8 MiB × 3)）", granted, admitted)
+	}
+	if stats := admission.Stats().Body; stats.Active != admitted || stats.ActiveBytes != cost*int64(admitted) {
+		t.Fatalf("并发占位 = %+v，期望 %d 份 / %d 字节", stats, admitted, cost*int64(admitted))
+	}
+	for _, lease := range leases {
+		if lease != nil {
+			lease.Release()
+		}
+	}
+	if stats := admission.Stats().Body; stats.Active != 0 || stats.ActiveBytes != 0 {
+		t.Fatalf("全部归还后读数 = %+v，期望归零", stats)
 	}
 }
 

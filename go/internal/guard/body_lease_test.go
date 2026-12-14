@@ -2,6 +2,7 @@ package guard
 
 import (
 	"bytes"
+	"compress/gzip"
 	"io"
 	"net/http"
 	"strconv"
@@ -35,8 +36,16 @@ func leaseTestAdmission(bodyBytes int) *ingress.Admission {
 // 用例就变成空转。带编码时解压后字节不可预知，申请退回用压缩体长度，同样是正数。
 func leaseTestContext(t *testing.T, payload []byte, contentEncoding string) *pctx.Context {
 	t.Helper()
+	return bodyTestContext(t, payload, contentEncoding, true)
+}
+
+// bodyTestContext 同 leaseTestContext，但可以声明「长度未知」（分块请求的夹具）。
+func bodyTestContext(t *testing.T, payload []byte, contentEncoding string, declareLength bool) *pctx.Context {
+	t.Helper()
 	header := http.Header{}
-	header.Set("Content-Length", strconv.Itoa(len(payload)))
+	if declareLength {
+		header.Set("Content-Length", strconv.Itoa(len(payload)))
+	}
 	if contentEncoding != "" {
 		header.Set("Content-Encoding", contentEncoding)
 	}
@@ -157,4 +166,72 @@ func TestBodyAccessorLeaseReturnedOnConstructorFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBodyReservationMatrix 钉住读体前的申请字节只由「编码 × 长度声明」决定：
+// 无编码时解压后长度即 content-length（申请 = 正文），有编码时解压后不可预知、退回压缩体
+// 长度（申请 = 压缩体），两者都未知时申请 0（既不按压缩比臆测，也不拿单请求上限顶额）。
+//
+// 四组夹具都用系数 1，把「申请多少正文」与「成本 = 正文 × 系数」解耦（后者由
+// ingress.TestAdmissionDefaultCostBoundary 钉）；预占是记账数，不是 RSS。
+func TestBodyReservationMatrix(t *testing.T) {
+	plain := []byte(leaseTestBody)
+	compressed := gzipFixture(t, plain)
+	cases := []struct {
+		name          string
+		payload       []byte
+		encoding      string
+		declareLength bool
+		wantBytes     int64
+	}{
+		{name: "明文带长度", payload: plain, declareLength: true, wantBytes: int64(len(plain))},
+		{name: "gzip 带长度", payload: compressed, encoding: "gzip", declareLength: true, wantBytes: int64(len(compressed))},
+		{name: "明文无长度", payload: plain, wantBytes: 0},
+		{name: "gzip 无长度", payload: compressed, encoding: "gzip", wantBytes: 0},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			admission := ingress.NewAdmission(ingress.AdmissionOptions{
+				MaxInflightBodyBytes: 1 << 20,
+				Multiplier:           1,
+				Pressure:             func() (uint64, uint64, bool) { return 0, 1 << 40, true },
+			})
+			accessor, err := NewBodyAccessor(
+				bodyTestContext(t, testCase.payload, testCase.encoding, testCase.declareLength),
+				BodyAccessOptions{
+					Admission: admission,
+					Ingress: ingress.Options{
+						MaxDecodedBytes:    1 << 20,
+						MaxCompressedBytes: 1 << 20,
+					},
+				},
+			)
+			if err != nil {
+				t.Fatalf("构造正文访问器失败: %v", err)
+			}
+			defer accessor.Release()
+
+			stats := admission.Stats().Body
+			if stats.ActiveBytes != testCase.wantBytes {
+				t.Fatalf("在途记账 = %d，期望 %d", stats.ActiveBytes, testCase.wantBytes)
+			}
+			if stats.Active != 1 {
+				t.Fatalf("在途名额 = %d，期望 1（申请 0 也要占名额）", stats.Active)
+			}
+		})
+	}
+}
+
+// gzipFixture 把正文压成 gzip 压缩体，供解压夹具用。
+func gzipFixture(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := gzip.NewWriter(&buf)
+	if _, err := writer.Write(payload); err != nil {
+		t.Fatalf("写 gzip 夹具失败: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("收尾 gzip 夹具失败: %v", err)
+	}
+	return buf.Bytes()
 }

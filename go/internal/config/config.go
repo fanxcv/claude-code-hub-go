@@ -226,11 +226,12 @@ type Config struct {
 	// EgressPages 是 CCH_EGRESS_PAGES：非 API 路径（SSR 页面与静态资源）的归属。
 	EgressPages EgressPages
 
-	// MaxInflightBytes 是所有在途请求正文的字节上限，超限即拒绝而非排队。
+	// MaxInflightBytes 是所有在途请求正文的成本预算，超限即拒绝而非排队。
 	//
 	// 本字段是唯一真源：`cmd/cchd` 把它填进 dataplane 的正文准入层（见
 	// dataplane.StoreOptions.MaxInflightBytes），进程内只此一份预算。闸门按「正文 × 放大系数」
-	// 记账（见 InflightBytesMultiplier），故这份字节预算对应的实际堆成本是它的 系数 倍。
+	// 记账（见 InflightBytesMultiplier），故它是**成本预算**而不是正文字节额度：等效在途正文
+	// 上限 = 预算 / 系数（默认 160 MiB / 3 ≈ 53.3 MiB）。
 	MaxInflightBytes int64
 	// InflightBytesMultiplier 是准入记账的放大系数（CCH_GO_INFLIGHT_BYTES_MULTIPLIER）：
 	// 闸门按「正文字节 × 系数」记账，1 即退化为按正文字节记账的旧口径。

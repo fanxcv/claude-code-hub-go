@@ -185,7 +185,8 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 	}
 }
 
-// TestMaxInflightDefaultAndMultiplier 钉住默认口径：160 MiB 正文预算 × 系数 3 = 480 MiB 记账上限。
+// TestMaxInflightDefaultAndMultiplier 钉住默认口径：160 MiB 是成本预算（Σ(正文 × 3) ≤ 160 MiB），
+// 不是正文字节额度。
 func TestMaxInflightDefaultAndMultiplier(t *testing.T) {
 	cfg, err := Load(envMap(nil))
 	if err != nil {

@@ -41,9 +41,9 @@ const (
 	// 记账口径是按成本计的 Σ(正文 × 系数) ≤ 预算，而不是「预算 × 系数 = 成本上限」：正文先经
 	// InflightCostBytes 乘系数再入闸，故「预算 160 MiB、系数 3」的**等效在途正文上限约
 	// 53.3 MiB**（160 / 3）。两道闸门共用同一份成本、取更严的一侧：内存余量闸门比的是
-	// GOMEMLIMIT × 0.9（350 MiB 时放行 315 MiB）；InflightCostBytes(160 MiB, 3) = 480 MiB
-	// 只是 GOMEMLIMIT 未设时的静态兜底上限，不是给正文的字节额度。当前默认（160 MiB / 3）下
-	// 先触发的是内存闸门——成本预算 480 MiB 宽于内存侧的 315 MiB。
+	// GOMEMLIMIT × 0.9 减去堆在用，哪道先拦取决于 GOMEMLIMIT 与当前堆用量，没有固定顺序。
+	// InflightCostBytes(160 MiB, 3) = 480 MiB 只是 GOMEMLIMIT 未设时的静态兜底上限（单次
+	// 申请），宽于 160 MiB 的成本预算，故默认装配下不会先于字节闸拒绝。
 	// 旧的 64 MiB 按正文字节记账会让 9 条并发大请求把堆推到 380 MB 以上（9 × 7 MiB × 6）。
 	DefaultMaxInflightBodyBytes int64 = 160 * 1024 * 1024
 	// DefaultInflightBytesMultiplier 是准入记账的放大系数默认值。

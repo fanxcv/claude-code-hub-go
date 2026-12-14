@@ -140,7 +140,7 @@ type StoreOptions struct {
 	HedgeLoserDrainTimeoutMS int
 	// MaxUpstreamConnections 为 0 时不限制在途上游请求数。
 	MaxUpstreamConnections int
-	// MaxInflightBytes 是进程级在途请求体字节上限（CCH_GO_MAX_INFLIGHT_BYTES，见
+	// MaxInflightBytes 是进程级在途请求正文的成本预算（CCH_GO_MAX_INFLIGHT_BYTES，见
 	// config.Config.MaxInflightBytes）；<=0 时由 ingress 自己读同名环境变量，效果一致。
 	//
 	// 装配后进程内**只有一份** Admission：它按「在途总量」记账，每请求各建一份等于没有闸门。

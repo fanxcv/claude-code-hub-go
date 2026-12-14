@@ -84,7 +84,7 @@ go build ./cmd/cchd
 | `PORT` | `23000` | 公共监听端口（唯一对外入口） |
 | `CCH_EGRESS_PAGES` | `off` | 页面面归属：`embed` 用内嵌产物作答；`off` 不服务页面 |
 | `CCH_SAME_PROTOCOL_WEIGHT_K` | `2` | 同协议候选的权重倍率（选路偏好）；`1` 即关闭 |
-| `CCH_GO_MAX_INFLIGHT_BYTES` | `67108864` | 在途请求正文字节上限 |
+| `CCH_GO_MAX_INFLIGHT_BYTES` | `167772160` | 在途请求正文的记账成本预算（正文 × 系数） |
 | `CCH_GO_MAX_STREAMS` | `64` | 同时存在的流式响应数上限 |
 | `CCH_PATROL_*` | 见 `.env.example` | 未落终态行的自愈巡检 |
 | `CCH_PPROF_*` | 关闭 | 剖析面（开启后只应绑回环） |
