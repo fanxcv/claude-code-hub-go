@@ -69,22 +69,20 @@ type chatStreamDecoder struct {
 	deferredTools map[int]*chatDeferredTool
 	deferredOrder []int
 
-	// pendingText 是「工具组开着、参数尚未完整时穿插到达的正文」的合并缓冲。
+	// 穿插正文是「工具组开着、参数尚未完整时穿插到达的正文」：复用 text 的后缀，不另设缓冲。
 	//
 	// 为什么不能直接开文本块：开块会关掉工具块，随后同 index 的参数尾片落在已关块上，客户端
 	// 拿到半截 JSON 而流仍报成功。故先合并（不按帧持有），在参数完整或工具组收尾时整段交付
 	// 一次；上限 chatPendingTextLimit，超出即视为不可恢复并拒绝伪成功。
-	pendingText strings.Builder
-	// pendingTextStart 是 pendingText 在 text 里的起点：对账时块级基准。
+	// pendingTextStart 是它在 text 里的起点：对账时块级基准。
 	pendingTextStart int
-	// pendingTextParts 是 pendingText 由几个上游帧拼成，语义同 textBlockParts。
+	// pendingTextParts 是延后正文由几个上游帧拼成（>0 表示待交付），语义同 textBlockParts。
 	pendingTextParts int
 
 	usage      *Usage
 	stopReason *StopReason
-	// sawFrame 记录是否已消费过至少一个可解析、非错误、非终止哨兵的帧：零有效帧的上游
-	// （空正文、裸错误体、超限未转换、仅 [DONE]）不得在 Flush 补正常终止帧。
-	sawFrame bool
+	// hasFinishReason 记录是否收到过非空 finish_reason：显式终态即使没有正文也算有效流。
+	hasFinishReason bool
 }
 
 type chatOpenBlock struct {
@@ -130,8 +128,8 @@ func (d *chatStreamDecoder) Flush() []Chunk {
 		return nil
 	}
 	d.finished = true
-	if !d.sawFrame {
-		// 零有效帧：没有可交付内容，不得补正常尾（那会把空正文/裸错误伪装成完整回复）。
+	if d.nextBlockIndex == 0 && !d.hasFinishReason {
+		// 无内容也无明确终态：不得补正常尾（那会把空正文/裸错误/角色帧/用量帧伪装成完整回复）。
 		return []Chunk{{Kind: ChunkEnd, Failed: true}}
 	}
 	var out []Chunk
@@ -161,6 +159,11 @@ func (d *chatStreamDecoder) consumeFrame(frame SSEFrame, out *[]Chunk) {
 	if d.finished {
 		return
 	}
+	if strings.EqualFold(frame.Event, "error") {
+		d.finished = true
+		*out = append(*out, Chunk{Kind: ChunkEnd, Failed: true})
+		return
+	}
 	if IsDoneFrame(frame) {
 		return
 	}
@@ -173,7 +176,6 @@ func (d *chatStreamDecoder) consumeFrame(frame SSEFrame, out *[]Chunk) {
 		*out = append(*out, Chunk{Kind: ChunkEnd, Failed: true})
 		return
 	}
-	d.sawFrame = true
 	d.ensureStart(out)
 
 	choices, hasChoices := payload.Get("choices")
@@ -241,6 +243,9 @@ func (d *chatStreamDecoder) consumeChoice(choice *Value, out *[]Chunk) {
 	if finish, ok := stringField(choice, "finish_reason"); ok {
 		reason := stopReasonFromOpenAIChat(finish, true)
 		d.stopReason = &reason
+		if strings.TrimSpace(finish) != "" {
+			d.hasFinishReason = true
+		}
 	}
 }
 
@@ -283,7 +288,7 @@ func (d *chatStreamDecoder) emitText(text string, out *[]Chunk, declared bool) {
 	// 对账基准：有延后正文时与它比；否则只在**同一块内**做（新块没有已发内容可比）。
 	var emitted string
 	parts := 0
-	if d.pendingText.Len() > 0 {
+	if d.pendingTextParts > 0 {
 		emitted, parts = d.text.String()[d.pendingTextStart:], d.pendingTextParts
 	} else if !newBlock {
 		emitted, parts = d.text.String()[d.textBlockStart:], d.textBlockParts
@@ -329,34 +334,32 @@ func (d *chatStreamDecoder) emitText(text string, out *[]Chunk, declared bool) {
 // shouldDeferText 报告当前正文是否必须延后：工具组还未收口（参数未完整或分片未到）时
 // 不能关工具块；已有延后正文时继续合并。
 func (d *chatStreamDecoder) shouldDeferText() bool {
-	return d.pendingText.Len() > 0 || !d.openToolArgsComplete()
+	return d.pendingTextParts > 0 || !d.openToolArgsComplete()
 }
 
 // deferText 把穿插正文并入延后缓冲（不关工具块、不持有帧）。超限即不可恢复：
 // 不能丢弃工具参数，也不能向客户端宣称响应完整。
 func (d *chatStreamDecoder) deferText(text string, out *[]Chunk) {
-	if d.pendingText.Len() == 0 {
+	if d.pendingTextParts == 0 {
 		d.pendingTextStart = d.text.Len()
 	}
-	if d.pendingText.Len()+len(text) > chatPendingTextLimit {
+	if d.text.Len()-d.pendingTextStart+len(text) > chatPendingTextLimit {
 		d.failStream(out, LossUnknownFieldContent, "content.interleaved_tool_args")
 		return
 	}
-	d.pendingText.WriteString(text)
-	d.pendingTextParts++
 	d.text.WriteString(text)
 	d.textParts++
+	d.pendingTextParts++
 	d.textStarted = true
 }
 
 // deliverPendingText 把延后的穿插正文一次性交付：先关工具块（及挂起的并行工具），
 // 再把它作为单个文本块增量发出。没有延后正文时是空操作。
 func (d *chatStreamDecoder) deliverPendingText(out *[]Chunk) {
-	if d.pendingText.Len() == 0 {
+	if d.pendingTextParts == 0 {
 		return
 	}
-	text := d.pendingText.String()
-	d.pendingText.Reset()
+	text := d.text.String()[d.pendingTextStart:]
 	d.closeBlock(out)
 	index := d.nextBlockIndex
 	d.nextBlockIndex++
@@ -381,7 +384,7 @@ func (d *chatStreamDecoder) deliverPendingText(out *[]Chunk) {
 // appendedArgs 是本帧新增参数：先用 O(1) 末字节闸门收敛，只有「可能完整」才做全量校验，
 // 避开了每个参数分片反复 json.Valid 的 O(n²)。
 func (d *chatStreamDecoder) deliverPendingTextIfReady(out *[]Chunk, appendedArgs string) {
-	if d.pendingText.Len() == 0 || !chatToolArgsMightEnd(appendedArgs) {
+	if d.pendingTextParts == 0 || !chatToolArgsMightEnd(appendedArgs) {
 		return
 	}
 	if !d.openToolArgsComplete() {

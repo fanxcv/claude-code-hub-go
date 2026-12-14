@@ -130,6 +130,40 @@ func TestCrossLineStreamErrorTerminatesWithoutSuccess(t *testing.T) {
 	}
 }
 
+// TestCrossLineStreamChatEventErrorTerminatesWithoutSuccess 钉住 chat 上游 `event: error` 帧：
+// 事件名不分大小写，data 合法 JSON / 非法 JSON / [DONE] 都必须优先按失败终止，后续正常尾不得生效。
+func TestCrossLineStreamChatEventErrorTerminatesWithoutSuccess(t *testing.T) {
+	cases := []struct {
+		name  string
+		event string
+		data  string
+	}{
+		{name: "合法JSON小写事件", event: "error", data: `{"message":` + jsonString(streamErrorSecret) + `}`},
+		{name: "非法JSON大写事件", event: "ERROR", data: `not-json:` + streamErrorSecret},
+		{name: "DONE载荷混合大小写事件", event: "Error", data: DoneSentinel},
+	}
+	for _, client := range []WireProtocol{ProtocolAnthropicMessages, ProtocolOpenAIChat, ProtocolOpenAIResponses} {
+		for _, tc := range cases {
+			client, tc := client, tc
+			t.Run(string(client)+"/"+tc.name, func(t *testing.T) {
+				stream := chatChunk(`{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`) +
+					chatChunk(`{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"PONG"}}]}`) +
+					sseFrame(tc.event, tc.data) +
+					chatChunk(chatChoice(`"delta":{},"finish_reason":"stop"`)) +
+					"data: [DONE]\n\n"
+				out := runCrossScene(t, ProtocolOpenAIChat, client, stream, 7, false)
+				assertNoSuccessTail(t, client, out)
+				if got := clientDialectText(t, client, out); got != streamSceneText {
+					t.Fatalf("失败前的正文未交付：got %q\n原文：%q", got, out)
+				}
+				if strings.Contains(out, streamErrorSecret) {
+					t.Fatalf("错误原文外泄：%q", out)
+				}
+			})
+		}
+	}
+}
+
 // TestCrossLineStreamNormalAndMissingTailStillTerminate 反向对照：正常收尾与无 error 的缺尾兼容不变。
 func TestCrossLineStreamNormalAndMissingTailStillTerminate(t *testing.T) {
 	scenarios := []struct {
