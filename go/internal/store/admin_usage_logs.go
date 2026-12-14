@@ -37,6 +37,16 @@ const (
 	ReplayFilterNonReplay UsageLogReplayFilter = "non-replay"
 )
 
+// UsageLogConversionFilter 是协议转换审计的筛选档位：failed 只看转换失败，loss 只看转换损失。
+type UsageLogConversionFilter string
+
+const (
+	// ConversionFilterFailed 只匹配 protocol_conversion_failed。
+	ConversionFilterFailed UsageLogConversionFilter = "failed"
+	// ConversionFilterLoss 只匹配 protocol_conversion_loss。
+	ConversionFilterLoss UsageLogConversionFilter = "loss"
+)
+
 // ExcludeWarmupCondition 复刻 src/repository/_shared/message-request-conditions.ts:10 的
 // EXCLUDE_WARMUP_CONDITION：warmup 抢答请求日志可见，但不计入任何聚合统计或限额。
 const ExcludeWarmupCondition = `(blocked_by IS NULL OR blocked_by <> 'warmup')`
@@ -121,6 +131,17 @@ type UsageLogFilters struct {
 	Endpoint                    string
 	MinRetryCount               int
 	ReplayFilter                UsageLogReplayFilter
+	ConversionClientProtocol    string
+	ConversionTargetProtocol    string
+	ConversionFilter            UsageLogConversionFilter
+}
+
+// HasConversionAuditFilter 报告是否需要追加协议转换审计谓词。
+func (f UsageLogFilters) HasConversionAuditFilter() bool {
+	if f.ConversionFilter != "" {
+		return true
+	}
+	return f.ConversionClientProtocol != "" && f.ConversionTargetProtocol != ""
 }
 
 // UsageLogCursor 是游标分页的定位点。CreatedAt 为 RFC3339 文本，与 Node 的入参同形。
@@ -291,6 +312,51 @@ func (b *usageLogConditionBuilder) addValue(condition string, arg any) {
 	b.conditions = append(b.conditions, fmt.Sprintf(condition, "$"+strconv.Itoa(len(b.args))))
 }
 
+// addConversionAuditCondition 加入协议转换审计谓词：只看 special_settings 数组内的
+// protocol_conversion / protocol_conversion_failed / protocol_conversion_loss。
+//
+// 方向对与 failed/loss 档位必须落在**同一个数组元素**上，所以两者合成一条 EXISTS；
+// 拆成两条独立 EXISTS 会命中「A 元素方向对、B 元素失败」的行。未筛选时不追加条件。
+func (b *usageLogConditionBuilder) addConversionAuditCondition(
+	settingsColumn string,
+	filters UsageLogFilters,
+) {
+	if !filters.HasConversionAuditFilter() {
+		return
+	}
+	predicates := make([]string, 0, 2)
+	args := make([]any, 0, 3)
+	if filters.ConversionClientProtocol != "" && filters.ConversionTargetProtocol != "" {
+		args = append(args, filters.ConversionClientProtocol, filters.ConversionTargetProtocol)
+		predicates = append(predicates, fmt.Sprintf(
+			"elem->>'clientProtocol' = $%d AND elem->>'targetProtocol' = $%d",
+			len(b.args)+1, len(b.args)+2))
+	}
+	if filters.ConversionFilter == "" {
+		predicates = append(predicates,
+			`elem->>'type' IN ('protocol_conversion', 'protocol_conversion_failed', 'protocol_conversion_loss')`)
+	} else {
+		args = append(args, conversionAuditType(filters.ConversionFilter))
+		predicates = append(predicates, fmt.Sprintf("elem->>'type' = $%d", len(b.args)+len(args)))
+	}
+	b.args = append(b.args, args...)
+	b.conditions = append(b.conditions, `EXISTS (
+		SELECT 1 FROM jsonb_array_elements(COALESCE(`+settingsColumn+`, '[]'::jsonb)) AS elem
+		WHERE `+strings.Join(predicates, " AND ")+`)`)
+}
+
+// conversionAuditType 把档位映射到 special_settings 的 type；未知档位返回空串（必然不匹配）。
+func conversionAuditType(filter UsageLogConversionFilter) string {
+	switch filter {
+	case ConversionFilterFailed:
+		return "protocol_conversion_failed"
+	case ConversionFilterLoss:
+		return "protocol_conversion_loss"
+	default:
+		return ""
+	}
+}
+
 // addSessionCondition 加入「规范 identity（COALESCE(session_identity, session_id)）」条件；
 // 非保留前缀（pfx:/sid:）时**同时**匹配物理 session_id 列，与 Node 的双分支一致。
 func (b *usageLogConditionBuilder) addSessionCondition(
@@ -421,6 +487,7 @@ func buildMessageConditions(b *usageLogConditionBuilder, filters UsageLogFilters
 	if filters.MinRetryCount > 0 {
 		b.addValue(fmt.Sprintf(RetryCountExpr, "m.provider_chain")+` >= %s`, filters.MinRetryCount)
 	}
+	b.addConversionAuditCondition("m.special_settings", filters)
 }
 
 // buildLedgerConditions 复刻 buildLedgerUsageLogConditions + 统计/回退分支的其余条件。
@@ -755,6 +822,7 @@ func (p *Pools) FindUsageLogsStats(
 	if minRetryCount > 0 && !ledgerOnly {
 		b.addValue(fmt.Sprintf(RetryCountExpr, "m.provider_chain")+` >= %s`, minRetryCount)
 	}
+	b.addConversionAuditCondition("m.special_settings", filters)
 
 	query := `SELECT
 		count(*)::double precision,
@@ -769,7 +837,7 @@ func (p *Pools) FindUsageLogsStats(
 	if filters.KeyID != nil {
 		query += ` INNER JOIN keys k ON k.key = l.key`
 	}
-	if minRetryCount > 0 && !ledgerOnly {
+	if (minRetryCount > 0 && !ledgerOnly) || filters.HasConversionAuditFilter() {
 		query += ` INNER JOIN message_request m ON m.id = l.request_id`
 	}
 	query += ` WHERE ` + b.where()
@@ -855,6 +923,7 @@ func (p *Pools) FindUsageLogsBatchLedger(
 	if filters.ProviderID != nil {
 		b.addValue(`l.final_provider_id = %s`, *filters.ProviderID)
 	}
+	b.addConversionAuditCondition("m.special_settings", filters)
 	order := ` ORDER BY l.created_at DESC, l.request_id DESC`
 	switch {
 	case incremental != nil:
@@ -881,8 +950,11 @@ func (p *Pools) FindUsageLogsBatchLedger(
 		FROM usage_ledger l
 		LEFT JOIN users u ON u.id = l.user_id
 		LEFT JOIN keys k ON k.key = l.key
-		LEFT JOIN providers p ON p.id = l.final_provider_id
-		WHERE ` + b.where() + order +
+		LEFT JOIN providers p ON p.id = l.final_provider_id`
+	if filters.HasConversionAuditFilter() {
+		query += ` INNER JOIN message_request m ON m.id = l.request_id`
+	}
+	query += ` WHERE ` + b.where() + order +
 		` LIMIT ` + strconv.Itoa(safeLimit+1)
 
 	pool, err := p.usageLogControl()

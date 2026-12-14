@@ -62,9 +62,13 @@ type usageLogsQuery struct {
 	Mismatch   bool  // actualResponseModelMismatch
 	MinRetry   int
 	Replay     store.UsageLogReplayFilter
-	StartTime  *int64
-	EndTime    *int64
-	Cursor     *store.UsageLogCursor
+	// ConversionClientProtocol/ConversionTargetProtocol 来自 conversionDirection 的有向协议对。
+	ConversionClientProtocol string
+	ConversionTargetProtocol string
+	ConversionFilter         store.UsageLogConversionFilter
+	StartTime                *int64
+	EndTime                  *int64
+	Cursor                   *store.UsageLogCursor
 	// SinceID 非 nil 表示**增量读**（只取 id 大于该水位的行，按 id 升序）。
 	// 它与 asc 必须成对出现（见 incrementalIssues），也与偏移分页互斥。
 	SinceID *int64
@@ -188,6 +192,23 @@ func parseUsageLogsQuery(request *http.Request) (usageLogsQuery, []usageLogsVali
 			})
 		}
 	}
+	if raw := values.Get("conversionDirection"); raw != "" {
+		clientProtocol, targetProtocol, issue := parseConversionDirection(raw)
+		if issue != nil {
+			issues = append(issues, *issue)
+		} else {
+			query.ConversionClientProtocol = clientProtocol
+			query.ConversionTargetProtocol = targetProtocol
+		}
+	}
+	if raw := values.Get("conversionFilter"); raw != "" {
+		filter, issue := parseConversionFilter(raw)
+		if issue != nil {
+			issues = append(issues, *issue)
+		} else {
+			query.ConversionFilter = filter
+		}
+	}
 	issues = append(issues, incrementalIssues(query)...)
 	return query, issues
 }
@@ -248,6 +269,9 @@ func (q usageLogsQuery) filters() store.UsageLogFilters {
 		Endpoint:                    q.Endpoint,
 		MinRetryCount:               q.MinRetry,
 		ReplayFilter:                q.Replay,
+		ConversionClientProtocol:    q.ConversionClientProtocol,
+		ConversionTargetProtocol:    q.ConversionTargetProtocol,
+		ConversionFilter:            q.ConversionFilter,
 	}
 	if q.StatusExcl != nil {
 		filters.ExcludeStatusCode200 = *q.StatusExcl

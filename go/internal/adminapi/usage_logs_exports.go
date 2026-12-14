@@ -326,6 +326,7 @@ type usageLogsExportInput struct {
 var usageLogsExportCreateFields = []string{
 	"sessionId", "userId", "keyId", "providerId", "model", "actualResponseModelMismatch",
 	"statusCode", "excludeStatusCode200", "endpoint", "minRetryCount", "replayFilter",
+	"conversionDirection", "conversionFilter",
 	"startTime", "endTime", "format",
 }
 
@@ -448,6 +449,28 @@ func parseUsageLogsExportCreateBody(
 					Message: "Invalid enum value. Expected 'all' | 'replay' | 'non-replay', received '" + text + "'",
 				})
 			}
+		}
+	}
+
+	if value, ok := raw["conversionDirection"]; ok {
+		text, valid := exportJSONString(value)
+		if !valid {
+			issues = append(issues, exportInvalidType("conversionDirection", "Expected string, received number"))
+		} else if clientProtocol, targetProtocol, issue := parseConversionDirection(text); issue != nil {
+			issues = append(issues, *issue)
+		} else {
+			input.Query.ConversionClientProtocol = clientProtocol
+			input.Query.ConversionTargetProtocol = targetProtocol
+		}
+	}
+	if value, ok := raw["conversionFilter"]; ok {
+		text, valid := exportJSONString(value)
+		if !valid {
+			issues = append(issues, exportInvalidType("conversionFilter", "Expected string, received number"))
+		} else if filter, issue := parseConversionFilter(text); issue != nil {
+			issues = append(issues, *issue)
+		} else {
+			input.Query.ConversionFilter = filter
 		}
 	}
 
