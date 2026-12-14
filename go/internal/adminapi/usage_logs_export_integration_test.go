@@ -392,8 +392,8 @@ func TestUsageLogsExportForcesOwnUserForNonAdmin(t *testing.T) {
 	pools := ulOpenPools(t)
 	fixture := seedUsageLogFixture(t, pools)
 	kv := NewRedisUsageLogsExportKV(providerWriteRedis(t))
-	// 非 admin，且请求体里写了别人的 userId：应当被改写成自己的（夹具行属于 user 1）。
-	router := exportITRouterAs(t, pools, kv, exportITStubGuard{userID: 1, isAdmin: false})
+	// 非 admin，且请求体里写了别人的 userId：应当被改写成自己的。
+	router := exportITRouterAs(t, pools, kv, exportITStubGuard{userID: fixture.userID, isAdmin: false})
 
 	recorder := exportITDo(t, router, http.MethodPost, "/api/v1/usage-logs/exports",
 		`{"userId":999999,"model":`+strconv.Quote(fixture.model)+`}`, nil)

@@ -19,10 +19,7 @@ import (
 // 本文件是 usage-logs 的真实 PG 集成测试：夹具自建、自清，且**钉成唯一可命中的候选**
 // （模型名带唯一后缀，所有查询都按该模型过滤），因此不会与并发的其它集成测试互相影响。
 //
-// 两条与库现状有关的事实：
-//
-//   - 复用库里已有的 user id=1 与密钥 sk-loadtest-50（loadtest 种子数据），避免在共享库上
-//     新建用户/密钥这类会影响他人选路的行。
+// 列表会内联 users 和 keys。自建临时用户及密钥，不依赖 loadtest 的种子行。
 //   - **不显式插 usage_ledger**：库中 message_request 上挂着 AFTER INSERT 触发器
 //     `trg_upsert_usage_ledger`，会自动把行同步进账本；显式再插一次会撞
 //     `idx_usage_ledger_request_id`（该索引是 request_id 上的唯一索引）。
@@ -53,15 +50,18 @@ func ulOpenPools(t *testing.T) *store.Pools {
 
 // usageLogFixture 是一次集成测试的自有数据。
 type usageLogFixture struct {
+	userID     int64
 	model      string
 	sessionID  string
 	requestIDs []int64
 }
 
-const (
-	fixtureUserID   = 1
-	fixtureKeyValue = "sk-loadtest-50"
-)
+func usageLogIdentity(t *testing.T, pools *store.Pools) (int64, string) {
+	t.Helper()
+	id := fixtureUser(t, pools, "user", true)
+	_, key := fixtureKey(t, pools, fixtureKeyOptions{userID: id, isEnabled: true})
+	return id, key
+}
 
 // seedUsageLogFixture 插入两条 message_request：一条 200/未被拦截，一条 403/被拦截
 // （用于验证 guard_intercept 派生与状态码过滤）。
@@ -69,7 +69,9 @@ func seedUsageLogFixture(t *testing.T, pools *store.Pools) *usageLogFixture {
 	t.Helper()
 	ctx := context.Background()
 	suffix := time.Now().Format("20060102150405.000000000")
+	userID, key := usageLogIdentity(t, pools)
 	fixture := &usageLogFixture{
+		userID:    userID,
 		model:     "go-admin-usage-logs-it-" + suffix,
 		sessionID: "go-admin-it-session-" + suffix,
 	}
@@ -114,7 +116,7 @@ func seedUsageLogFixture(t *testing.T, pools *store.Pools) *usageLogFixture {
 				false, $17, $18, 3, $19::jsonb,
 				now() - ($20 * interval '1 second')
 			) RETURNING id`,
-			provider, fixtureUserID, fixtureKeyValue, model, model, model, endpoint,
+			provider, userID, key, model, model, model, endpoint,
 			testCase.statusCode, testCase.inputTokens, testCase.outputTokens, testCase.cacheRead,
 			cost, fixture.sessionID, fixture.sessionID, sessionIdentityKind, index+1,
 			testCase.blockedBy, &blockedReason,
@@ -503,6 +505,7 @@ func ulContainsNumber(values []any, target float64) bool {
 // 该细节极易被写成「直接读 session_identity」，而在两者都非空的夹具上看不出差别。
 func TestIntegrationUsageLogsSessionIdentityFallback(t *testing.T) {
 	pools := ulOpenPools(t)
+	userID, key := usageLogIdentity(t, pools)
 	ctx := context.Background()
 	model := "go-admin-usage-logs-it-identity-" + time.Now().Format("20060102150405.000000000")
 	physicalSessionID := "go-admin-it-physical-" + time.Now().Format("20060102150405.000000000")
@@ -523,7 +526,7 @@ func TestIntegrationUsageLogsSessionIdentityFallback(t *testing.T) {
 			session_id, session_identity, session_identity_kind, is_replay, created_at
 		) VALUES (1, $1, $2, $3, $4, $5, $6::numeric, $7, NULL, 'prefix_affinity', false, now())
 		RETURNING id`,
-		fixtureUserID, fixtureKeyValue, modelValue, endpoint, status, cost, physicalSessionID,
+		userID, key, modelValue, endpoint, status, cost, physicalSessionID,
 	).Scan(&requestID)
 	if err != nil {
 		t.Fatalf("插入夹具失败: %v", err)

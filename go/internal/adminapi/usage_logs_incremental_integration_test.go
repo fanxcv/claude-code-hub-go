@@ -50,6 +50,7 @@ func seedUsageLogRows(
 	hoursAgo func(index int) int,
 ) (string, []int64) {
 	t.Helper()
+	userID, key := usageLogIdentity(t, pools)
 	ctx := context.Background()
 	pool, err := pools.Control()
 	if err != nil {
@@ -77,7 +78,7 @@ func seedUsageLogRows(
 				false, 1, '[]'::jsonb,
 				now() - ($7 * interval '1 hour')
 			) RETURNING id`,
-			int64(1), fixtureUserID, fixtureKeyValue, model,
+			int64(1), userID, key, model,
 			sessionID, index+1, hoursAgo(index),
 		).Scan(&requestID)
 		if err != nil {
