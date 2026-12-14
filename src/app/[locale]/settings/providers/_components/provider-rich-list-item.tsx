@@ -1394,7 +1394,7 @@ export const ProviderRichListItem = memo(ProviderRichListItemInner, (prev, next)
   // Skip function props — they are safe to ignore because:
   // - onSelectProvider (parent) uses useCallback + functional setState (prev => ...)
   // - onSelectChange (ProviderList) binds stable provider.id to the above
-  // - onEdit/onClone/onDelete are undefined in ProviderList (use internal handlers)
+  // - onEdit/onTest bind the compared provider to stable callbacks; clone/delete use internal handlers
   // If any of these assumptions change, add the relevant prop to this comparison.
   return (
     prev.provider === next.provider &&

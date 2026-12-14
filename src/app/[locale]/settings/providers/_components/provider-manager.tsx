@@ -50,6 +50,8 @@ import { ProviderTypeFilter } from "./provider-type-filter";
 import { ProviderVendorView } from "./provider-vendor-view";
 import type { ProviderViewer } from "./provider-viewer";
 
+import { useProviderSelection } from "./use-provider-selection";
+
 /** 稳定空引用：批量测试关窗后不重建 providers 数组（否则列表项 memo 全破） */
 const NO_TEST_TARGETS: ProviderDisplay[] = [];
 const NO_ENDPOINTS: EndpointCircuitInfoMap = {};
@@ -115,7 +117,6 @@ export function ProviderManager({
 
   // Batch edit state
   const [isMultiSelectMode, setIsMultiSelectMode] = useState(false);
-  const [selectedProviderIds, setSelectedProviderIds] = useState<Set<number>>(new Set());
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [batchActionMode, setBatchActionMode] = useState<BatchActionMode>(null);
   const [batchTestTargets, setBatchTestTargets] = useState<ProviderDisplay[] | null>(null);
@@ -283,54 +284,18 @@ export function ProviderManager({
     return providers.find((provider) => provider.id === editingProviderId) ?? null;
   }, [editingProviderId, providers]);
 
-  // 选择语义按「当前可见」运算：筛选后仍保留被隐藏的勾选，否则全选/反选会静默改写范围
-  const visibleProviderIds = useMemo(
-    () => filteredProviders.map((provider) => provider.id),
-    [filteredProviders]
-  );
-
-  const handleSelectAll = useCallback(
-    (checked: boolean) => {
-      setSelectedProviderIds((prev) => {
-        const next = new Set(prev);
-        for (const id of visibleProviderIds) {
-          if (checked) {
-            next.add(id);
-          } else {
-            next.delete(id);
-          }
-        }
-        return next;
-      });
-    },
-    [visibleProviderIds]
-  );
-
-  const handleInvertSelection = useCallback(() => {
-    setSelectedProviderIds((prev) => {
-      const next = new Set(prev);
-      for (const id of visibleProviderIds) {
-        if (next.has(id)) {
-          next.delete(id);
-        } else {
-          next.add(id);
-        }
-      }
-      return next;
-    });
-  }, [visibleProviderIds]);
-
-  const handleSelectProvider = useCallback((providerId: number, checked: boolean) => {
-    setSelectedProviderIds((prev) => {
-      const next = new Set(prev);
-      if (checked) {
-        next.add(providerId);
-      } else {
-        next.delete(providerId);
-      }
-      return next;
-    });
-  }, []);
+  const {
+    selectedProviders,
+    selectedProviderIds,
+    clearSelection,
+    allSelected,
+    handleSelectProvider,
+    handleSelectAll,
+    handleInvertSelection,
+    handleSelectByType,
+    handleSelectByGroup,
+    hiddenSelectedCount,
+  } = useProviderSelection(providers, filteredProviders);
 
   const handleEnterMultiSelectMode = useCallback(() => {
     setIsMultiSelectMode(true);
@@ -338,18 +303,8 @@ export function ProviderManager({
 
   const handleExitMultiSelectMode = useCallback(() => {
     setIsMultiSelectMode(false);
-    setSelectedProviderIds(new Set());
-  }, []);
-
-  // 批量预览与提交共用这份「全量有效选择」：筛选不会让预览范围与提交范围分叉
-  const selectedProviders = useMemo(
-    () => providers.filter((p) => selectedProviderIds.has(p.id)),
-    [providers, selectedProviderIds]
-  );
-  const effectiveIds = useMemo(
-    () => new Set(selectedProviders.map((p) => p.id)),
-    [selectedProviders]
-  );
+    clearSelection();
+  }, [clearSelection]);
 
   const handleOpenBatchEdit = useCallback(() => {
     setBatchActionMode("edit");
@@ -373,42 +328,6 @@ export function ProviderManager({
     setBatchTestTargets([provider]);
   }, []);
 
-  const handleSelectByType = useCallback(
-    (type: ProviderType) => {
-      setSelectedProviderIds((prev) => {
-        const next = new Set(prev);
-        for (const p of filteredProviders) {
-          if (p.providerType === type) {
-            next.add(p.id);
-          }
-        }
-        return next;
-      });
-    },
-    [filteredProviders]
-  );
-
-  const handleSelectByGroup = useCallback(
-    (group: string) => {
-      setSelectedProviderIds((prev) => {
-        const next = new Set(prev);
-        for (const p of filteredProviders) {
-          const tags = resolveProviderGroupsWithDefault(p.groupTag);
-          if (tags.includes(group)) {
-            next.add(p.id);
-          }
-        }
-        return next;
-      });
-    },
-    [filteredProviders]
-  );
-
-  const handleBatchSuccess = useCallback(() => {
-    setSelectedProviderIds(new Set());
-    setIsMultiSelectMode(false);
-  }, []);
-
   const handleOpenProviderEditor = useCallback((provider: ProviderDisplay) => {
     trigger.current = document.activeElement as HTMLElement | null;
     setEditingProviderId(provider.id);
@@ -423,20 +342,14 @@ export function ProviderManager({
     [handleOpenProviderEditor, providers]
   );
 
-  const visibleSelectedCount = visibleProviderIds.filter((id) =>
-    selectedProviderIds.has(id)
-  ).length;
-  const allSelected =
-    visibleProviderIds.length > 0 && visibleSelectedCount === visibleProviderIds.length;
-
   return (
     <div ref={panel} className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <ProviderBatchToolbar
           isMultiSelectMode={isMultiSelectMode}
           allSelected={allSelected}
-          selectedCount={effectiveIds.size}
-          hiddenSelectedCount={effectiveIds.size - visibleSelectedCount}
+          selectedCount={selectedProviderIds.size}
+          hiddenSelectedCount={hiddenSelectedCount}
           totalCount={filteredProviders.length}
           onEnterMode={handleEnterMultiSelectMode}
           onExitMode={handleExitMultiSelectMode}
@@ -744,7 +657,7 @@ export function ProviderManager({
       )}
 
       <ProviderBatchActions
-        selectedCount={effectiveIds.size}
+        selectedCount={selectedProviderIds.size}
         isVisible={isMultiSelectMode}
         onAction={handleBatchAction}
         onClose={handleExitMultiSelectMode}
@@ -754,9 +667,9 @@ export function ProviderManager({
         open={batchDialogOpen}
         mode={batchActionMode}
         onOpenChange={setBatchDialogOpen}
-        selectedProviderIds={effectiveIds}
+        selectedProviderIds={selectedProviderIds}
         providers={selectedProviders}
-        onSuccess={handleBatchSuccess}
+        onSuccess={handleExitMultiSelectMode}
       />
 
       <BatchTestDialog

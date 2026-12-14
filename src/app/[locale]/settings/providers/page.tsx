@@ -3,6 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { BarChart3 } from "lucide-react";
 import { useTranslations } from "next-intl";
+import { useMemo } from "react";
 import { Section } from "@/components/section";
 import { Button } from "@/components/ui/button";
 import { UiSessionGate, useUiSession } from "@/components/ui-session-gate";
@@ -56,7 +57,10 @@ function ProvidersSettingsContent() {
   const session = useUiSession();
   const sessionRole = session.status === "authenticated" ? session.session.user.role : undefined;
   // 不变量与踩坑记录见 deriveProviderViewer 的注释：role 只认会话。
-  const currentUser: ProviderViewer | undefined = deriveProviderViewer(sessionRole, viewer.data);
+  const currentUser: ProviderViewer | undefined = useMemo(
+    () => deriveProviderViewer(sessionRole, viewer.data),
+    [sessionRole, viewer.data]
+  );
 
   return (
     <>

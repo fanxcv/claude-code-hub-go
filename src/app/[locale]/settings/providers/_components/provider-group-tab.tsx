@@ -58,6 +58,7 @@ import { ProviderBatchActions, ProviderBatchDialog, ProviderBatchToolbar } from 
 import { BatchTestDialog } from "./batch-test";
 import { InlineEditPopover } from "./inline-edit-popover";
 import { invalidateProviderQueries } from "./invalidate-provider-queries";
+import { useProviderSelection } from "./use-provider-selection";
 
 interface GroupFormState {
   name: string;
@@ -549,71 +550,21 @@ function GroupMembersPanel({
 }: GroupMembersPanelProps) {
   const t = useTranslations("settings.providers.providerGroups");
   const [isMultiSelectMode, setIsMultiSelectMode] = useState(false);
-  const [selectedProviderIds, setSelectedProviderIds] = useState<Set<number>>(new Set());
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [batchActionMode, setBatchActionMode] = useState<BatchActionMode>(null);
   const [testTargets, setTestTargets] = useState<ProviderDisplay[] | null>(null);
 
-  const allSelected =
-    members.length > 0 && members.every((member) => selectedProviderIds.has(member.id));
-
-  const handleSelectAll = useCallback(
-    (checked: boolean) => {
-      setSelectedProviderIds((prev) => {
-        const next = new Set(prev);
-        for (const member of members) {
-          if (checked) {
-            next.add(member.id);
-          } else {
-            next.delete(member.id);
-          }
-        }
-        return next;
-      });
-    },
-    [members]
-  );
-
-  const handleInvertSelection = useCallback(() => {
-    setSelectedProviderIds((prev) => {
-      const next = new Set(prev);
-      for (const member of members) {
-        if (next.has(member.id)) {
-          next.delete(member.id);
-        } else {
-          next.add(member.id);
-        }
-      }
-      return next;
-    });
-  }, [members]);
-
-  const handleSelectByType = useCallback(
-    (type: ProviderDisplay["providerType"]) => {
-      setSelectedProviderIds((prev) => {
-        const next = new Set(prev);
-        for (const member of members) {
-          if (member.providerType === type) {
-            next.add(member.id);
-          }
-        }
-        return next;
-      });
-    },
-    [members]
-  );
-
-  const handleSelectMember = useCallback((providerId: number, checked: boolean) => {
-    setSelectedProviderIds((prev) => {
-      const next = new Set(prev);
-      if (checked) {
-        next.add(providerId);
-      } else {
-        next.delete(providerId);
-      }
-      return next;
-    });
-  }, []);
+  const {
+    selectedProviders,
+    selectedProviderIds,
+    clearSelection,
+    allSelected,
+    handleSelectProvider,
+    handleSelectAll,
+    handleInvertSelection,
+    handleSelectByType,
+    handleSelectByGroup,
+  } = useProviderSelection(members);
 
   const handleOpenBatchEdit = useCallback(() => {
     setBatchActionMode("edit");
@@ -623,25 +574,24 @@ function GroupMembersPanel({
   const handleBatchAction = useCallback(
     (mode: BatchActionMode) => {
       if (mode === "test") {
-        setTestTargets(members.filter((member) => selectedProviderIds.has(member.id)));
+        setTestTargets(selectedProviders);
         return;
       }
       setBatchActionMode(mode);
       setBatchDialogOpen(true);
     },
-    [members, selectedProviderIds]
+    [selectedProviders]
   );
 
-  const handleBatchSuccess = useCallback(() => {
-    setSelectedProviderIds(new Set());
-    setIsMultiSelectMode(false);
-    onSaved();
-  }, [onSaved]);
-
   const handleExitMultiSelectMode = useCallback(() => {
-    setSelectedProviderIds(new Set());
+    clearSelection();
     setIsMultiSelectMode(false);
-  }, []);
+  }, [clearSelection]);
+
+  const handleBatchSuccess = useCallback(() => {
+    handleExitMultiSelectMode();
+    onSaved();
+  }, [handleExitMultiSelectMode, onSaved]);
 
   if (members.length === 0) {
     return (
@@ -675,7 +625,7 @@ function GroupMembersPanel({
               onOpenBatchEdit={handleOpenBatchEdit}
               providers={members}
               onSelectByType={handleSelectByType}
-              onSelectByGroup={() => {}}
+              onSelectByGroup={handleSelectByGroup}
               showSelectByGroup={false}
             />
           ) : null}
@@ -700,7 +650,7 @@ function GroupMembersPanel({
                 canEdit={canEdit}
                 isMultiSelectMode={isMultiSelectMode}
                 isSelected={selectedProviderIds.has(member.id)}
-                onSelectChange={(checked) => handleSelectMember(member.id, checked)}
+                onSelectChange={(checked) => handleSelectProvider(member.id, checked)}
                 onSaved={onSaved}
                 onRequestEditProvider={onRequestEditProvider}
               />
@@ -721,7 +671,7 @@ function GroupMembersPanel({
         mode={batchActionMode}
         onOpenChange={setBatchDialogOpen}
         selectedProviderIds={selectedProviderIds}
-        providers={members}
+        providers={selectedProviders}
         onSuccess={handleBatchSuccess}
       />
 

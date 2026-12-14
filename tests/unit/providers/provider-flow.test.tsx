@@ -166,17 +166,22 @@ function renderWithIntl(node: ReactNode) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
+  const client = new QueryClient();
 
-  act(() => {
-    root.render(
-      <NextIntlClientProvider locale="en" messages={enMessages} timeZone="UTC">
-        <QueryClientProvider client={new QueryClient()}>{node}</QueryClientProvider>
-      </NextIntlClientProvider>
-    );
-  });
+  function rerender(node: ReactNode) {
+    act(() => {
+      root.render(
+        <NextIntlClientProvider locale="en" messages={enMessages} timeZone="UTC">
+          <QueryClientProvider client={client}>{node}</QueryClientProvider>
+        </NextIntlClientProvider>
+      );
+    });
+  }
+  rerender(node);
 
   return {
     container,
+    rerender,
     unmount: () => {
       act(() => root.unmount());
       container.remove();
@@ -395,7 +400,7 @@ describe("ProviderGroupTab group test entry", () => {
     ];
     const noop = () => {};
 
-    const { container, unmount } = renderWithIntl(
+    const { container, rerender, unmount } = renderWithIntl(
       <ProviderGroupTab providers={grouped} isAdmin={true} onRequestEditProvider={noop} />
     );
 
@@ -417,6 +422,12 @@ describe("ProviderGroupTab group test entry", () => {
       captured.batchTest.providers.map((provider) => provider.id).sort((a, b) => a - b)
     ).toEqual([1, 2]);
 
+    rerender(
+      <ProviderGroupTab providers={grouped.slice(1)} isAdmin={true} onRequestEditProvider={noop} />
+    );
+    click(container, "open-batch-edit");
+    expect([...captured.batchDialog.selectedProviderIds]).toEqual([2]);
+    expect(captured.batchDialog.providers.map((provider) => provider.id)).toEqual([2]);
     unmount();
   });
 });
