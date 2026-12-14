@@ -1040,7 +1040,7 @@ func chatEncodeItems(items []Item, idMap map[string]string, loss *LossCollector,
 	messages := []*Value{}
 	pendingMedia := []*Value{}
 	const direction = "request"
-	for index, item := range foldReasoningIntoFollowingAssistant(mergeRenderableItems(items, false), loss) {
+	for index, item := range foldReasoningIntoFollowingAssistant(items, loss) {
 		options := &chatRenderOptions{
 			direction: direction,
 			seed:      strconv.Itoa(index),

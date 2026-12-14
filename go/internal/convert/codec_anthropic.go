@@ -497,10 +497,19 @@ func encodeAnthropicBlock(block Block, seed string, options *anthropicRenderOpti
 		}
 		input := NewObject()
 		if block.Args != "" {
-			if parsed, err := ParseJSON([]byte(block.Args)); err == nil && parsed.IsObject() {
-				input = parsed
-			} else {
+			parsed, err := ParseJSON([]byte(block.Args))
+			switch {
+			case err != nil && options.direction == "response":
+				// 半截 / 非法 JSON 不是可执行的工具输入：响应侧整块不产出，避免把截断参数
+				// 伪装成一次成功的无参调用（客户端会照常执行）。
+				options.loss.Dropped(LossUnknownField, options.direction, "tool_call.input")
+				return nil, false
+			case err != nil || !parsed.IsObject():
+				// 请求侧必须保留块：后面的 tool_result 还指着这个 tool_use_id，丢掉会成
+				// 孤儿引用；非对象 JSON 在 Anthropic 也没有承载位。
 				options.loss.Rewritten(LossUnknownField, options.direction, "tool_call.input")
+			default:
+				input = parsed
 			}
 		}
 		return NewObject().
@@ -620,33 +629,22 @@ func encodeAnthropicMessage(role string, blocks []Block, options *anthropicRende
 		Set("content", NewArray(content...))
 }
 
-// mergeRenderableItems 合并同一上游还原文的多个 tool_result（Anthropic 需要；Chat / Responses 需要各自独立条目）。
-//
-// **不**合并相邻的同 role 消息：Node 的 chat / anthropic 编码器都是「一个 item 一条消息」
-// （`openai-chat/request.ts` 的 encodeItems 逐项 push；测试语料 `request.openai-responses.string-content.*`
-// 钉着「两条相邻 user 不得并成一条」）。合并会改变正文的消息边界与内容拼接结果
-// （实测把 `"a"`+`"b"` 变成一条 `"ab"`），并连带改变上游前缀缓存的分段。
-func mergeRenderableItems(items []Item, mergeToolResults bool) []Item {
-	out := make([]Item, 0, len(items))
-	for _, item := range items {
-		if n := len(out); n > 0 {
-			last := &out[n-1]
-			if mergeToolResults && last.Kind == ItemToolResult && item.Kind == ItemToolResult {
-				last.Blocks = append(last.Blocks, item.Blocks...)
-				if item.IsError {
-					last.IsError = true
-				}
-				continue
-			}
-		}
-		out = append(out, item)
-	}
-	return out
-}
-
 func encodeAnthropicMessages(items []Item, idMap map[string]string, loss *LossCollector, ctx ConvertCtx) []*Value {
 	messages := []*Value{}
-	for index, item := range mergeRenderableItems(items, true) {
+	// 同一轮的多个 tool_result 收进**一条** user 消息（Anthropic 要求成组），但每块各自保留
+	// 自己的 tool_use_id / 内容 / is_error——并成一块等于把结果挂到错误的工具名下。
+	// 相邻的普通 user 消息仍各自成条：合并会改变消息边界与正文拼接结果。
+	toolResults := []*Value{}
+	flushToolResults := func() {
+		if len(toolResults) == 0 {
+			return
+		}
+		messages = append(messages, NewObject().
+			Set("role", NewString("user")).
+			Set("content", NewArray(toolResults...)))
+		toolResults = nil
+	}
+	for index, item := range items {
 		options := &anthropicRenderOptions{
 			direction: "request",
 			seed:      strconv.Itoa(index),
@@ -658,15 +656,15 @@ func encodeAnthropicMessages(items []Item, idMap map[string]string, loss *LossCo
 		}
 		switch item.Kind {
 		case ItemMessage, ItemReasoning:
+			flushToolResults()
 			if rendered := encodeAnthropicMessage(item.Role, item.Blocks, options); rendered != nil {
 				messages = append(messages, rendered)
 			}
 		case ItemToolResult:
-			messages = append(messages, NewObject().
-				Set("role", NewString("user")).
-				Set("content", NewArray(encodeAnthropicToolResult(item, options))))
+			toolResults = append(toolResults, encodeAnthropicToolResult(item, options))
 		}
 	}
+	flushToolResults()
 	// Anthropic 要求首条消息为 user。客户端历史以 assistant 开头（如 chat 源里的预填回复）时，
 	// 直接输出会被上游拒；插一条占位 user（`to_claude_messages_req.go:208-213`）。
 	// 判据取自**渲染结果**而非输入 items：首条 item 可能因无可见内容整条不产出。

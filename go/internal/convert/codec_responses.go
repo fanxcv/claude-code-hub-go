@@ -943,7 +943,7 @@ func responsesFunctionCallOutputItem(item Item, options *responsesRenderOptions)
 
 func responsesEncodeInput(items []Item, idMap map[string]string, loss *LossCollector, ctx ConvertCtx) []*Value {
 	out := []*Value{}
-	for index, item := range mergeRenderableItems(items, false) {
+	for index, item := range items {
 		options := &responsesRenderOptions{
 			direction: "request",
 			seed:      strconv.Itoa(index),

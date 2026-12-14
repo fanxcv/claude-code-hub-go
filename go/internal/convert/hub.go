@@ -989,41 +989,43 @@ func stopReasonFromResponses(status string, hasStatus bool, incompleteReason str
 // 响应体里，而 stop_reason 只在 Anthropic 上游带得了 tool_use（responses 上游的 completed 无
 // 工具语义，chat 上游的 finish_reason 可能缺席）。少了这层兜底，客户端会收到 tool_use 块却拿到
 // end_turn，从而把结果当普通收尾、不去执行工具。
+//
+// 但显式终态（截断 / 过滤）优先于兜底：半截参数不是可执行的 tool_use，被过滤掉的正文也不能
+// 报成功——否则客户端会拿半截参数去执行工具。
 func stopReasonToAnthropic(reason StopReason, hasToolUse bool) string {
+	switch reason {
+	case StopMaxTokens:
+		return "max_tokens"
+	case StopContentFilte:
+		return "refusal"
+	}
 	if hasToolUse {
 		return "tool_use"
 	}
 	switch reason {
-	case StopEndTurn:
-		return "end_turn"
-	case StopMaxTokens:
-		return "max_tokens"
 	case StopSequence:
 		return "stop_sequence"
 	case StopToolUse:
 		return "tool_use"
-	case StopContentFilte:
-		return "refusal"
 	default:
 		return "end_turn"
 	}
 }
 
 // stopReasonToOpenAIChat 渲染 chat 的 finish_reason；hasToolCalls 语义见调用点。
+//
+// 与 anthropic 线同口径：截断 / 过滤优先，工具兜底不得把不完整结果报成 tool_calls。
 func stopReasonToOpenAIChat(reason StopReason, hasToolCalls bool) string {
-	if hasToolCalls || reason == StopToolUse {
-		return "tool_calls"
-	}
 	switch reason {
-	case StopEndTurn, StopSequence:
-		return "stop"
 	case StopMaxTokens:
 		return "length"
 	case StopContentFilte:
 		return "content_filter"
-	default:
-		return "stop"
 	}
+	if hasToolCalls || reason == StopToolUse {
+		return "tool_calls"
+	}
+	return "stop"
 }
 
 // responsesStatus 是 Responses 的 status / incomplete_details 组合。
@@ -1032,23 +1034,25 @@ type responsesStatus struct {
 	IncompleteDetails *Value
 }
 
-func stopReasonToResponses(reason StopReason, toolChoiceRequired bool) responsesStatus {
-	if reason == StopMaxTokens {
-		if toolChoiceRequired {
-			return responsesStatus{Status: "completed"}
-		}
+// stopReasonToResponses 渲染 Responses 的 status / incomplete_details。
+//
+// 第二个参数是历史遗留的「响应里有工具调用」开关（流式调用点仍在传 hasToolCall）：截断优先，
+// 不再参与判定——把带半截参数的截断响应报成 completed，客户端会当成功结果吞下。
+func stopReasonToResponses(reason StopReason, _ bool) responsesStatus {
+	switch reason {
+	case StopMaxTokens:
 		return responsesStatus{
 			Status:            "incomplete",
 			IncompleteDetails: NewObject().Set("reason", NewString("max_output_tokens")),
 		}
-	}
-	if reason == StopContentFilte {
+	case StopContentFilte:
 		return responsesStatus{
 			Status:            "incomplete",
 			IncompleteDetails: NewObject().Set("reason", NewString("content_filter")),
 		}
+	default:
+		return responsesStatus{Status: "completed"}
 	}
-	return responsesStatus{Status: "completed"}
 }
 
 // ---------------------------------------------------------------------------
