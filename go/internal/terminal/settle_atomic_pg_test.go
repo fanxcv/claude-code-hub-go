@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -89,6 +90,38 @@ func readAtomicRowFacts(t *testing.T, pools *store.Pools, id int64) atomicRowFac
 		t.Fatalf("读回账本/outbox 失败: %v", err)
 	}
 	return facts
+}
+
+// 0116 和 0120 捕获投影异常，仅发 WARNING。不能把主行提交当作投影已更新。
+func TestPGAtomicFinalizeWarnings(t *testing.T) {
+	pools := integrationPools(t)
+	settler := newAtomicPGSettler(pools)
+	for _, tc := range []struct {
+		name       string
+		chain      string
+		wantOutbox int
+	}{
+		{"账本供应商编号溢出", `[{"id":2147483648,"statusCode":200}]`, 1},
+		{"成功率状态码溢出", `[{"id":1,"statusCode":2147483648}]`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := newPGRow(t, pools, itKey(t))
+			before := readAtomicRowFacts(t, pools, row.ID)
+			patch := atomicPGSettlement("1.25")
+			patch.ProviderChain = []byte(tc.chain)
+			settled, err := settler.Settle(context.Background(), row.ID, patch)
+			if err != nil || !settled.Committed || !settled.CostWritten || settled.Attempts != 1 {
+				t.Fatalf("投影警告不应回滚或重试主行：%+v err=%v", settled, err)
+			}
+			after := readAtomicRowFacts(t, pools, row.ID)
+			if after.statusCode == nil || *after.statusCode != 200 || after.costUSD == nil || !strings.HasPrefix(*after.costUSD, "1.25") {
+				t.Fatal("主行终态或成本未提交")
+			}
+			if after.ledger != before.ledger || !reflect.DeepEqual(after.ledgerCost, before.ledgerCost) || after.outbox != tc.wantOutbox {
+				t.Fatalf("应保留原账本，outbox=%d；实际账本行数=%d，outbox=%d", tc.wantOutbox, after.ledger, after.outbox)
+			}
+		})
+	}
 }
 
 // 两种 hedge 到达顺序都必须给出同一个总额，且重复投递不重复计费。
