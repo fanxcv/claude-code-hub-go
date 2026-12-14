@@ -196,10 +196,6 @@ func (w *terminalCaptureWriter) UpdateDetailsIfUnfinalized(_ context.Context, _ 
 	return true, nil
 }
 
-func (w *terminalCaptureWriter) UpdateWinnerCost(context.Context, int64, string, []byte) error {
-	return nil
-}
-
 func (w *terminalCaptureWriter) FindModelPrice(context.Context, string) (*store.ModelPrice, error) {
 	return nil, nil
 }

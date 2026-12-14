@@ -128,12 +128,16 @@ func TestSettleDoesNotSettleLeasesWhenNotCommitted(t *testing.T) {
 	}
 }
 
-// 成本写失败时不得结算租约：账本没有这笔而租约少一片，而少掉的切片不会随刷新回来。
-func TestSettleDoesNotSettleLeasesWhenCostWriteFails(t *testing.T) {
+// 成本写失败（原子语句失败）时不得结算租约：账本没有这笔而租约少一片，
+// 而少掉的切片不会随刷新回来。
+func TestSettleDoesNotSettleLeasesWhenWriteFails(t *testing.T) {
 	writer := &fakeWriter{
-		unfinalizedQueue: []unfinalizedResult{{committed: true}},
-		// 三次尝试全部失败：UpdateWinnerCost 会按 MaxAttempts 重试，只给一条错误会被第二次成功洗掉。
-		costQueue: []error{errors.New("成本写失败"), errors.New("成本写失败"), errors.New("成本写失败")},
+		// 三次尝试全部失败：一条瞬时错误会被下一次成功淹掉，故三次都给。
+		unfinalizedQueue: []unfinalizedResult{
+			{err: errors.New("writer lane down")},
+			{err: errors.New("writer lane down")},
+			{err: errors.New("writer lane down")},
+		},
 	}
 	leases := &recordingLeaseSettler{}
 	settler := New(writer, leaseSettleOptions(leases))
@@ -143,8 +147,8 @@ func TestSettleDoesNotSettleLeasesWhenCostWriteFails(t *testing.T) {
 		Cost:            &Cost{Total: "0.25"},
 		LeaseSettlement: leaseSettlementPlan(),
 	})
-	if !errors.Is(err, ErrCostWriteFailed) {
-		t.Fatalf("成本写失败应返回 ErrCostWriteFailed，实际 %v", err)
+	if err == nil {
+		t.Fatal("写入失败必须报错")
 	}
 	if calls := leases.recorded(); len(calls) != 0 {
 		t.Fatalf("成本未入库不得结算租约，实际 %d 次", len(calls))
@@ -204,8 +208,8 @@ func TestSettleResultUnaffectedByLeaseSettler(t *testing.T) {
 	if !result.Committed || !result.CostWritten {
 		t.Fatalf("结算结果应与装配租约前一致: %+v", result)
 	}
-	if writer.costTotal != "0.25" {
-		t.Errorf("成本应已入库，实际 %q", writer.costTotal)
+	if writer.unfinalizedPatch.CostUSD == nil || *writer.unfinalizedPatch.CostUSD != formattedCost(t, "0.25") {
+		t.Errorf("成本应随终态同语句入库，实际 %v", writer.unfinalizedPatch.CostUSD)
 	}
 }
 
@@ -298,8 +302,8 @@ func TestSettleConcurrentCallsSettleLeasesOnce(t *testing.T) {
 	if calls := leases.recorded(); len(calls) != 1 {
 		t.Fatalf("并发结算应恰好扣减一次，实际 %d 次", len(calls))
 	}
-	if writer.costCalls != 1 {
-		t.Fatalf("成本只应写一次，实际 %d 次", writer.costCalls)
+	if writer.writes != 1 {
+		t.Fatalf("带成本的终态只应写一次，实际 %d 次", writer.writes)
 	}
 }
 
@@ -307,7 +311,7 @@ func TestSettleConcurrentCallsSettleLeasesOnce(t *testing.T) {
 type onceWriter struct {
 	mu        sync.Mutex
 	committed bool
-	costCalls int
+	writes    int
 }
 
 func (w *onceWriter) CreateMessageRequest(
@@ -328,14 +332,8 @@ func (w *onceWriter) UpdateDetailsIfUnfinalized(
 		return false, nil
 	}
 	w.committed = true
+	w.writes++
 	return true, nil
-}
-
-func (w *onceWriter) UpdateWinnerCost(_ context.Context, _ int64, _ string, _ []byte) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.costCalls++
-	return nil
 }
 
 func (w *onceWriter) FindModelPrice(_ context.Context, _ string) (*store.ModelPrice, error) {

@@ -90,7 +90,7 @@ var createTimeColumns = []string{
 	"cache_read_input_tokens",
 }
 
-// costTimeColumns 是成本写入路径能触达的监视列（store.UpdateCost / UpdateWinnerCost）。
+// costTimeColumns 是成本写入路径能触达的监视列（store.UpdateCost / store.DetailsPatch.CostUSD）。
 var costTimeColumns = []string{"cost_usd", "cost_breakdown"}
 
 // dbManagedColumns 是不经应用层显式赋值的监视列：created_at 由列默认值 now() 提供，

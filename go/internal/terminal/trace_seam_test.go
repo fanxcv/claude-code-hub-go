@@ -2,7 +2,6 @@ package terminal
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -218,12 +217,10 @@ func TestSettleBlockedWithoutContextDoesNotReport(t *testing.T) {
 	}
 }
 
-// 成本写失败不得报出金额：终态已提交但钱没进账本，报成「有成本」会让观测面与账务面不符。
-func TestTraceCostNotReportedWhenCostWriteFailed(t *testing.T) {
-	writer := &fakeWriter{
-		unfinalizedQueue: []unfinalizedResult{{committed: true}},
-		costQueue:        []error{errors.New("writer lane down")},
-	}
+// 成本未落库时不得报出金额。原子提交后这个窗口只剩一种形态：金额非法（空串、非数字）时
+// 成本列整段不写（既有语义），终态照写——上报不得把这种行说成「有成本」。
+func TestTraceCostNotReportedWhenCostNotWritten(t *testing.T) {
+	writer := &fakeWriter{unfinalizedQueue: []unfinalizedResult{{committed: true}}}
 	tracer := &recordingTracer{}
 	settler := New(writer, Options{
 		MaxAttempts: 1,
@@ -231,12 +228,15 @@ func TestTraceCostNotReportedWhenCostWriteFailed(t *testing.T) {
 		Tracer:      tracer,
 	})
 
-	_, err := settler.SettleContext(context.Background(), traceTestContext(t, 17), Settlement{
+	result, err := settler.SettleContext(context.Background(), traceTestContext(t, 17), Settlement{
 		StatusCode: 200,
-		Cost:       &Cost{Total: "0.012345"},
+		Cost:       &Cost{Total: "not-a-number"},
 	}, nil)
-	if !errors.Is(err, ErrCostWriteFailed) {
-		t.Fatalf("应报 ErrCostWriteFailed，收到 %v", err)
+	if err != nil {
+		t.Fatalf("非法金额不得让结算报错: %v", err)
+	}
+	if !result.Committed || result.CostWritten {
+		t.Fatalf("终态应已提交且成本未写: %+v", result)
 	}
 	records := tracer.recorded()
 	if len(records) != 1 {

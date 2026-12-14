@@ -46,10 +46,12 @@ type Options struct {
 	Queue *WriteQueue
 }
 
-// DefaultMaxAttempts 与 store.UpdateWinnerCost 的重试次数一致。
+// DefaultMaxAttempts 是单条终态语句的尝试上限（含首次）。
+//
+// 只有**一层**：终态与成本在同一句里，不存在「外层重试内层重试」的 3×3 放大。
 const DefaultMaxAttempts = 3
 
-// DefaultBackoff 复刻 store.UpdateWinnerCost 的 50ms × 次数退避。
+// DefaultBackoff 是第 attempt 次失败后的等待（50ms × 次数），与 store 的写退避同量级。
 func DefaultBackoff(attempt int) time.Duration {
 	return time.Duration(50*(attempt+1)) * time.Millisecond
 }
@@ -113,7 +115,7 @@ type Result struct {
 	Queued bool
 	// Attempts 是终态写实际尝试的次数（>=1）。
 	Attempts int
-	// CostWritten 为真表示成本已入库。
+	// CostWritten 为真表示成本已随终态同语句入库。
 	CostWritten bool
 }
 
@@ -123,9 +125,11 @@ type Result struct {
 // 为空时不落库一致）。它不是一个要重试的失败，而是「本请求不记账」这个事实。
 var ErrNoRow = errors.New("terminal: 本次请求没有请求日志行")
 
-// ErrCostWriteFailed 表示终态已提交但成本写入失败。此时 Committed 仍为真：
-// 行已终态、账本行已生成，调用方可以继续发放副作用，但必须把成本缺口报出去，
-// 不得静默吞掉。
+// ErrCostWriteFailed 是兼容遗留：原子提交之后，「终态已提交、成本未写」这个分叉不再
+// 可能发生（二者同一语句），结算路径已不再返回它。保留定义是因为队列统计面与既有
+// 调用方仍按它分类，删掉会把一次纯内部收敛变成跨包契约变更。
+//
+// 真正会与它同形的是**输家**成本没落库（见 forward/hedge.go），那条路在 dataplane 侧。
 var ErrCostWriteFailed = errors.New("terminal: 终态已提交但成本写入失败")
 
 // Settle 执行一次终态结算（无提交后动作）。见 settle 的说明。
@@ -186,13 +190,14 @@ func (s *Settler) settleNow(
 	return result, err
 }
 
-// settleNowInner 是同步写入主体。顺序与理由：
+// settleNowInner 是同步写入主体：**一条**条件 UPDATE 同时写终态、用量与 winner 成本。
 //
-//  1. 先写终态（带 `status_code IS NULL` 谓词），只有赢家才写成本——避免给一个
-//     自己没赢下的行写成本。TS 侧文本顺序是「先成本后终态」，但账本行由触发器在每次
-//     监视列写入后按**行的当前状态**重建，两种顺序的最终账本行相同；先终态在竞争下更安全。
-//  2. 成本走 UpdateWinnerCost：它按 hedge 安全语义写（winner 成本 + 既有 hedge 输家之和），
-//     本波 hedge_losers 恒为空，等价于覆盖写。
+// 为何必须同语句：分两步写会留下一个真实的坏状态——终态先赢、成本再失败，这一行就永久
+// 「已终态而钱没进账本」，而任何重投都被终态谓词拒在门外（patrol 只能事后报缺口）。
+// 同语句后两种结局都干净：提交则三样齐备，失败则一样都没有，可安全重试或重投。
+//
+// 副作用闸门：只有赢了这条语句才发通知、租约、rollup 与 trace；输家（重复投递、patrol
+// 先补）不得发任何一项。
 func (s *Settler) settleNowInner(
 	ctx context.Context,
 	id int64,
@@ -210,30 +215,19 @@ func (s *Settler) settleNowInner(
 		return result, ErrNotSettled
 	}
 
-	if settlement.Cost == nil {
-		// 不计费也要发旁路：public-status 统计的是「请求成不成功」与延迟，与计费无关。
-		// 「有新行」同理：行已在终态上落库，使用记录页该看到它，哪怕它不产生金额。
-		s.notifyNewRow(id)
-		s.recordRollup(ctx, id, settlement)
-		return result, nil
+	// 成本是否随本次提交落库：patch 带了 cost_usd 才算（未计费或金额非法时不带）。
+	result.CostWritten = patch.CostUSD != nil
+	if result.CostWritten {
+		// 租约放在**成本落库之后、其余旁路之前**：租约决定后续请求能不能进（并发下越早
+		// 看到扣减越好），而它成立的前提正是这笔成本已经进了账本。只扣 winner 自身增量
+		// ——输家各自用自己的标记补扣（见 lease_settle.go 头第 3 条）。失败只留痕。
+		s.settleLeases(ctx, id, settlement)
 	}
-	if _, _, err := s.retry(ctx, s.maxAttempts, func() (bool, error) {
-		if err := s.writer.UpdateWinnerCost(ctx, id, settlement.Cost.Total, settlement.Cost.Breakdown); err != nil {
-			return false, err
-		}
-		return true, nil
-	}); err != nil {
-		return result, fmt.Errorf("%w: %w", ErrCostWriteFailed, err)
-	}
-	result.CostWritten = true
-	// 租约结算放在**成本写成功之后、其余旁路之前**：租约决定后续请求能不能进（并发下越早
-	// 看到扣减越好），而它成立的前提正是这笔成本已经进了账本。失败只留痕，不改返回值。
-	s.settleLeases(ctx, id, settlement)
-	// 「有新行」放在成本写之后：与旁路副作用的既有顺序一致（终态 → 计费 → 旁路），
-	// 也让「带金额的行已就绪」成为前端下一次增量拉取看到的状态。
+	// 「有新行」在成本之后：与旁路副作用的既有顺序一致（终态 → 计费 → 旁路），
+	// 也让「带金额的行已就绪」成为前端下一次增量拉取看到的状态。不计费的行同样发：
+	// 使用记录页该看到它，哪怕它不产生金额。
 	s.notifyNewRow(id)
-	// 旁路放在**成本写之后**：与 Node 的副作用顺序一致（终态 → 计费 → 旁路），
-	// 也让「已计费的请求才发统计」这一事实可读。失败只 warn，不影响本函数返回值。
+	// 旁路失败只 warn，不影响本函数返回值。
 	s.recordRollup(ctx, id, settlement)
 	return result, nil
 }
@@ -544,6 +538,8 @@ func (s *Settler) affinityWritebackTarget(
 
 // retry 按注入的退避重试 operation。返回最后一次的提交结果与尝试次数。
 // operation 返回 (false, nil) 是「未赢得该行」这类业务结论，不是错误，不重试。
+// 永久错误（数据/约束/语法类，见 store.IsPermanentError）也不重试：同一句再发一遍
+// 只会把同一笔失败写三次、把尾链拖长。
 func (s *Settler) retry(
 	ctx context.Context,
 	maxAttempts int,
@@ -556,6 +552,9 @@ func (s *Settler) retry(
 			return committed, attempt + 1, nil
 		}
 		lastErr = err
+		if store.IsPermanentError(err) {
+			return false, attempt + 1, err
+		}
 		if attempt < maxAttempts-1 {
 			select {
 			case <-ctx.Done():

@@ -35,11 +35,6 @@ func (w *latencyWriter) UpdateDetailsIfUnfinalized(
 	return w.fakeWriter.UpdateDetailsIfUnfinalized(ctx, id, patch)
 }
 
-func (w *latencyWriter) UpdateWinnerCost(ctx context.Context, id int64, winnerCost string, breakdown []byte) error {
-	time.Sleep(w.roundTrip)
-	return w.fakeWriter.UpdateWinnerCost(ctx, id, winnerCost, breakdown)
-}
-
 func newLatencyWriter(roundTrip time.Duration) *latencyWriter {
 	// 队列里放一条 committed=true：后续调用都复用最后一条结果，故每次都真的写完「终态 + 成本」。
 	return &latencyWriter{

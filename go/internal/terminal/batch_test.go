@@ -228,12 +228,16 @@ func TestAsyncQueueFullFallsBackToSyncWrite(t *testing.T) {
 	}
 }
 
-// 终态提交但成本写失败：必须计数成 cost_gap 并留 warn，而不是静默。
-func TestAsyncQueueCountsCostGap(t *testing.T) {
-	writer := &fakeWriter{
-		unfinalizedQueue: []unfinalizedResult{{committed: true}},
-		costQueue:        []error{errors.New("writer lane down")},
-	}
+// 终态写失败（原子语句含成本）：必须计数成 failed 并由等待面报出真实错误。
+//
+// 原子提交之下不再存在「终态已提交、成本未落库」这一类，因此 cost_gap 恒为 0——
+// 这个断言本身就是不变式：一旦有人把两步写改回来，它会立刻红。
+func TestAsyncQueueReportsAtomicWriteFailure(t *testing.T) {
+	writer := &fakeWriter{unfinalizedQueue: []unfinalizedResult{
+		{err: errors.New("writer lane down")},
+		{err: errors.New("writer lane down")},
+		{err: errors.New("writer lane down")},
+	}}
 	logger := &debugRecordingLogger{}
 	queue, settler := newAsyncFixture(t, writer, AsyncOptions{
 		MaxPending: 8, BatchSize: 1, FlushInterval: time.Hour, Logger: logger,
@@ -245,13 +249,13 @@ func TestAsyncQueueCountsCostGap(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	// 成本没落库就不是「已落库」：等待面必须把失败报出来，而不是报成功。
-	if err := queue.AwaitSettlement(ctx, 11); !errors.Is(err, ErrCostWriteFailed) {
-		t.Fatalf("成本写失败必须由等待面暴露（ErrCostWriteFailed），收到 %v", err)
+	// 没落库就不是「已落库」：等待面必须把失败报出来，而不是报成功。
+	if err := queue.AwaitSettlement(ctx, 11); err == nil {
+		t.Fatal("写入失败必须由等待面暴露")
 	}
 	stats := queue.Stats()
-	if stats.CostGap != 1 || stats.Failed != 1 {
-		t.Fatalf("「终态已提交、成本未落库」必须计入 cost_gap：%+v", stats)
+	if stats.Failed != 1 || stats.CostGap != 0 {
+		t.Fatalf("写失败应计 failed、不得计 cost_gap：%+v", stats)
 	}
 	if stats.Rows != 0 {
 		t.Fatalf("写入失败的条目不得计入 Rows（否则落库量虚高）：%+v", stats)

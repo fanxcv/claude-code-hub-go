@@ -38,7 +38,8 @@ func (w *rollupTestWriter) FindRollupFacts(_ context.Context, id int64) (*store.
 	return w.facts, nil
 }
 
-// commitRecordingOrderWriter 把「终态提交」与「成本写入」也记进同一条调用序。
+// commitRecordingOrderWriter 把「终态提交」也记进同一条调用序。终态与成本已是同一条语句，
+// 故这里只有一个标记。
 type commitRecordingOrderWriter struct {
 	*rollupTestWriter
 }
@@ -50,16 +51,6 @@ func (w *commitRecordingOrderWriter) UpdateDetailsIfUnfinalized(
 ) (bool, error) {
 	*w.sequence = append(*w.sequence, "terminal")
 	return w.rollupTestWriter.UpdateDetailsIfUnfinalized(ctx, id, patch)
-}
-
-func (w *commitRecordingOrderWriter) UpdateWinnerCost(
-	ctx context.Context,
-	id int64,
-	winnerCost string,
-	costBreakdown []byte,
-) error {
-	*w.sequence = append(*w.sequence, "cost")
-	return w.rollupTestWriter.UpdateWinnerCost(ctx, id, winnerCost, costBreakdown)
 }
 
 // recordingRecorder 记录收到的事件（并把它自己记进调用序）。
@@ -78,7 +69,7 @@ type recordingLogger struct{ events []string }
 
 func (l *recordingLogger) Warn(event string, _ map[string]any) { l.events = append(l.events, event) }
 
-func newRollupSettleFixture(committed bool, withCost bool) (
+func newRollupSettleFixture(committed bool) (
 	*commitRecordingOrderWriter, *recordingRecorder, *recordingLogger, *[]string,
 ) {
 	inner := &fakeWriter{unfinalizedQueue: []unfinalizedResult{{committed: committed}}}
@@ -95,18 +86,15 @@ func newRollupSettleFixture(committed bool, withCost bool) (
 	}}
 	recorder := &recordingRecorder{sequence: sequence}
 	logger := &recordingLogger{}
-	if !withCost {
-		return writer, recorder, logger, sequence
-	}
 	return writer, recorder, logger, sequence
 }
 
 func ptr(value string) *string { return &value }
 func ptrInt(value int) *int    { return &value }
 
-// TestSettleRollupRunsAfterTerminalAndCost 钉住调用序：终态 → 成本 → 行事实 → 旁路。
-func TestSettleRollupRunsAfterTerminalAndCost(t *testing.T) {
-	writer, recorder, logger, sequence := newRollupSettleFixture(true, true)
+// TestSettleRollupRunsAfterTerminalCommit 钉住调用序：终态+成本（同一条语句）→ 行事实 → 旁路。
+func TestSettleRollupRunsAfterTerminalCommit(t *testing.T) {
+	writer, recorder, logger, sequence := newRollupSettleFixture(true)
 	settler := New(writer, Options{Rollup: recorder, Logger: logger, Backoff: func(int) time.Duration { return 0 }})
 
 	total := "0.25"
@@ -127,7 +115,7 @@ func TestSettleRollupRunsAfterTerminalAndCost(t *testing.T) {
 		t.Fatalf("应提交终态并写入成本：%+v", result)
 	}
 
-	want := []string{"terminal", "cost", "facts", "rollup"}
+	want := []string{"terminal", "facts", "rollup"}
 	if len(*sequence) != len(want) {
 		t.Fatalf("调用序不符：got %v want %v", *sequence, want)
 	}
@@ -171,7 +159,7 @@ func TestSettleRollupRunsAfterTerminalAndCost(t *testing.T) {
 // TestSettleRollupFailureDoesNotAffectSettlement 是**反证**：人为让旁路报错 →
 // 结算仍成功（终态已提交、成本已写）、返回值没有错误、只多一条 warn。
 func TestSettleRollupFailureDoesNotAffectSettlement(t *testing.T) {
-	writer, recorder, logger, _ := newRollupSettleFixture(true, true)
+	writer, recorder, logger, _ := newRollupSettleFixture(true)
 	writer.rollupTestWriter.factsErr = errors.New("boom: 行事实读不到")
 
 	settler := New(writer, Options{Rollup: recorder, Logger: logger, Backoff: func(int) time.Duration { return 0 }})
@@ -198,7 +186,7 @@ func TestSettleRollupFailureDoesNotAffectSettlement(t *testing.T) {
 //
 // 这条同时是「重复计数」的闸：重复结算会拿到 committed=false，于是不会写第二次增量。
 func TestSettleRollupSkippedWhenNotCommitted(t *testing.T) {
-	writer, recorder, logger, sequence := newRollupSettleFixture(false, true)
+	writer, recorder, logger, sequence := newRollupSettleFixture(false)
 	settler := New(writer, Options{Rollup: recorder, Logger: logger, Backoff: func(int) time.Duration { return 0 }})
 
 	if _, err := settler.Settle(context.Background(), 9, Settlement{StatusCode: 200, Cost: &Cost{Total: "0.1"}}); !errors.Is(err, ErrNotSettled) {
@@ -217,7 +205,7 @@ func TestSettleRollupSkippedWhenNotCommitted(t *testing.T) {
 
 // TestSettleWithoutRollupReadsNothing 钉住「未装配零成本」：Rollup 为 nil 时不产生任何回读。
 func TestSettleWithoutRollupReadsNothing(t *testing.T) {
-	writer, _, logger, sequence := newRollupSettleFixture(true, true)
+	writer, _, logger, sequence := newRollupSettleFixture(true)
 	settler := New(writer, Options{Logger: logger, Backoff: func(int) time.Duration { return 0 }})
 
 	if _, err := settler.Settle(context.Background(), 11, Settlement{StatusCode: 200, Cost: &Cost{Total: "0.1"}}); err != nil {

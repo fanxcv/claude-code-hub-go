@@ -199,5 +199,10 @@ func (s Settlement) toPatch() (store.DetailsPatch, error) {
 		cacheTTL := s.Usage.CacheTTL
 		patch.CacheTTLApplied = &cacheTTL
 	}
+	// 成本与终态同语句落库（见 store.DetailsPatch.CostUSD）。本次真的写不写成本，
+	// 唯一判据就是 patch.CostUSD 是否被置位——调用方据此决租约与观测。
+	if s.Cost != nil {
+		patch, _ = patch.WithWinnerCost(s.Cost.Total, s.Cost.Breakdown)
+	}
 	return patch, nil
 }

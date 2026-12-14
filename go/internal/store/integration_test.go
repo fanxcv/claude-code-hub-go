@@ -173,8 +173,18 @@ func TestIntegrationWinnerCostAddsLosses(t *testing.T) {
 	if err := pools.AddHedgeLoserCost(ctx, created.ID, "0.5", HedgeLoserEntry{ProviderID: 3, AttemptNumber: 1}); err != nil {
 		t.Fatalf("累加输家成本失败: %v", err)
 	}
-	if err := pools.UpdateWinnerCost(ctx, created.ID, "1.25", []byte(`{"total":1.25}`)); err != nil {
-		t.Fatalf("写入 winner 成本失败: %v", err)
+	// 终态与 winner 成本同语句写入：输家先到，故这笔必须把它带上。
+	statusCode := 200
+	patch, billed := DetailsPatch{StatusCode: &statusCode}.WithWinnerCost("1.25", []byte(`{"total":1.25}`))
+	if !billed {
+		t.Fatal("合法成本应当被接受")
+	}
+	won, err := pools.UpdateDetailsIfUnfinalized(ctx, created.ID, patch)
+	if err != nil {
+		t.Fatalf("原子终态写失败: %v", err)
+	}
+	if !won {
+		t.Fatal("首次终态写必须赢下该行")
 	}
 
 	cost, err := pools.FindCostUSD(ctx, created.ID)

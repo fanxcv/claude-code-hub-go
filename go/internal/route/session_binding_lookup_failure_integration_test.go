@@ -45,8 +45,6 @@ func (lookupFailureWriter) UpdateDetailsIfUnfinalized(context.Context, int64, st
 	return true, nil
 }
 
-func (lookupFailureWriter) UpdateWinnerCost(context.Context, int64, string, []byte) error { return nil }
-
 func (lookupFailureWriter) FindModelPrice(context.Context, string) (*store.ModelPrice, error) {
 	return nil, errors.New("lookupfailure: 本用例不查价")
 }

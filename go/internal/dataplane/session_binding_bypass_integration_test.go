@@ -85,8 +85,6 @@ func (crossLayerWriter) UpdateDetailsIfUnfinalized(context.Context, int64, store
 	return true, nil
 }
 
-func (crossLayerWriter) UpdateWinnerCost(context.Context, int64, string, []byte) error { return nil }
-
 func (crossLayerWriter) FindModelPrice(context.Context, string) (*store.ModelPrice, error) {
 	return nil, errors.New("crosslayer: 本用例不查价")
 }

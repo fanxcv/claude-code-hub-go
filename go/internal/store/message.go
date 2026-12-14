@@ -337,6 +337,12 @@ type DetailsPatch struct {
 	// Node 在建行时写（message-service.ts:125-126），Go 在终态写；理由与残余风险见
 	CostMultiplier      *string
 	GroupCostMultiplier *string
+	// CostUSD / CostBreakdown 是本行 winner 成本的写入位，与 status_code **同语句**落库：
+	// 终态与计费要么都成立、要么都不成立，不会留下「已终态而钱没进账本」的行。
+	// 金额与**既有** hedge 输家成本求和后覆盖写入（输家引流是独立语句并自带幂等谓词，
+	// 故「输家先到」与「胜者先到」两种顺序都算对，见 AddHedgeLoserCost）。
+	CostUSD             *string
+	CostBreakdown       []byte
 	ProviderChain       []byte
 	RoutingTrace        []byte
 	ErrorMessage        *string
@@ -438,6 +444,22 @@ func (patch DetailsPatch) clauses() []setClause {
 	}
 	if patch.GroupCostMultiplier != nil {
 		add("group_cost_multiplier", "::numeric", *patch.GroupCostMultiplier)
+	}
+	// winner 成本是「本次金额 + 行上已有的 hedge 输家合计」：同一条语句里读到的
+	// hedge_losers 是**更新前**的值，故与随后才到的输家累加不重不漏。
+	if patch.CostUSD != nil {
+		clauses = append(clauses, setClause{
+			column: "cost_usd",
+			cast:   "::numeric",
+			value:  *patch.CostUSD,
+			expr: `%s + COALESCE((
+			SELECT SUM((entry->>'costUsd')::numeric)
+			FROM jsonb_array_elements(COALESCE("hedge_losers", '[]'::jsonb)) AS entry
+		), 0)`,
+		})
+	}
+	if patch.CostBreakdown != nil {
+		add("cost_breakdown", "::jsonb", patch.CostBreakdown)
 	}
 	if patch.ProviderChain != nil {
 		add("provider_chain", "::jsonb", patch.ProviderChain)
@@ -652,61 +674,20 @@ func (p *Pools) UpdateCost(ctx context.Context, id int64, costUSD string) error 
 	return nil
 }
 
-// UpdateWinnerCost 复刻 updateMessageRequestWinnerCost：winner 成本与既有 hedge 输家成本
-// 之和相加后覆盖写入；带 3 次重试与 50ms × 次数 的退避。
-func (p *Pools) UpdateWinnerCost(
-	ctx context.Context,
-	id int64,
-	winnerCost string,
-	costBreakdown []byte,
-) error {
-	formatted, ok := FormatCostForStorage(winnerCost)
-	if !ok {
-		return nil
-	}
-	pool, err := p.Writer()
-	if err != nil {
-		return err
-	}
-
-	query := `UPDATE message_request SET
-			cost_usd = $1::numeric + COALESCE((
-				SELECT SUM((entry->>'costUsd')::numeric)
-				FROM jsonb_array_elements(COALESCE(hedge_losers, '[]'::jsonb)) AS entry
-			), 0),
-			"updated_at" = now()`
-	args := []any{formatted}
-	if costBreakdown != nil {
-		query += fmt.Sprintf(", cost_breakdown = $%d::jsonb", len(args)+1)
-		args = append(args, costBreakdown)
-	}
-	args = append(args, id)
-	query += fmt.Sprintf(" WHERE id = $%d", len(args))
-
-	if err := execWithRetry(ctx, pool, query, args...); err != nil {
-		return fmt.Errorf("store: 更新 winner 成本失败: %w", err)
-	}
-	return nil
-}
-
-// execWithRetry 以 3 次尝试与 50ms × 次数 的退避执行一条写语句。
+// WithWinnerCost 把 winner 成本与其明细并入 patch，返回新 patch 与是否真的要写成本。
 //
-// 与 terminal/settle.go 的重试语义一致：瞬时冲突重试，其余错误同样重试到上限
-// （调用方拿到的仍是原始错误，不吞错）。
-func execWithRetry(ctx context.Context, pool *Pool, query string, args ...any) error {
-	const maxAttempts = 3
-	lastErr := error(nil)
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if _, err := pool.Exec(ctx, query, args...); err != nil {
-			lastErr = err
-			if attempt < maxAttempts-1 {
-				time.Sleep(time.Duration(50*(attempt+1)) * time.Millisecond)
-			}
-			continue
-		}
-		return nil
+// 无效金额（空串、非数字）按既有语义整段跳过：返回原 patch 与 false，终态照写、成本不写也不报错。
+// 金额只在这里格式化（写库形状即 CostScale 位定点），调用方不得自备另一份口径。
+func (patch DetailsPatch) WithWinnerCost(costUSD string, breakdown []byte) (DetailsPatch, bool) {
+	formatted, ok := FormatCostForStorage(costUSD)
+	if !ok {
+		return patch, false
 	}
-	return lastErr
+	patch.CostUSD = &formatted
+	if len(breakdown) > 0 {
+		patch.CostBreakdown = breakdown
+	}
+	return patch, true
 }
 
 // HedgeLoserEntry 复刻 src/types/cost-breakdown.ts 的 HedgeLoserBilling。

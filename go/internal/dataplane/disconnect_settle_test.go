@@ -58,15 +58,6 @@ func (w slowTerminalWriter) UpdateDetailsIfUnfinalized(
 	return w.inner.UpdateDetailsIfUnfinalized(ctx, id, patch)
 }
 
-func (w slowTerminalWriter) UpdateWinnerCost(
-	ctx context.Context,
-	id int64,
-	winnerCost string,
-	costBreakdown []byte,
-) error {
-	return w.inner.UpdateWinnerCost(ctx, id, winnerCost, costBreakdown)
-}
-
 func (w slowTerminalWriter) FindModelPrice(ctx context.Context, modelName string) (*store.ModelPrice, error) {
 	return w.inner.FindModelPrice(ctx, modelName)
 }

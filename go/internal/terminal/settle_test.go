@@ -25,11 +25,6 @@ type fakeWriter struct {
 	unfinalizedIDs   []int64
 	unfinalizedPatch store.DetailsPatch
 
-	costQueue   []error
-	costCalls   int
-	costTotal   string
-	costPayload []byte
-
 	price    *store.ModelPrice
 	priceErr error
 }
@@ -75,24 +70,6 @@ func (f *fakeWriter) UpdateDetailsIfUnfinalized(
 	return result.committed, result.err
 }
 
-func (f *fakeWriter) UpdateWinnerCost(
-	_ context.Context,
-	_ int64,
-	winnerCost string,
-	costBreakdown []byte,
-) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.costTotal = winnerCost
-	f.costPayload = costBreakdown
-	index := f.costCalls
-	f.costCalls++
-	if index >= len(f.costQueue) {
-		return nil
-	}
-	return f.costQueue[index]
-}
-
 func (f *fakeWriter) FindModelPrice(
 	_ context.Context,
 	_ string,
@@ -107,6 +84,16 @@ func (f *fakeWriter) FindModelPrice(
 
 func noBackoff() Options {
 	return Options{MaxAttempts: 3, Backoff: func(int) time.Duration { return 0 }}
+}
+
+// formattedCost 返回写库口径的成本文本：断言成本列时必须用它，而不是手写小数位。
+func formattedCost(t *testing.T, value string) string {
+	t.Helper()
+	formatted, ok := store.FormatCostForStorage(value)
+	if !ok {
+		t.Fatalf("成本 %q 应可格式化", value)
+	}
+	return formatted
 }
 
 func okSettlement(cost *Cost) Settlement {
@@ -139,15 +126,18 @@ func TestSettleWinsTerminalAndWritesCost(t *testing.T) {
 	if result.Attempts != 1 {
 		t.Fatalf("尝试次数 = %d, want 1", result.Attempts)
 	}
-	if writer.unfinalizedCalls != 1 || writer.costCalls != 1 {
-		t.Fatalf("调用次数 = 终态 %d / 成本 %d, want 1/1", writer.unfinalizedCalls, writer.costCalls)
+	if writer.unfinalizedCalls != 1 {
+		t.Fatalf("终态与成本必须同一条语句写完，实际调用 %d 次", writer.unfinalizedCalls)
 	}
-	if writer.costTotal != "0.000024" {
-		t.Fatalf("写入的成本 = %q", writer.costTotal)
+	if writer.unfinalizedPatch.CostUSD == nil || *writer.unfinalizedPatch.CostUSD != formattedCost(t, "0.000024") {
+		t.Fatalf("写入的成本 = %v", writer.unfinalizedPatch.CostUSD)
+	}
+	if string(writer.unfinalizedPatch.CostBreakdown) != `{"total":"0.000024"}` {
+		t.Fatalf("成本明细应同语句落库，实际 %s", writer.unfinalizedPatch.CostBreakdown)
 	}
 }
 
-// 竞态落败：谓词没匹配到行 → ErrNotSettled，且**不得**写成本。
+// 竞态落败：谓词没匹配到行 → ErrNotSettled，且不得把本次当成「成本已写」。
 func TestSettleLosingRaceDoesNotWriteCost(t *testing.T) {
 	writer := &fakeWriter{unfinalizedQueue: []unfinalizedResult{{committed: false}}}
 	cost := &Cost{Total: "0.000024"}
@@ -159,8 +149,12 @@ func TestSettleLosingRaceDoesNotWriteCost(t *testing.T) {
 	if result.Committed {
 		t.Fatal("落败时 Committed 必须为 false")
 	}
-	if writer.costCalls != 0 {
-		t.Fatalf("落败时不得写成本，实际调用 %d 次", writer.costCalls)
+	if result.CostWritten {
+		t.Fatal("落败时 CostWritten 必须为 false（成本随终态一起没写）")
+	}
+	// 落败是业务结论而不是写入错误，不得重试（重试只会重复撞同一行已终态的谓词）。
+	if writer.unfinalizedCalls != 1 {
+		t.Fatalf("落败不得重试，实际调用 %d 次", writer.unfinalizedCalls)
 	}
 }
 
@@ -207,27 +201,28 @@ func TestSettleExhaustsAttempts(t *testing.T) {
 	}
 }
 
-// 成本写失败：终态已提交（Committed=true）但必须报出 ErrCostWriteFailed，
-// 让调用方知道账面上缺了成本，而不是静默成功。
-func TestSettleReportsCostWriteFailure(t *testing.T) {
-	writer := &fakeWriter{
-		unfinalizedQueue: []unfinalizedResult{{committed: true}},
-		costQueue:        []error{errors.New("cost-boom-1"), errors.New("cost-boom-2"), errors.New("cost-boom-3")},
-	}
+// 原子写失败：终态与成本一样都没落库，所以既不能报 Committed，也不能报成「成本缺口」
+// （那个分叉已不可能发生：二者同一语句）。
+func TestSettleAtomicWriteFailureLeavesNothingCommitted(t *testing.T) {
+	writer := &fakeWriter{unfinalizedQueue: []unfinalizedResult{
+		{err: errors.New("cost-boom-1")},
+		{err: errors.New("cost-boom-2")},
+		{err: errors.New("cost-boom-3")},
+	}}
 
 	result, err := New(writer, noBackoff()).Settle(
 		context.Background(), 42, okSettlement(&Cost{Total: "0.000024"}))
-	if !errors.Is(err, ErrCostWriteFailed) {
-		t.Fatalf("应返回 ErrCostWriteFailed，得到 %v", err)
+	if err == nil || !strings.Contains(err.Error(), "cost-boom-3") {
+		t.Fatalf("应透出最后一次写入错误，得到 %v", err)
 	}
-	if !result.Committed {
-		t.Fatal("终态已提交，Committed 必须为 true")
+	if errors.Is(err, ErrCostWriteFailed) {
+		t.Fatalf("原子写失败不是成本缺口，得到 %v", err)
 	}
-	if result.CostWritten {
-		t.Fatal("成本未写下时 CostWritten 必须为 false")
+	if result.Committed || result.CostWritten {
+		t.Fatalf("写失败时终态与成本都不得报成已落库：%+v", result)
 	}
-	if writer.costCalls != 3 {
-		t.Fatalf("成本写应重试 3 次，实际 %d 次", writer.costCalls)
+	if writer.unfinalizedCalls != 3 {
+		t.Fatalf("瞬时错误应重试到上限（3 次），实际 %d 次", writer.unfinalizedCalls)
 	}
 }
 
@@ -317,22 +312,21 @@ func TestSettleBlockedRequiresStatusCodeBeforeCreate(t *testing.T) {
 	}
 }
 
-// 先终态后成本的顺序：成本语句不得先于终态语句。
-func TestSettleWritesTerminalBeforeCost(t *testing.T) {
+// 终态与成本在同一条语句里：一次调用就带齐 outbox 监视列与成本列，不存在第二条写语句。
+func TestSettleWritesTerminalAndCostInOneStatement(t *testing.T) {
 	writer := &fakeWriter{unfinalizedQueue: []unfinalizedResult{{committed: true}}}
 	if _, err := New(writer, noBackoff()).Settle(
-		context.Background(), 42, okSettlement(&Cost{Total: "0.1"})); err != nil {
+		context.Background(), 42, okSettlement(&Cost{Total: "0.1", Breakdown: []byte(`{"total":"0.1"}`)})); err != nil {
 		t.Fatalf("结算失败: %v", err)
 	}
-	if writer.unfinalizedCalls != 1 || writer.costCalls != 1 {
-		t.Fatalf("终态 %d 次 / 成本 %d 次", writer.unfinalizedCalls, writer.costCalls)
+	if writer.unfinalizedCalls != 1 {
+		t.Fatalf("终态与成本应只写一次，实际 %d 次", writer.unfinalizedCalls)
 	}
-	// fakeWriter 的 UpdateWinnerCost 只有在前者被调用后才可能被调用；这里再断言终态
-	// patch 确实把本次请求可用的 outbox 监视列都放进了同一条语句，避免「顺序对但语句残缺」。
+	// 断言这条唯一的语句既带 outbox 监视列、又带成本列，避免「只发一条但语句残缺」。
 	query, _ := store.BuildDetailsPatchQuery(42, writer.unfinalizedPatch)
-	for _, column := range []string{"status_code", "duration_ms", "provider_chain"} {
+	for _, column := range []string{"status_code", "duration_ms", "provider_chain", "cost_usd", "cost_breakdown"} {
 		if !strings.Contains(query, `"`+column+`" = $`) {
-			t.Fatalf("终态语句缺少 outbox 监视列 %s: %s", column, query)
+			t.Fatalf("终态语句缺少列 %s: %s", column, query)
 		}
 	}
 	// error_message 与 blocked_by 在成功路径上本就没有值（不写即保持 NULL）；

@@ -65,10 +65,6 @@ func (alwaysCommitWriter) UpdateDetailsIfUnfinalized(
 	return true, nil
 }
 
-func (alwaysCommitWriter) UpdateWinnerCost(_ context.Context, _ int64, _ string, _ []byte) error {
-	return nil
-}
-
 func (alwaysCommitWriter) FindModelPrice(_ context.Context, _ string) (*store.ModelPrice, error) {
 	return nil, nil
 }

@@ -86,8 +86,9 @@ type QueueStats struct {
 	// NotSettled 是「未赢得该行」的幂等结论条数（重复投递、patrol 先补了终态）：
 	// 既不是失败，也不是本队列写下的行。
 	NotSettled int64
-	// CostGap 是「终态已提交、成本未落库」的次数：这些行的 cost_usd 为 NULL，
-	// 收入会少计。设计稿要求把它显式暴露出来，不掩盖。
+	// CostGap 是「终态已提交、成本未落库」的次数。
+	// 成本与终态已收敛为同一条语句（见 terminal.Settler.settleNowInner），这个计数
+	// 已不可能增长；保留字段只为既有的统计读法不破。
 	CostGap int64
 }
 
@@ -155,6 +156,8 @@ type WriteQueue struct {
 	inflight map[int64]*asyncEntry
 	// finished 是已完成条目的**短期墓碑**：键是有行 id 的条目，值是该条的写入失败。
 	// 只记失败：成功对等待方就是 nil，而 nil 也是「不在队列」的结论，无需入表。
+	// 同 id 成功重投时**抹掉**旧墓碑（见 forgetFailureLocked）：否则迟到查询会拿到一条
+	// 已被这次成功推翻的失败结论。
 	finished map[int64]error
 	// finishedOrder 是墓碑的入表顺序（FIFO 淘汰用），与 finished 同锁维护。
 	finishedOrder []int64
@@ -469,6 +472,7 @@ func (q *WriteQueue) process(entry *asyncEntry) {
 		entry.failure = err
 		q.failed.Add(1)
 		q.pendingFailures.Add(1)
+		// 原子提交下终态与成本不会分叉，这里恒为 false；保留是为既有统计读法不变。
 		costGap := errors.Is(err, ErrCostWriteFailed)
 		if costGap {
 			q.costGap.Add(1)
@@ -496,20 +500,44 @@ func (q *WriteQueue) addPendingLocked(entry *asyncEntry) {
 	}
 }
 
-// finishEntry 放行等待者并注销登记；失败结论转入墓碑，供迟到查询取回。
+// finishEntry 注销登记、更新墓碑，然后放行等待者。
+//
+// done 最后关：等待者一醒来就必须能读到稳定结论——成功重投已抹掉旧墓碑、
+// pending 已减一。反过来（先关 done 再记账）会留一个窗口：等待方看到「成功」，
+// 而同 id 的旧失败墓碑还没被抹掉。
 func (q *WriteQueue) finishEntry(entry *asyncEntry) {
-	close(entry.done)
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if entry.id > 0 && q.inflight[entry.id] == entry {
 		delete(q.inflight, entry.id)
 		if entry.failure != nil {
 			q.rememberFailureLocked(entry.id, entry.failure)
+		} else {
+			// 成功重投抹掉上一轮的失败墓碑。窗口是真实的：同 id 先失败（writer 道抽风、
+			// 满队列降级后的那次也失败）、随后重投成功，此时旧墓碑会让迟到的 AwaitSettlement
+			// 报「没落库」，而这一行其实已经落了。归属由上面那句 inflight 判定保证：
+			// 只有**本条**写完、且它仍是该 id 的登记时，才动墓碑。
+			q.forgetFailureLocked(entry.id)
 		}
 	}
 	q.pending--
 	if q.pending == 0 {
 		close(q.idle)
+	}
+	q.mu.Unlock()
+	close(entry.done)
+}
+
+// forgetFailureLocked 抹掉一条已不成立的失败墓碑（连同它的 FIFO 占位）；**前提是已持 q.mu**。
+func (q *WriteQueue) forgetFailureLocked(id int64) {
+	if _, exists := q.finished[id]; !exists {
+		return
+	}
+	delete(q.finished, id)
+	for index, candidate := range q.finishedOrder {
+		if candidate == id {
+			q.finishedOrder = append(q.finishedOrder[:index], q.finishedOrder[index+1:]...)
+			return
+		}
 	}
 }
 

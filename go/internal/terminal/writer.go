@@ -23,7 +23,6 @@ type Writer interface {
 		id int64,
 		patch store.DetailsPatch,
 	) (bool, error)
-	UpdateWinnerCost(ctx context.Context, id int64, winnerCost string, costBreakdown []byte) error
 	FindModelPrice(ctx context.Context, modelName string) (*store.ModelPrice, error)
 }
 
@@ -45,15 +44,6 @@ func (w StoreWriter) UpdateDetailsIfUnfinalized(
 	patch store.DetailsPatch,
 ) (bool, error) {
 	return w.Pools.UpdateDetailsIfUnfinalized(ctx, id, patch)
-}
-
-func (w StoreWriter) UpdateWinnerCost(
-	ctx context.Context,
-	id int64,
-	winnerCost string,
-	costBreakdown []byte,
-) error {
-	return w.Pools.UpdateWinnerCost(ctx, id, winnerCost, costBreakdown)
 }
 
 func (w StoreWriter) FindModelPrice(ctx context.Context, modelName string) (*store.ModelPrice, error) {

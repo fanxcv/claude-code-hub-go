@@ -280,7 +280,7 @@ func (b *hedgeLoserBiller) BillLoser(ctx context.Context, bill forward.HedgeLose
 
 // settleLoserLease 把这条输家成本增量结算到判定时用过的切片上。
 //
-// 为什么输家要单独结算而不是等胜者那一笔：store.UpdateWinnerCost 只把 winner 自己的成本
+// 为什么输家要单独结算而不是等胜者那一笔：终态那条原子语句只把 winner 自己的成本
 // 写入（已入库的输家另由子查询求和加入），而输家引流在后台完成（forward 的 billLoser，
 // fire-and-forget）——胜者结算与输家写入的先后顺序不确定：输家先入库时它已被胜者那一笔
 // 的求和包含，但胜者传的是 winner 自己的成本，故不会重复扣；输家后入库时由它自己的标记补扣。
