@@ -26,6 +26,8 @@ type Scheduler struct {
 	logger *logx.Logger
 	// stagger 是相邻任务的启动延迟差。
 	stagger time.Duration
+	// heavy 是跨任务共享的重任务预算。
+	heavy *HeavyBudget
 
 	mu    sync.Mutex
 	tasks []*scheduledTask
@@ -49,6 +51,9 @@ type Task struct {
 	Interval time.Duration
 	// Timeout 是单次执行的超时上限；<=0 时取 defaultTaskTimeout。
 	Timeout time.Duration
+	// Heavy 标记重任务：并发受 SchedulerOptions.HeavyBudget 限制（boot 给 jobs 与 ops
+	// 各一份 1 槽预算，合计最多 2 个重任务）。普通轮询不要标，否则会互相饿死。
+	Heavy bool
 	// Run 是任务本体；必须尊重 ctx 的取消。
 	Run func(ctx context.Context) error
 }
@@ -62,12 +67,82 @@ const defaultTaskTimeout = 10 * time.Minute
 // defaultStagger 是相邻任务的启动延迟差。
 const defaultStagger = 3 * time.Second
 
+// defaultHeavySlots 是单个调度器同时驻留的重任务上限。
+//
+// 重任务指单轮会占用数十 MB 或扫大表的任务。boot 给 jobs 调度器与 ops 运行时各一份 1 槽预算：
+// 价格同步与回填因此互斥，ops 的大批量任务也串行；跨两类合计最多 2 个重任务（改前启动期
+// 最多可同时驻留 6 个）。两槽而不是共用一个 2 槽池，是为了让 ops 的长批处理拿不走调度器的槽位。
+const defaultHeavySlots = 1
+
+// heavyWaitLog 是重任务等槽位超过多久后记一条等待日志。
+const heavyWaitLog = time.Second
+
+// HeavyBudget 是重任务并发预算。
+//
+// 零值不可用；用 NewHeavyBudget 构造。nil 指针上的方法会退化为「不限制」，
+// 供未装配预算的单元测试与可缺席的运行时使用。
+type HeavyBudget struct {
+	slots chan struct{}
+}
+
+// NewHeavyBudget 建一个并发上限为 limit 的预算；limit<=0 取 defaultHeavySlots。
+func NewHeavyBudget(limit int) *HeavyBudget {
+	if limit <= 0 {
+		limit = defaultHeavySlots
+	}
+	return &HeavyBudget{slots: make(chan struct{}, limit)}
+}
+
+// Acquire 等一个槽位；ctx 结束时返回 false。等待时长由调用方的超时 ctx 兜住。
+func (b *HeavyBudget) Acquire(ctx context.Context) bool {
+	if b == nil {
+		return true
+	}
+	select {
+	case b.slots <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// TryAcquire 只在有空槽时立即取，绝不等待；供周期性的 ops 轮次使用（本跳没空就跳过）。
+func (b *HeavyBudget) TryAcquire() bool {
+	if b == nil {
+		return true
+	}
+	select {
+	case b.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// Release 归还一个槽位。
+func (b *HeavyBudget) Release() {
+	if b == nil {
+		return
+	}
+	<-b.slots
+}
+
+// Slots 返回并发上限（日志用）。
+func (b *HeavyBudget) Slots() int {
+	if b == nil {
+		return 0
+	}
+	return cap(b.slots)
+}
+
 // SchedulerOptions 是构造参数。
 type SchedulerOptions struct {
 	// Logger 为 nil 时写 stderr。
 	Logger *logx.Logger
 	// Stagger 覆盖默认错峰间隔（测试用 0 以便即时断言）。
 	Stagger time.Duration
+	// HeavyBudget 是跨调度器共享的重任务预算；nil 时本调度器自建默认预算。
+	HeavyBudget *HeavyBudget
 }
 
 // NewScheduler 建一个空调度器。
@@ -80,9 +155,14 @@ func NewScheduler(options SchedulerOptions) *Scheduler {
 	if options.Stagger == 0 {
 		stagger = defaultStagger
 	}
+	heavy := options.HeavyBudget
+	if heavy == nil {
+		heavy = NewHeavyBudget(defaultHeavySlots)
+	}
 	return &Scheduler{
 		logger:  logger,
 		stagger: stagger,
+		heavy:   heavy,
 		names:   map[string]struct{}{},
 	}
 }
@@ -154,6 +234,27 @@ func (s *Scheduler) execute(ctx context.Context, task *scheduledTask) error {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	if task.spec.Heavy {
+		waitStarted := time.Now()
+		if !s.heavy.Acquire(runCtx) {
+			s.logger.Warn("job_heavy_budget_cancelled", map[string]any{
+				"job":      task.spec.Name,
+				"waitMs":   time.Since(waitStarted).Milliseconds(),
+				"slots":    s.heavy.Slots(),
+				"deadline": runCtx.Err().Error(),
+			})
+			return runCtx.Err()
+		}
+		defer s.heavy.Release()
+		if waited := time.Since(waitStarted); waited >= heavyWaitLog {
+			s.logger.Info("job_heavy_budget_waited", map[string]any{
+				"job":    task.spec.Name,
+				"waitMs": waited.Milliseconds(),
+				"slots":  s.heavy.Slots(),
+			})
+		}
+	}
 
 	started := time.Now()
 	s.logger.Info("job_started", map[string]any{"job": task.spec.Name})

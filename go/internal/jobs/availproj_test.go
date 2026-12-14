@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -194,5 +195,119 @@ func TestAvailBackfillPropagatesEnqueueFailure(t *testing.T) {
 	}
 	if fake.markerCalls != 0 {
 		t.Fatal("失败时不得写完成标记")
+	}
+}
+
+// blockingBackfillStore 让分块查询停在中途，用假钟/信道断言「同一时刻只有一个分块在跑」。
+type blockingBackfillStore struct {
+	inner    *fakeBackfillStore
+	entered  chan struct{}
+	release  <-chan struct{}
+	inFlight atomic.Int32
+	peak     atomic.Int32
+}
+
+func (b *blockingBackfillStore) ProjectionBackfillDone(ctx context.Context) (bool, error) {
+	return b.inner.ProjectionBackfillDone(ctx)
+}
+
+func (b *blockingBackfillStore) EnqueueProjectionBackfillChunk(
+	ctx context.Context, fromISO, toISO string,
+) (int, error) {
+	current := b.inFlight.Add(1)
+	for {
+		previous := b.peak.Load()
+		if current <= previous || b.peak.CompareAndSwap(previous, current) {
+			break
+		}
+	}
+	defer b.inFlight.Add(-1)
+	b.entered <- struct{}{}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	return b.inner.EnqueueProjectionBackfillChunk(ctx, fromISO, toISO)
+}
+
+func (b *blockingBackfillStore) MarkProjectionBackfillDone(
+	ctx context.Context, rangeDays, inserted int,
+) error {
+	return b.inner.MarkProjectionBackfillDone(ctx, rangeDays, inserted)
+}
+
+// 分块串行：上一块未返回前不得开下一块；单轮上限保持 10 分钟。
+func TestAvailBackfillKeepsOneChunkInFlight(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	fake := &fakeBackfillStore{insertedPerChunk: 1}
+	release := make(chan struct{})
+	blocking := &blockingBackfillStore{inner: fake, entered: make(chan struct{}, 4), release: release}
+	backfill := newBackfillFixture(blocking, now, allowAllLocks())
+
+	if timeout := backfill.Task(time.Minute).Timeout; timeout != 10*time.Minute {
+		t.Fatalf("回填单轮上限应为 10m, 实际 %v", timeout)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := backfill.RunOnce(context.Background())
+		done <- err
+	}()
+	select {
+	case <-blocking.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("首个分块未开始")
+	}
+	select {
+	case <-blocking.entered:
+		t.Fatal("上一分块未完成时不得开下一分块")
+	case <-time.After(80 * time.Millisecond):
+	}
+	if peak := blocking.peak.Load(); peak != 1 {
+		t.Fatalf("分块并发峰值应为 1, 实际 %d", peak)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("放行后回填应完成: %v", err)
+	}
+}
+
+// 取消时分块查询立即返回：标为中断、不写完成标记，下一轮可从头续跑。
+func TestAvailBackfillCancelsInFlightChunkWithoutMarker(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	fake := &fakeBackfillStore{insertedPerChunk: 1}
+	blocking := &blockingBackfillStore{inner: fake, entered: make(chan struct{}, 4), release: make(chan struct{})}
+	backfill := newBackfillFixture(blocking, now, allowAllLocks())
+	ctx, cancel := context.WithCancel(context.Background())
+
+	type outcome struct {
+		result *AvailBackfillResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := backfill.RunOnce(ctx)
+		done <- outcome{result: result, err: err}
+	}()
+	select {
+	case <-blocking.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("首个分块未开始")
+	}
+	cancel()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("取消应归为中断而不是失败: %v", got.err)
+		}
+		if got.result == nil || !got.result.Interrupted {
+			t.Fatalf("取消后应标记为中断, 实际 %+v", got.result)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("取消未在限期内中止分块查询")
+	}
+	if fake.markerCalls != 0 {
+		t.Fatal("中断时不得写完成标记")
 	}
 }

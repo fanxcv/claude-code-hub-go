@@ -22,6 +22,7 @@ import (
 	"github.com/fanxcv/claude-code-hub-go/go/internal/deps"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/egress"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/httpapi"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/jobs"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/store"
 )
@@ -31,6 +32,14 @@ const (
 	defaultDrainTimeout = 30 * time.Second
 	// defaultShutdownTimeout 是关 listener 与等 handler 结束的上限。
 	defaultShutdownTimeout = 10 * time.Second
+	// defaultShutdownBudget 覆盖排空、结算、队列、HTTP、后台任务与依赖关闭的总时长。
+	//
+	// 各阶段仍各有上限（DrainTimeout / ShutdownTimeout / jobStopGrace 等），
+	// 但都从同一个截止时间中扣除：任何一步卡住都不会把退出时长叠加成“阶段数 × 窗口”。
+	defaultShutdownBudget = 45 * time.Second
+	// shutdownContainerGrace 与 docker-compose.yaml 的 stop_grace_period 对应。
+	// 45s 预算 + 15s 余量：给 Docker SIGKILL 前的退出码上报与日志刷盘留时间。
+	shutdownContainerGrace = 60 * time.Second
 	// defaultProbeTimeout 限制单次依赖探测的时长。
 	defaultProbeTimeout = 2 * time.Second
 	// readHeaderTimeout 防慢头攻击。
@@ -91,7 +100,9 @@ type startup struct {
 
 	DrainTimeout    time.Duration
 	ShutdownTimeout time.Duration
-	ProbeTimeout    time.Duration
+	// ShutdownBudget 是退出总截止；<=0 时取 defaultShutdownBudget。
+	ShutdownBudget time.Duration
+	ProbeTimeout   time.Duration
 }
 
 // newStartup 返回生产装配。
@@ -115,6 +126,7 @@ func newStartup() startup {
 		Signals:         notifySignals,
 		DrainTimeout:    defaultDrainTimeout,
 		ShutdownTimeout: defaultShutdownTimeout,
+		ShutdownBudget:  defaultShutdownBudget,
 		ProbeTimeout:    defaultProbeTimeout,
 	}
 }
@@ -229,44 +241,58 @@ func runWith(rootCtx context.Context, options startup) error {
 	// 反过来会让装载回调撞上已关闭的依赖；两个面必须早于依赖与共享池关——handler 还可能在返回
 	// 途中用它写终态（管理面的审计是 fire-and-forget，同样可能在返回后才落库）。
 	// 任何早退路径都由 defer 兜底，closeAll 幂等，故不会重复收口。
-	var closeOnce sync.Once
+	var closeMu sync.Mutex
+	closeStarted := false
 	closeAll := func() {
-		closeOnce.Do(func() {
-			if closeErr := rulesState.Close(); closeErr != nil {
-				logger.Warn("rules_close_failed", map[string]any{"error": closeErr.Error()})
+		closeMu.Lock()
+		if closeStarted {
+			closeMu.Unlock()
+			return
+		}
+		closeStarted = true
+		closeMu.Unlock()
+
+		if closeErr := rulesState.Close(); closeErr != nil {
+			logger.Warn("rules_close_failed", map[string]any{"error": closeErr.Error()})
+		}
+		if subscriber != nil {
+			if closeErr := subscriber.Close(); closeErr != nil {
+				logger.Warn("subscriber_close_failed", map[string]any{"error": closeErr.Error()})
 			}
-			if subscriber != nil {
-				if closeErr := subscriber.Close(); closeErr != nil {
-					logger.Warn("subscriber_close_failed", map[string]any{"error": closeErr.Error()})
-				}
+		}
+		if closeAdminPlane != nil {
+			closeAdminPlane()
+		}
+		if closeDataPlane != nil {
+			closeDataPlane()
+		}
+		if notifyRedis != nil {
+			if closeErr := closeRedis(notifyRedis); closeErr != nil {
+				logger.Warn("notify_redis_close_failed", map[string]any{"error": closeErr.Error()})
 			}
-			if closeAdminPlane != nil {
-				closeAdminPlane()
+		}
+		// 巡检在关池之前停：它每轮都要写库，池关了之后的写只会变成无用的报错。
+		if stopPatrol != nil {
+			stopPatrol()
+		}
+		if closeErr := bundle.Close(); closeErr != nil {
+			logger.Warn("deps_close_failed", map[string]any{"error": closeErr.Error()})
+		}
+		// 共享池最后关：两个面的终态写入与审计都经过它。
+		if storePools != nil {
+			if closeErr := storePools.Close(); closeErr != nil {
+				logger.Warn("store_pools_close_failed", map[string]any{"error": closeErr.Error()})
 			}
-			if closeDataPlane != nil {
-				closeDataPlane()
-			}
-			if notifyRedis != nil {
-				if closeErr := closeRedis(notifyRedis); closeErr != nil {
-					logger.Warn("notify_redis_close_failed", map[string]any{"error": closeErr.Error()})
-				}
-			}
-			// 巡检在关池之前停：它每轮都要写库，池关了之后的写只会变成无用的报错。
-			if stopPatrol != nil {
-				stopPatrol()
-			}
-			if closeErr := bundle.Close(); closeErr != nil {
-				logger.Warn("deps_close_failed", map[string]any{"error": closeErr.Error()})
-			}
-			// 共享池最后关：两个面的终态写入与审计都经过它。
-			if storePools != nil {
-				if closeErr := storePools.Close(); closeErr != nil {
-					logger.Warn("store_pools_close_failed", map[string]any{"error": closeErr.Error()})
-				}
-			}
-		})
+		}
 	}
-	defer closeAll()
+	// 退出路径把收口交给 closeAllWithin 的 goroutine 后，defer 不再重复调用；
+	// 否则总截止到期时 deferred closeAll 会卡在同一个阻塞的 Close 上，把进程退出重新拖住。
+	shutdownOwnsClose := false
+	defer func() {
+		if !shutdownOwnsClose {
+			closeAll()
+		}
+	}()
 	if err := options.RegisterDomains(rootCtx, rulesState); err != nil {
 		logger.Error("rules_register_failed", map[string]any{"error": err.Error()})
 		return err
@@ -481,12 +507,18 @@ func runWith(rootCtx context.Context, options startup) error {
 	//   - 在监听之后：任务的首次执行要拉 28 MiB 并扫库，不能挡在除了探针以外的任何东西前面；
 	//   - 起不来不阻塞：后台任务缺失是运维面降级，不该让数据面一起倒下（与 Node 一致）。
 	// 任务各自的启动延迟由 scheduler 错峰（默认每档 3 秒）。
+	//
+	// 重任务预算：调度器与 ops 各一份 1 槽预算——价格同步与回填互斥，ops 的
+	// 大批量任务也串行；两类合计最多 2 个重任务，且 ops 拿不走调度器的槽位。
+	schedulerHeavy := jobs.NewHeavyBudget(1)
+	opsHeavy := jobs.NewHeavyBudget(1)
 	var jobRuntime *jobsRuntime
 	if options.StartJobs != nil {
 		started, startJobsErr := options.StartJobs(rootCtx, jobsOptions{
-			Logger:    logger,
-			LookupEnv: options.LookupEnv,
-			Pools:     storePools,
+			Logger:      logger,
+			LookupEnv:   options.LookupEnv,
+			Pools:       storePools,
+			HeavyBudget: schedulerHeavy,
 			// 命令连接复用通知那条（同为命令道，非 Pub/Sub）；未配 REDIS_URL 时为 nil，
 			// 低速基线随之缺席（任务自身会记 warn）。
 			Redis:  notifyRedis,
@@ -511,7 +543,7 @@ func runWith(rootCtx context.Context, options startup) error {
 	//
 	// 位置理由：就绪探针必须早于后台任务可用（任务首轮可能碰库里的大表）；
 	// 而收口必须晚于任务停——任务还在写探活结果时关连接池，那一批结果就随进程消失。
-	ops, err := startOpsRuntime(rootCtx, cfg, storePools, logger, options.LookupEnv)
+	ops, err := startOpsRuntime(rootCtx, cfg, storePools, opsHeavy, logger, options.LookupEnv)
 	if err != nil {
 		// 后台任务起不来不是致命：数据面与管理面照常对外，只是拨测与清理缺席。
 		logger.Error("ops_jobs_init_failed", map[string]any{"error": err.Error()})
@@ -520,63 +552,78 @@ func runWith(rootCtx context.Context, options startup) error {
 	signals, stopSignals := options.Signals()
 	defer stopSignals()
 
-	select {
-	case received := <-signals:
+	budget := options.ShutdownBudget
+	if budget <= 0 {
+		budget = defaultShutdownBudget
+	}
+	logShutdownStarted := func(signal os.Signal) {
 		logger.Info("shutdown_started", map[string]any{
-			"signal":             received.String(),
+			"signal":             signal.String(),
 			"drainWindow":        options.DrainTimeout.Milliseconds(),
+			"shutdownBudget":     budget.Milliseconds(),
 			"inFlight":           frontDoor.InFlight(),
 			"pendingSettlements": pendingSettlements(settlements),
 		})
-	case serveErrValue := <-serveErr:
-		if serveErrValue != nil {
-			logger.Error("serve_failed", map[string]any{"error": serveErrValue.Error()})
-			return serveErrValue
-		}
-		return nil
-	case startErr := <-rulesReady:
-		if startErr != nil {
-			// 订阅不可用时不算致命：依赖探测会把 Redis 项报成故障，/readyz 保持 503。
-			logger.Error("rules_sync_degraded", map[string]any{"error": startErr.Error()})
-		} else {
-			logger.Info("rules_sync_ready", map[string]any{
-				"domains": len(rulesState.RegisteredDomains()),
-				"version": rules.Version(),
-			})
-		}
-		// 继续等待终止信号：就绪与退出是两件事。
+	}
+
+	var serveFailure error
+running:
+	for {
 		select {
 		case received := <-signals:
-			logger.Info("shutdown_started", map[string]any{
-				"signal":             received.String(),
-				"drainWindow":        options.DrainTimeout.Milliseconds(),
-				"inFlight":           frontDoor.InFlight(),
-				"pendingSettlements": pendingSettlements(settlements),
-			})
-		case serveErrValue := <-serveErr:
-			if serveErrValue != nil {
-				logger.Error("serve_failed", map[string]any{"error": serveErrValue.Error()})
-				return serveErrValue
+			logShutdownStarted(received)
+			break running
+		case serveFailure = <-serveErr:
+			if serveFailure != nil {
+				logger.Error("serve_failed", map[string]any{"error": serveFailure.Error()})
 			}
-			return nil
+			break running
+		case startErr := <-rulesReady:
+			rulesReady = nil
+			if startErr != nil {
+				logger.Error("rules_sync_degraded", map[string]any{"error": startErr.Error()})
+			} else {
+				logger.Info("rules_sync_ready", map[string]any{
+					"domains": len(rulesState.RegisteredDomains()),
+					"version": rules.Version(),
+				})
+			}
 		}
 	}
 
-	drainErr := drainAndShutdown(httpServer, frontDoor, settlements, settlementQueue, logger, options.DrainTimeout, options.ShutdownTimeout)
+	// 从收到终止信号的时刻起算总截止：它覆盖排空、结算、队列、HTTP 与依赖关闭，
+	// 各阶段只能从剩余时间里取窗口。
+	shutdownStarted := time.Now()
+	shutdownCtx, cancelShutdown := context.WithDeadline(
+		context.Background(), shutdownStarted.Add(budget),
+	)
+	defer cancelShutdown()
+
+	// 先取消后台任务再排空：任务不再开新一轮，在途一轮在结算期间尽快收尾；
+	// 真正的“等它退出”排在结算之后、关池之前（见下方 Stop）。
+	jobRuntime.Cancel()
+	ops.Cancel()
+
+	drainErr := drainAndShutdown(shutdownCtx, httpServer, frontDoor, settlements, settlementQueue, logger, options.DrainTimeout, options.ShutdownTimeout)
 	// 剖析面先关：它可能在跑一个长 profile 请求，先关才轮得到「停写 → 关依赖」这套顺序。
-	closeDebugPlane(debugPlane, logger)
+	closeDebugPlane(shutdownCtx, debugPlane, logger)
 	// 后台任务必须先于连接池收口：任务在用池，先关池会让在途写入直接报错。
 	// 两条运行时共用同一个连接池，故两个都先停（顺序无依赖，都是「停写、再关池」）。
-	jobRuntime.Stop()
-	ops.Stop()
-	closeAll()
+	jobsErr := jobRuntime.Stop(shutdownCtx)
+	opsErr := ops.Stop(shutdownCtx)
+	shutdownOwnsClose = true
+	closeErr := closeAllWithin(shutdownCtx, closeAll, logger)
 
+	shutdownErr := errors.Join(serveFailure, drainErr, jobsErr, opsErr, closeErr)
 	logger.Info("shutdown_complete", map[string]any{
 		"rulesLoaded":        rules.Loaded(),
 		"inFlight":           frontDoor.InFlight(),
 		"pendingSettlements": pendingSettlements(settlements),
+		"elapsedMs":          time.Since(shutdownStarted).Milliseconds(),
+		"shutdownBudget":     budget.Milliseconds(),
+		"deadlineExceeded":   shutdownCtx.Err() != nil,
 	})
-	return drainErr
+	return shutdownErr
 }
 
 // debugPlaneShutdownTimeout 是剖析面的关闭期限。
@@ -587,14 +634,35 @@ func runWith(rootCtx context.Context, options startup) error {
 const debugPlaneShutdownTimeout = 1500 * time.Millisecond
 
 // closeDebugPlane 关剖析面；未装配时为 no-op。
-func closeDebugPlane(plane *debugapi.Plane, logger *logx.Logger) {
+func closeDebugPlane(parent context.Context, plane *debugapi.Plane, logger *logx.Logger) {
 	if plane == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), debugPlaneShutdownTimeout)
+	ctx, cancel := context.WithTimeout(parent, debugPlaneShutdownTimeout)
 	defer cancel()
 	if err := plane.Close(ctx); err != nil {
 		logger.Warn("debug_plane_close_incomplete", map[string]any{"error": err.Error()})
+	}
+}
+
+// closeAllWithin 在退出总截止内跑完依赖收口。
+//
+// closeAll 里的 Close 都是无 ctx 的阻塞调用（pgxpool / redis），故用 goroutine + 截止等待兜住；
+// 超时返回错误（退出码非零），但不再等——编排层需要尽快看到非零退出而不是被一个卡住的 Close 拖死。
+func closeAllWithin(ctx context.Context, closeAll func(), logger *logx.Logger) error {
+	done := make(chan struct{})
+	go func() {
+		closeAll()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		logger.Error("shutdown_dependencies_incomplete", map[string]any{
+			"error": ctx.Err().Error(),
+		})
+		return fmt.Errorf("依赖关闭未在退出截止内完成: %w", ctx.Err())
 	}
 }
 
@@ -627,10 +695,12 @@ type settlementFlusher interface {
 
 // drainAndShutdown 停止接纳新请求、排空在途、等终态落库、关闭服务器。
 //
-// 排空未完成会返回错误（退出码非零）而不是静默成功：在途请求被强退是审计事件，
+// ctx 是退出总截止：排空、结算、队列冲刷与 HTTP 关闭都从同一个截止时间取窗口。
+// 任一阶段超时都返回错误（退出码非零）而不是静默成功：在途请求被强退是审计事件，
 // 编排层必须看得见，否则「重启后丢请求」会无声无息。终态未落库同理：
 // 关连接池会把尚未发出的终态 UPDATE 一并带走，那些账本行会永久留在未终态。
 func drainAndShutdown(
+	ctx context.Context,
 	httpServer *http.Server,
 	frontDoor *egress.FrontDoor,
 	settlements settlementWaiter,
@@ -639,7 +709,7 @@ func drainAndShutdown(
 	drainTimeout time.Duration,
 	shutdownTimeout time.Duration,
 ) error {
-	drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainTimeout)
+	drainCtx, cancelDrain := context.WithTimeout(ctx, stageWindow(ctx, drainTimeout))
 	drainErr := frontDoor.Drain(drainCtx)
 	cancelDrain()
 	if drainErr != nil {
@@ -650,19 +720,13 @@ func drainAndShutdown(
 			"error":              drainErr.Error(),
 		})
 	}
-	settleErr := waitSettlements(settlements, logger, drainTimeout)
+	settleErr := waitSettlements(ctx, settlements, logger, stageWindow(ctx, drainTimeout))
 	// 异步终态写：等结算归零只能保证「队列里的都写完了」，而 flush 是幂等的，故再显式冲一次
 	// （排空窗口里最后入队的那些正是它盖住的），随后停队列——此后的写入退回同步，不再有后台协程
 	// 在关池之后动手。窗口与排空同宽。
-	flushErr := flushSettlements(queue, logger, drainTimeout)
+	flushErr := flushSettlements(ctx, queue, logger, stageWindow(ctx, drainTimeout))
 	// 关 listener 并等 handler 结束：排空只等前门的在途计数，连接层仍需显式收口。
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
-	shutdownErr := httpServer.Shutdown(shutdownCtx)
-	cancelShutdown()
-	if shutdownErr != nil {
-		logger.Warn("shutdown_incomplete", map[string]any{"error": shutdownErr.Error()})
-		_ = httpServer.Close()
-	}
+	shutdownErr := shutdownHTTP(ctx, httpServer, logger, stageWindow(ctx, shutdownTimeout))
 
 	// 终态未落库有两类互不包含的原因，各自都要能凭 errors.Is 认出来：
 	//
@@ -673,12 +737,41 @@ func drainAndShutdown(
 	// 否则这类缺口在日志之外完全不可见（那几条只能等 patrol 按年龄兜底，成本无从补回）。
 	switch {
 	case drainErr != nil && !errors.Is(drainErr, egress.ErrDrainTimeout):
-		return errors.Join(drainErr, settleErr, flushErr)
+		return errors.Join(drainErr, settleErr, flushErr, shutdownErr)
 	case drainErr != nil:
-		return errors.Join(fmt.Errorf("排空超时：仍有在途请求未结束（%w）", drainErr), settleErr, flushErr)
+		return errors.Join(fmt.Errorf("排空超时：仍有在途请求未结束（%w）", drainErr), settleErr, flushErr, shutdownErr)
 	default:
-		return errors.Join(settleErr, flushErr)
+		return errors.Join(settleErr, flushErr, shutdownErr)
 	}
+}
+
+// stageWindow 把单阶段窗口夹到退出总截止的剩余时间内。
+//
+// 总截止已过时返回非正值，context.WithTimeout 会立即到期（各阶段随即报错退出）。
+func stageWindow(ctx context.Context, limit time.Duration) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return limit
+	}
+	if remaining := time.Until(deadline); remaining < limit {
+		return remaining
+	}
+	return limit
+}
+
+// shutdownHTTP 关 listener 并等 handler 结束；超时后硬关并由调用方并入退出结论。
+func shutdownHTTP(ctx context.Context, server *http.Server, logger *logx.Logger, window time.Duration) error {
+	shutdownCtx, cancel := context.WithTimeout(ctx, window)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("shutdown_incomplete", map[string]any{
+			"windowMs": window.Milliseconds(),
+			"error":    err.Error(),
+		})
+		_ = server.Close()
+		return fmt.Errorf("HTTP 未在退出截止内关完: %w", err)
+	}
+	return nil
 }
 
 // waitSettlements 在关闭依赖之前等终态落库，窗口与排空同宽。
@@ -688,13 +781,13 @@ func drainAndShutdown(
 //
 // 它排在 httpServer.Shutdown 之前：排空已经放行了（或已超时），此时要做的唯一一件事
 // 就是让已经开始的终态写入落库；再等 handler 结束并不增加覆盖率，反而拉长退出时长。
-func waitSettlements(waiter settlementWaiter, logger *logx.Logger, window time.Duration) error {
+func waitSettlements(ctx context.Context, waiter settlementWaiter, logger *logx.Logger, window time.Duration) error {
 	if waiter == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), window)
+	waitCtx, cancel := context.WithTimeout(ctx, window)
 	defer cancel()
-	if waiter.WaitSettlements(ctx) {
+	if waiter.WaitSettlements(waitCtx) {
 		return nil
 	}
 	pending := waiter.PendingSettlements()
@@ -710,14 +803,14 @@ func waitSettlements(waiter settlementWaiter, logger *logx.Logger, window time.D
 // 冲失败**返回错误**（含 terminal.ErrQueueWriteFailed 与前两者之一并合的超时），由
 // drainAndShutdown 并进退出结论：队列里有写入失败就是「终态没落库」的一种，只记日志
 // 会让进程带着未落库的终态以成功退出。失败的那几条最终由 patrol 按既有语义兑底。
-func flushSettlements(queue settlementFlusher, logger *logx.Logger, window time.Duration) error {
+func flushSettlements(ctx context.Context, queue settlementFlusher, logger *logx.Logger, window time.Duration) error {
 	if queue == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), window)
+	flushCtx, cancel := context.WithTimeout(ctx, window)
 	defer cancel()
 	var flushErr error
-	if err := queue.FlushSettlements(ctx); err != nil {
+	if err := queue.FlushSettlements(flushCtx); err != nil {
 		flushErr = err
 		logger.Error("settle_flush_incomplete", map[string]any{
 			"drainWindow": window.Milliseconds(),

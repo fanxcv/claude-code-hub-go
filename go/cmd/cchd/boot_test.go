@@ -291,7 +291,7 @@ func TestDrainAndShutdownReportsDrainTimeout(t *testing.T) {
 
 	drained := make(chan error, 1)
 	go func() {
-		drained <- drainAndShutdown(server, frontDoor, nil, nil, logx.New(nil), 100*time.Millisecond, 100*time.Millisecond)
+		drained <- drainAndShutdown(context.Background(), server, frontDoor, nil, nil, logx.New(nil), 100*time.Millisecond, 100*time.Millisecond)
 	}()
 
 	waitFor(t, "排空窗口拒绝新请求", func() bool {
@@ -344,7 +344,7 @@ func TestDrainAndShutdownCompletesCleanly(t *testing.T) {
 
 	waitFor(t, "在途请求被前门计入", func() bool { return frontDoor.InFlight() == 1 })
 
-	if err := drainAndShutdown(server, frontDoor, nil, nil, logx.New(nil), 2*time.Second, time.Second); err != nil {
+	if err := drainAndShutdown(context.Background(), server, frontDoor, nil, nil, logx.New(nil), 2*time.Second, time.Second); err != nil {
 		t.Fatalf("在途请求能自行结束时排空应干净返回: %v", err)
 	}
 	<-requestDone
@@ -358,6 +358,20 @@ type fakeQueueFlusher struct {
 
 func (f *fakeQueueFlusher) FlushSettlements(context.Context) error { return f.flushErr }
 func (f *fakeQueueFlusher) StopSettlements()                       { f.stopCalls++ }
+
+// blockingQueueFlusher 把「队列冲不干净」变成可观测的阻塞：等总截止到时才返回。
+type blockingQueueFlusher struct {
+	entered   chan struct{}
+	stopCalls int
+}
+
+func (f *blockingQueueFlusher) FlushSettlements(ctx context.Context) error {
+	close(f.entered)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (f *blockingQueueFlusher) StopSettlements() { f.stopCalls++ }
 
 // fakeSettlementWaiter 让「流终态尚未落库」可注入。
 type fakeSettlementWaiter struct {
@@ -388,7 +402,7 @@ func TestDrainAndShutdownSurfacesQueueFlushFailure(t *testing.T) {
 	server, frontDoor := testShutdownServer(t)
 	queue := &fakeQueueFlusher{flushErr: fmt.Errorf("%w: 2 条终态未落库", terminal.ErrQueueWriteFailed)}
 
-	err := drainAndShutdown(server, frontDoor, nil, queue, logx.New(nil), time.Second, time.Second)
+	err := drainAndShutdown(context.Background(), server, frontDoor, nil, queue, logx.New(nil), time.Second, time.Second)
 	if err == nil {
 		t.Fatal("队列冲不干净时退出序列必须报错")
 	}
@@ -406,7 +420,7 @@ func TestDrainAndShutdownSurfacesBothSettleAndFlushFailure(t *testing.T) {
 	waiter := &fakeSettlementWaiter{pending: 3}
 	queue := &fakeQueueFlusher{flushErr: fmt.Errorf("%w: 1 条终态未落库", terminal.ErrQueueWriteFailed)}
 
-	err := drainAndShutdown(server, frontDoor, waiter, queue, logx.New(nil), time.Second, time.Second)
+	err := drainAndShutdown(context.Background(), server, frontDoor, waiter, queue, logx.New(nil), time.Second, time.Second)
 	if err == nil {
 		t.Fatal("两类终态未落库同时出现时必须报错")
 	}
@@ -415,6 +429,63 @@ func TestDrainAndShutdownSurfacesBothSettleAndFlushFailure(t *testing.T) {
 	}
 	if !errors.Is(err, terminal.ErrQueueWriteFailed) {
 		t.Fatalf("退出错误必须同时保留队列写入失败的结论，收到 %v", err)
+	}
+}
+
+// 总截止覆盖队列与 HTTP：队列阻塞到截止时，整段退出必须在总预算附近返回并报错。
+func TestDrainAndShutdownHonorsTotalDeadline(t *testing.T) {
+	server, frontDoor := testShutdownServer(t)
+	queue := &blockingQueueFlusher{entered: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+
+	started := time.Now()
+	err := drainAndShutdown(ctx, server, frontDoor, nil, queue, logx.New(nil), time.Second, time.Second)
+	elapsed := time.Since(started)
+	if err == nil {
+		t.Fatal("队列冲不干净时退出序列必须报错")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("退出错误应能认出总截止, 收到 %v", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("退出序列越过总截止：耗时 %v", elapsed)
+	}
+	if queue.stopCalls != 1 {
+		t.Fatalf("总截止到期后仍必须停队列, Stop 调用 = %d", queue.stopCalls)
+	}
+}
+
+// 依赖关闭也在同一个总截止内：卡住的 Close 不得把进程退出无限拖长。
+func TestCloseAllWithinHonorsDeadline(t *testing.T) {
+	release := make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+
+	started := time.Now()
+	err := closeAllWithin(ctx, func() { <-release }, logx.New(nil))
+	elapsed := time.Since(started)
+	close(release)
+	if err == nil {
+		t.Fatal("依赖关闭超时必须报错（退出码非零）")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("应保留总截止的结论, 收到 %v", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("依赖关闭越过总截止：耗时 %v", elapsed)
+	}
+}
+
+// 容器宽限必须大于进程总预算，给 SIGKILL 前的退出码上报留余量。
+func TestDefaultShutdownBudgetLeavesContainerMargin(t *testing.T) {
+	if defaultShutdownBudget <= defaultDrainTimeout {
+		t.Fatalf("总预算 %v 必须覆盖排空窗口 %v", defaultShutdownBudget, defaultDrainTimeout)
+	}
+	margin := shutdownContainerGrace - defaultShutdownBudget
+	if margin < 10*time.Second {
+		t.Fatalf("容器宽限 %v 相对总预算 %v 的余量只有 %v（至少 10s）",
+			shutdownContainerGrace, defaultShutdownBudget, margin)
 	}
 }
 

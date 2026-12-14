@@ -73,6 +73,9 @@ services:
     ports:
       - "${APP_PORT:-23000}:23000"
     restart: unless-stopped
+    # cchd 的退出总预算是 45s（boot.go 的 defaultShutdownBudget）；这里留 15s 余量，
+    # 让进程在 Docker 发 SIGKILL 之前完成排空、结算、关池并交出非零退出码。
+    stop_grace_period: 60s
     # 健康检查由镜像自带的 HEALTHCHECK 提供（探 /readyz：PG、Redis、规则快照、排空状态）
     # 如需限制资源，可选用下面两行（Go 版实测：闲置约 92 MiB，50 条并发 8 MiB 流峰值增量约 53 MiB）：
     # mem_limit: 512m

@@ -59,6 +59,9 @@ type OpsTask struct {
 	Name string
 	// Every 是本任务的触发间隔。
 	Every time.Duration
+	// Heavy 标记重任务：与调度器共享并发预算，本跳拿不到槽位就跳过（不排队）。
+	// 只标「单轮占数十 MB 或扫大表」的任务；普通轮询标上会被大任务饿死。
+	Heavy bool
 	// Run 执行一轮；返回 nil 错误表示本轮正常（含「本轮无工作」）。
 	Run func(ctx context.Context) (OpsOutcome, error)
 }

@@ -20,6 +20,7 @@ func OpsTasks(deps OpsDeps, options OpsTaskOptions) []OpsTask {
 		tasks = append(tasks, OpsTask{
 			Name:  "log-cleanup",
 			Every: options.LogCleanup.CheckInterval,
+			Heavy: true,
 			Run:   cleanup.Run,
 		})
 	}
@@ -29,6 +30,7 @@ func OpsTasks(deps OpsDeps, options OpsTaskOptions) []OpsTask {
 		tasks = append(tasks, OpsTask{
 			Name:  "endpoint-probe",
 			Every: options.Probe.TickInterval(),
+			Heavy: true,
 			Run:   probe.Run,
 		})
 	}
@@ -55,6 +57,7 @@ func OpsTasks(deps OpsDeps, options OpsTaskOptions) []OpsTask {
 		tasks = append(tasks, OpsTask{
 			Name:  "outbox-events-retention",
 			Every: options.OutboxRetention.Interval(),
+			Heavy: true,
 			Run:   options.OutboxRetention.Run,
 		})
 	}
@@ -80,6 +83,7 @@ func OpsTasks(deps OpsDeps, options OpsTaskOptions) []OpsTask {
 		tasks = append(tasks, OpsTask{
 			Name:  "public-status-rebuild",
 			Every: PublicStatusRebuildEvery,
+			Heavy: true,
 			Run:   rebuild.Run,
 		})
 	}

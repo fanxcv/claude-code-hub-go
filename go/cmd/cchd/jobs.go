@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"sync"
 	"time"
@@ -39,6 +40,8 @@ type jobsOptions struct {
 	LookupEnv config.LookupEnvFunc
 	// Pools 为 nil（未配置 DSN）时任务整体缺席。
 	Pools *store.Pools
+	// HeavyBudget 约束本调度器的重任务（价格同步与回填各占同一槽）。
+	HeavyBudget *jobs.HeavyBudget
 	// Redis 是命令连接（低速基线需要它：基线只存在于 Redis）。
 	Redis redis.UniversalClient
 	// Notify 是通知调度器（由 boot 在管理面装配前建好：管理面的写路径要拿它做重排）。
@@ -91,7 +94,7 @@ func startJobs(ctx context.Context, options jobsOptions) (*jobsRuntime, error) {
 		return nil, nil
 	}
 
-	scheduler := jobs.NewScheduler(jobs.SchedulerOptions{Logger: logger})
+	scheduler := jobs.NewScheduler(jobs.SchedulerOptions{Logger: logger, HeavyBudget: options.HeavyBudget})
 
 	if priceSyncEnabled {
 		syncer, err := jobs.NewPriceSyncer(jobs.PriceSyncOptions{
@@ -103,7 +106,10 @@ func startJobs(ctx context.Context, options jobsOptions) (*jobsRuntime, error) {
 			return nil, err
 		}
 		interval := time.Duration(intEnv(lookup, "CCH_JOB_PRICE_SYNC_INTERVAL_MS", defaultJobPriceSyncIntervalMS)) * time.Millisecond
-		if err := scheduler.Register(syncer.Task(interval)); err != nil {
+		priceTask := syncer.Task(interval)
+		// 28 MiB 正文 + 约 1.1 万条待写：与回填共用调度器的 1 槽重任务预算。
+		priceTask.Heavy = true
+		if err := scheduler.Register(priceTask); err != nil {
 			return nil, err
 		}
 	}
@@ -117,7 +123,10 @@ func startJobs(ctx context.Context, options jobsOptions) (*jobsRuntime, error) {
 			return nil, err
 		}
 		interval := time.Duration(intEnv(lookup, "CCH_JOB_AVAIL_BACKFILL_INTERVAL_MS", defaultJobAvailBackfillIntervalMS)) * time.Millisecond
-		if err := scheduler.Register(backfill.Task(interval)); err != nil {
+		backfillTask := backfill.Task(interval)
+		// 100 天分块扫描：与价格同步共享重任务预算，避免两者同时叠加 IO 峰值。
+		backfillTask.Heavy = true
+		if err := scheduler.Register(backfillTask); err != nil {
 			return nil, err
 		}
 	}
@@ -260,14 +269,17 @@ func newNotifyScheduler(
 	})
 }
 
-// Stop 取消调度并等待任务退出（有界）。
+// Stop 取消调度并等待任务退出（受退出总截止与 jobStopGrace 双重约束）。
 //
 // 必须在关闭连接池之前调用：任务在用池，先关池会让在途写入直接报错。
-func (r *jobsRuntime) Stop() {
+// 等不到就返回错误（退出码非零），让编排层看见「有任务没停下来」。
+func (r *jobsRuntime) Stop(ctx context.Context) error {
 	if r == nil {
-		return
+		return nil
 	}
 	r.cancel()
+	waitCtx, cancelWait := context.WithTimeout(ctx, jobStopGrace)
+	defer cancelWait()
 	done := make(chan struct{})
 	go func() {
 		r.wait.Wait()
@@ -276,13 +288,24 @@ func (r *jobsRuntime) Stop() {
 	select {
 	case <-done:
 		r.logger.Info("jobs_stopped", map[string]any{"stats": statsToLog(r.scheduler.Stats())})
-	case <-time.After(jobStopGrace):
+		return nil
+	case <-waitCtx.Done():
 		// 超时不阻塞退出：任务体尊重 ctx，卡住的只会是外部依赖（网络/DB）。
 		r.logger.Warn("jobs_stop_timeout", map[string]any{
 			"graceMs": jobStopGrace.Milliseconds(),
 			"stats":   statsToLog(r.scheduler.Stats()),
+			"error":   waitCtx.Err().Error(),
 		})
+		return fmt.Errorf("后台任务未在退出截止内停下: %w", waitCtx.Err())
 	}
+}
+
+// Cancel 只发取消信号，不等收尾：退出序列先停写，再在总截止内等任务退出。
+func (r *jobsRuntime) Cancel() {
+	if r == nil {
+		return
+	}
+	r.cancel()
 }
 
 // statsToLog 把执行计数压成可读结构。

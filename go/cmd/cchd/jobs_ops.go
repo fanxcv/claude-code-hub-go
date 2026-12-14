@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -38,6 +39,7 @@ type opsRuntime struct {
 	cancel  context.CancelFunc
 	wait    *sync.WaitGroup
 	redis   redis.UniversalClient
+	heavy   *jobs.HeavyBudget
 	logger  *logx.Logger
 	stopped bool
 }
@@ -47,6 +49,7 @@ func startOpsRuntime(
 	parent context.Context,
 	cfg config.Config,
 	pools *store.Pools,
+	heavy *jobs.HeavyBudget,
 	logger *logx.Logger,
 	lookup config.LookupEnvFunc,
 ) (*opsRuntime, error) {
@@ -139,6 +142,7 @@ func startOpsRuntime(
 		cancel: cancel,
 		wait:   &sync.WaitGroup{},
 		redis:  redisClient,
+		heavy:  heavy,
 		logger: logger,
 	}
 
@@ -149,11 +153,32 @@ func startOpsRuntime(
 		}
 		run := task.Run
 		name := task.Name
+		heavy := task.Heavy
+		// runRound 返回 false 表示该任务应退出（ctx 已取消）。
+		// 重任务拿不到预算时**不等待**：本跳直接跳过，下一跳再试，避免周期性 ops
+		// 排在其他任务后面把启动期与夜间批处理拖长。
+		runRound := func() bool {
+			if heavy {
+				if !runtime.heavy.TryAcquire() {
+					logger.Info("ops_job_budget_skipped", map[string]any{
+						"task":   name,
+						"reason": "heavy_budget_full",
+						"slots":  runtime.heavy.Slots(),
+					})
+					return true
+				}
+				defer runtime.heavy.Release()
+			}
+			runOpsRound(ctx, logger, name, run)
+			return ctx.Err() == nil
+		}
 		runtime.wait.Add(1)
 		go func() {
 			defer runtime.wait.Done()
 			// 首轮立即执行：等一个完整间隔才动，会让重启后的恢复白等一分钟。
-			runOpsRound(ctx, logger, name, run)
+			if !runRound() {
+				return
+			}
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
@@ -161,13 +186,16 @@ func startOpsRuntime(
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					runOpsRound(ctx, logger, name, run)
+					if !runRound() {
+						return
+					}
 				}
 			}
 		}()
 		logger.Info("ops_job_registered", map[string]any{
 			"task":    name,
 			"everyMs": interval.Milliseconds(),
+			"heavy":   heavy,
 		})
 	}
 	return runtime, nil
@@ -220,26 +248,32 @@ func runOpsRound(
 	logger.Info("ops_job_round_completed", fields)
 }
 
-// Stop 停止全部任务并等它们收尾（有界）。
+// Stop 停止全部任务并等它们收尾（受退出总截止约束）。
 //
 // 取消后仍要等：正在跑的一轮可能刚写完探活结果，直接关连接池会把它带着一起消失。
-func (r *opsRuntime) Stop() {
+// 等不到就返回错误（退出码非零），而不是静默地把在途轮次留在已关的池上。
+func (r *opsRuntime) Stop(ctx context.Context) error {
 	if r == nil || r.stopped {
-		return
+		return nil
 	}
 	r.stopped = true
 	r.cancel()
 
+	waitCtx, cancelWait := context.WithTimeout(ctx, opsShutdownTimeout)
+	defer cancelWait()
 	done := make(chan struct{})
 	go func() {
 		r.wait.Wait()
 		close(done)
 	}()
+	var waitErr error
 	select {
 	case <-done:
-	case <-time.After(opsShutdownTimeout):
+	case <-waitCtx.Done():
+		waitErr = fmt.Errorf("ops 后台任务未在退出截止内停下: %w", waitCtx.Err())
 		r.logger.Warn("ops_jobs_stop_timeout", map[string]any{
 			"timeoutMs": opsShutdownTimeout.Milliseconds(),
+			"error":     waitCtx.Err().Error(),
 		})
 	}
 	if r.redis != nil {
@@ -247,4 +281,13 @@ func (r *opsRuntime) Stop() {
 			r.logger.Warn("ops_jobs_redis_close_failed", map[string]any{"error": err.Error()})
 		}
 	}
+	return waitErr
+}
+
+// Cancel 只发取消信号，不等收尾：退出序列先停写，再在总截止内等任务退出。
+func (r *opsRuntime) Cancel() {
+	if r == nil {
+		return
+	}
+	r.cancel()
 }

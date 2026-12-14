@@ -214,6 +214,16 @@ func (b *AvailBackfill) RunOnce(ctx context.Context) (*AvailBackfillResult, erro
 			to.UTC().Format(time.RFC3339Nano),
 		)
 		if err != nil {
+			// 分块查询被取消（进程退出）与真正的写入失败分开报：前者不写标记、
+			// 下次 tick 续跑即可，不应记成任务失败。
+			if ctx.Err() != nil {
+				result.Interrupted = true
+				b.logger.Warn("avail_backfill_interrupted", map[string]any{
+					"inserted": result.Inserted,
+					"chunks":   result.Chunks,
+				})
+				return result, nil
+			}
 			return result, err
 		}
 		result.Inserted += inserted

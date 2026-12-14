@@ -128,7 +128,7 @@ func TestNewDebugCollectorsWithoutPools(t *testing.T) {
 // TestCloseDebugPlaneHandlesMissingPlane 钉住收口对未装配场景是 no-op。
 func TestCloseDebugPlaneHandlesMissingPlane(t *testing.T) {
 	var logs bytes.Buffer
-	closeDebugPlane(nil, logx.New(&logs))
+	closeDebugPlane(context.Background(), nil, logx.New(&logs))
 	if logs.Len() != 0 {
 		t.Fatalf("未装配时不该记日志，收到 %s", logs.String())
 	}
@@ -143,7 +143,7 @@ func TestCloseDebugPlaneReleasesListener(t *testing.T) {
 	}
 	addr := plane.Addr()
 	var logs bytes.Buffer
-	closeDebugPlane(plane, logx.New(&logs))
+	closeDebugPlane(context.Background(), plane, logx.New(&logs))
 	if _, err := net.DialTimeout("tcp", addr, 300*time.Millisecond); err == nil {
 		t.Fatal("收口后监听应已释放")
 	}
