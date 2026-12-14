@@ -198,8 +198,8 @@ func TestReplayWiringWriteThenHitServesByteIdentical(t *testing.T) {
 	server := httptest.NewServer(handler)
 	defer server.Close()
 
-	// idempotency-key 让本用例的身份唯一：共享 Redis 里的既有条目不会串到本次断言上。
-	const body = `{"model":"claude-sonnet-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"回放接线"}]}`
+	// 预置 metadata，避免默认注入改变参与回放身份计算的逻辑正文。每轮自建的 key 隔离回放条目。
+	const body = `{"model":"claude-sonnet-4-5","max_tokens":16,"stream":true,"metadata":{"user_id":"replay-fixture"},"messages":[{"role":"user","content":"回放接线"}]}`
 	keyID := keyIDFor(t, pools, provisioned.apiKey)
 	identity := replayIdentityFor(t, provisioned.apiKey, keyID, provisioned.userID, body)
 	cleanupReplayEntry(t, client, pools, identity.ReplayID)

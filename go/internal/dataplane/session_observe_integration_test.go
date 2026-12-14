@@ -31,6 +31,9 @@ func TestIntegrationHandlerWritesSessionObservation(t *testing.T) {
 	rdb := dataPlaneIntegrationRedis(t)
 	pools := integrationStore(t)
 	ctx := context.Background()
+	if _, err := pools.EnsureAdminSystemSettings(ctx); err != nil {
+		t.Fatalf("准备会话观测所需的系统设置失败: %v", err)
+	}
 
 	// 上游先卡住，让「在途」成为一个可观测的窗口：并发计数只有在途时才非 0。
 	var enterOnce sync.Once

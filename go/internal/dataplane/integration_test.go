@@ -115,10 +115,7 @@ func pinAsTopCandidate(ctx context.Context, writer *store.Pool, providerID int64
 	return err
 }
 
-// provision 插入一个专用供应商（钉成最高优先级，确保被选中）与取出一个可用密钥。
-//
-// 用真库现有用户/密钥而不是自造：密钥的启用态、有效期、分组与配额列都有现实形状，
-// 自造一套反而会在别处漏掉语义。测试结束后删除自造供应商与本轮产生的请求行。
+// provision 每轮自建用户、密钥与最高优先级供应商，不依赖共享库中既有的身份和配额。
 func provision(t *testing.T, pools *store.Pools, upstreamURL string, providerType string) provisioning {
 	t.Helper()
 	ctx := context.Background()
@@ -129,18 +126,27 @@ func provision(t *testing.T, pools *store.Pools, upstreamURL string, providerTyp
 	}
 
 	var userID int64
-	var apiKey string
+	apiKey := fmt.Sprintf("dataplane-it-%d", time.Now().UnixNano())
 	if err := writer.QueryRow(ctx, `
-		SELECT k.user_id, k.key
-		FROM keys k
-		JOIN users u ON u.id = k.user_id
-		WHERE k.is_enabled = true AND u.is_enabled = true
-		  AND (k.expires_at IS NULL OR k.expires_at > now())
-		ORDER BY k.id ASC
-		LIMIT 1`,
-	).Scan(&userID, &apiKey); err != nil {
-		t.Skipf("库里没有可用的启用态密钥，跳过集成测试: %v", err)
+		WITH fixture AS (
+			INSERT INTO users (name, role, is_enabled) VALUES ($1, 'user', true) RETURNING id
+		)
+		INSERT INTO keys (user_id, key, name, is_enabled, can_login_web_ui)
+		SELECT id, $2, 'dataplane-it', true, false FROM fixture RETURNING user_id`,
+		"dataplane-it-"+time.Now().Format("150405.000000000"), apiKey,
+	).Scan(&userID); err != nil {
+		t.Fatalf("准备数据面测试用户失败: %v", err)
 	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := writer.Exec(cleanupCtx, `DELETE FROM keys WHERE user_id = $1`, userID); err != nil {
+			t.Errorf("删除数据面夹具密钥失败: %v", err)
+		}
+		if _, err := writer.Exec(cleanupCtx, `DELETE FROM users WHERE id = $1`, userID); err != nil {
+			t.Errorf("删除数据面夹具用户失败: %v", err)
+		}
+	})
 
 	// priority 先用历史档位插入，紧接着由 pinAsTopCandidate 钉成唯一最靠前的候选。
 	var providerID int64
