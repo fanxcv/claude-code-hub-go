@@ -127,11 +127,19 @@ func (d *chatStreamDecoder) Flush() []Chunk {
 }
 
 func (d *chatStreamDecoder) consumeFrame(frame SSEFrame, out *[]Chunk) {
+	if d.finished {
+		return
+	}
 	if IsDoneFrame(frame) {
 		return
 	}
 	payload := parseFrameJSON(frame)
 	if payload == nil {
+		return
+	}
+	if errorValue, ok := payload.Get("error"); ok && !errorValue.IsNull() {
+		d.finished = true
+		*out = append(*out, Chunk{Kind: ChunkEnd, Failed: true})
 		return
 	}
 	d.ensureStart(out)

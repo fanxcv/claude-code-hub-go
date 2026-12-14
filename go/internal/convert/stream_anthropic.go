@@ -18,6 +18,7 @@ type anthropicStreamDecoder struct {
 
 	started bool
 	ended   bool
+	failed  bool
 
 	hubCounter int
 	// indexMap 是「上游 content_block index → 枢纽 blockIndex」。
@@ -86,6 +87,9 @@ func (d *anthropicStreamDecoder) startBlockToHub(raw *Value) *Block {
 }
 
 func (d *anthropicStreamDecoder) handleFrame(frame SSEFrame) []Chunk {
+	if d.failed {
+		return nil
+	}
 	payload := parseFrameJSON(frame)
 	if payload == nil {
 		d.malformedFrames++
@@ -178,8 +182,12 @@ func (d *anthropicStreamDecoder) handleFrame(frame SSEFrame) []Chunk {
 		d.ended = true
 		return []Chunk{{Kind: ChunkEnd}}
 
+	case "error":
+		d.failed = true
+		return []Chunk{{Kind: ChunkEnd, Failed: true}}
+
 	default:
-		// ping / error / 未知事件：忽略但计数
+		// ping / 未知事件：忽略但计数
 		return nil
 	}
 }
@@ -194,7 +202,7 @@ func (d *anthropicStreamDecoder) Push(chunk []byte) []Chunk {
 
 func (d *anthropicStreamDecoder) Flush() []Chunk {
 	// 上游未发 message_stop 时补发 end，保证 start/end 各一次
-	if !d.started || d.ended {
+	if !d.started || d.ended || d.failed {
 		return nil
 	}
 	d.ended = true

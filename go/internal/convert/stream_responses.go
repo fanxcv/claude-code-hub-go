@@ -620,6 +620,9 @@ func (d *responsesStreamDecoder) recoverTerminalOutput(out *[]Chunk, response *V
 }
 
 func (d *responsesStreamDecoder) handleFrame(frame SSEFrame) []Chunk {
+	if d.finished {
+		return nil
+	}
 	var out []Chunk
 	payload := parseFrameJSON(frame)
 	if payload == nil {
@@ -683,8 +686,10 @@ func (d *responsesStreamDecoder) handleFrame(frame SSEFrame) []Chunk {
 			response = payload
 		}
 		d.terminal(&out, response, true)
+	case "error":
+		d.terminal(&out, nil, true)
 	default:
-		// 未映射事件（error / 各类工具生命周期）：静默忽略
+		// 未映射事件（各类工具生命周期）：静默忽略
 	}
 	return out
 }
