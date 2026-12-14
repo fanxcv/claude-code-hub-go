@@ -535,16 +535,27 @@ func TestParseUsageLogsExportCreateBody(t *testing.T) {
 }
 
 // exportFakeKV 是 UsageLogsExportKV 的内存替身：失败分支（键缺失 / 删除）用真 Redis 只能靠
-// 睡够 TTL 来触发，那是等真实长超时的坏测试。
+// 睡够 TTL 来触发，那是等真实长超时的坏测试；scanPages 按游标分页，用来钉住跨轮续扫。
+type exportFakeScanPage struct {
+	keys []string
+	next uint64
+}
+
 type exportFakeKV struct {
-	values  map[string][]byte
-	ttls    map[string]time.Duration
-	deleted []string
-	scan    []string
+	values      map[string][]byte
+	ttls        map[string]time.Duration
+	deleted     []string
+	scanPages   map[uint64]exportFakeScanPage
+	scanCursors []uint64
+	existsErr   error
 }
 
 func newExportFakeKV() *exportFakeKV {
-	return &exportFakeKV{values: map[string][]byte{}, ttls: map[string]time.Duration{}}
+	return &exportFakeKV{
+		values:    map[string][]byte{},
+		ttls:      map[string]time.Duration{},
+		scanPages: map[uint64]exportFakeScanPage{},
+	}
 }
 
 func (kv *exportFakeKV) SetEx(
@@ -568,14 +579,21 @@ func (kv *exportFakeKV) Del(_ context.Context, keys ...string) error {
 	return nil
 }
 
-func (kv *exportFakeKV) Scan(_ context.Context, _ string, limit int) ([]string, error) {
-	if limit < len(kv.scan) {
-		return kv.scan[:limit], nil
+func (kv *exportFakeKV) Scan(
+	ctx context.Context, cursor uint64, _ string, _ int,
+) ([]string, uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, cursor, err
 	}
-	return kv.scan, nil
+	kv.scanCursors = append(kv.scanCursors, cursor)
+	page := kv.scanPages[cursor]
+	return page.keys, page.next, nil
 }
 
 func (kv *exportFakeKV) Exists(_ context.Context, key string) (bool, error) {
+	if kv.existsErr != nil {
+		return false, kv.existsErr
+	}
 	_, ok := kv.values[key]
 	return ok, nil
 }
@@ -654,11 +672,11 @@ func TestSweepUsageLogsExportOrphans(t *testing.T) {
 	kv.values[usageLogsExportStatusKey(keepJob)] = []byte("{}")
 	kv.values[usageLogsExportResultKey(orphanJob)] = []byte("csv")
 	kv.values[alien] = []byte("csv")
-	kv.scan = []string{
+	kv.scanPages[0] = exportFakeScanPage{keys: []string{
 		usageLogsExportResultKey(keepJob),
 		usageLogsExportResultKey(orphanJob),
 		alien,
-	}
+	}}
 
 	deleted, err := module.sweepUsageLogsExportOrphans(context.Background())
 	if err != nil {

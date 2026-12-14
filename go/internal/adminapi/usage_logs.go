@@ -45,6 +45,8 @@ type usageLogsModule struct {
 	now        func() time.Time
 	// exports 是导出侧的运行态（键值面 + 有界作业池）；nil 表示未装配（见 RegisterUsageLogsWith）。
 	exports *usageLogsExportRuntime
+	// exportSweepCursor 是孤儿清扫 SCAN 的续扫游标（单条清扫协程读写）。
+	exportSweepCursor uint64
 
 	optionsMu     sync.Mutex
 	optionsModels []string

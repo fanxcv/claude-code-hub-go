@@ -44,6 +44,9 @@ type PublicStatusRebuild struct {
 	// bootstrap 是内部配置快照缺失时的自举钩子（Node 的
 	// publishCurrentPublicStatusConfigProjection）；nil 表示不自举。
 	bootstrap func(ctx context.Context) error
+	// hintCursor 是重建提示扫描的续扫游标：每轮有界扫一页，下一轮从上次停下的位置继续，
+	// 不在低命中时反复扫同一段前缀。归零表示一圈走完，下轮从头开始。
+	hintCursor uint64
 }
 
 // NewPublicStatusRebuild 建任务；redis 为 nil 时任务每轮都会直接返回
@@ -172,8 +175,11 @@ func (t *PublicStatusRebuild) collectTargets(ctx context.Context) []publicStatus
 		}
 	}
 
-	hintKeys, err := t.redis.Scan(ctx, pubstatus.PublicStatusRedisPrefix+":rebuild-hint:*", publicStatusRebuildHintLimit)
+	hintKeys, nextHintCursor, err := t.redis.Scan(ctx, t.hintCursor,
+		pubstatus.PublicStatusRedisPrefix+":rebuild-hint:*", publicStatusRebuildHintLimit)
 	if err == nil {
+		// 扫描失败不推进游标：下一轮重试同一页，不把这一页的提示永久漏掉。
+		t.hintCursor = nextHintCursor
 		for _, hintKey := range hintKeys {
 			matches := publicStatusRebuildHintPattern.FindStringSubmatch(hintKey)
 			if len(matches) != 3 {

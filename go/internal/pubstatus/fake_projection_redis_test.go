@@ -116,8 +116,12 @@ func (f *fakeProjectionRedis) HGetAll(_ context.Context, key string) (map[string
 	return out, nil
 }
 
-// Scan 只支持 `<前缀>*` 形态（本节只用重建提示那一个模式）。
-func (f *fakeProjectionRedis) Scan(_ context.Context, pattern string, limit int) ([]string, error) {
+// Scan 只支持 `<前缀>*` 形态（本节只用重建提示那一个模式）：第一页返回全部匹配键，
+// 游标归零；后续游标返回空页。
+func (f *fakeProjectionRedis) Scan(_ context.Context, cursor uint64, pattern string, _ int) ([]string, uint64, error) {
+	if cursor != 0 {
+		return nil, 0, nil
+	}
 	prefix := strings.TrimSuffix(pattern, "*")
 	keys := make([]string, 0, 4)
 	for key := range f.raw {
@@ -130,10 +134,7 @@ func (f *fakeProjectionRedis) Scan(_ context.Context, pattern string, limit int)
 			keys = append(keys, key)
 		}
 	}
-	if limit > 0 && len(keys) > limit {
-		keys = keys[:limit]
-	}
-	return keys, nil
+	return keys, 0, nil
 }
 
 // ---- RollupWriter ----

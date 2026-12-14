@@ -13,6 +13,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/config"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/redisscan"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/store"
 )
 
@@ -57,6 +58,11 @@ const (
 	usageLogsExportSweepEvery = 5 * time.Minute
 	// usageLogsExportSweepLimit 是每轮清扫扫描的键数上限（有界，避免大 key 空间上长扫）。
 	usageLogsExportSweepLimit = 500
+	// usageLogsExportSweepScanCount / usageLogsExportSweepScanCommands 是扫描的双上界：
+	// 单命令 COUNT=500、每轮最多 8 条命令（≤4000 个槽位）。低命中时游标跨轮续扫，
+	// 约 2.4 万键空间最多 6 轮（5 分钟/轮）走完一圈，不会每轮重扫前缀。
+	usageLogsExportSweepScanCount    = 500
+	usageLogsExportSweepScanCommands = 8
 )
 
 // errUsageLogsExportQueueFull 表示导出队列已满（Node 无此语义，因为它是无界并发）。
@@ -73,8 +79,9 @@ type UsageLogsExportKV interface {
 	Get(ctx context.Context, key string) (payload []byte, found bool, err error)
 	// Del 删除若干键。
 	Del(ctx context.Context, keys ...string) error
-	// Scan 按 pattern 返回至多 limit 个键（有界扫描，供孤儿清扫用）。
-	Scan(ctx context.Context, pattern string, limit int) (keys []string, err error)
+	// Scan 按 pattern 扫描一页键：cursor 为续扫游标，maxKeys 为结果上限；返回本页键与
+	// 下一次续扫的游标（0 表示一轮遍历完成）。
+	Scan(ctx context.Context, cursor uint64, pattern string, maxKeys int) (keys []string, next uint64, err error)
 	// Exists 判断键存在。
 	Exists(ctx context.Context, key string) (bool, error)
 }
@@ -117,30 +124,19 @@ func (kv *redisUsageLogsExportKV) Del(ctx context.Context, keys ...string) error
 	return kv.client.Del(ctx, keys...).Err()
 }
 
-// Scan 是 SCAN + COUNT 的有界分页：cursor 走到 0 或凑满 limit 即返回（不做全量遍历）。
+// Scan 是 SCAN 的有界分页：单轮命令条数与单命令处理量双上限，游标交给调用方跨轮续扫。
 func (kv *redisUsageLogsExportKV) Scan(
-	ctx context.Context, pattern string, limit int,
-) ([]string, error) {
-	if limit <= 0 {
-		return nil, nil
-	}
-	found := make([]string, 0, limit)
-	var cursor uint64
-	for {
-		keys, next, err := kv.client.Scan(ctx, cursor, pattern, int64(limit)).Result()
-		if err != nil {
-			return nil, err
-		}
-		found = append(found, keys...)
-		cursor = next
-		if cursor == 0 || len(found) >= limit {
-			break
-		}
-	}
-	if len(found) > limit {
-		found = found[:limit]
-	}
-	return found, nil
+	ctx context.Context, cursor uint64, pattern string, maxKeys int,
+) ([]string, uint64, error) {
+	return redisscan.Page(ctx, func(
+		scanCtx context.Context, scanCursor uint64, match string, count int64,
+	) ([]string, uint64, error) {
+		return kv.client.Scan(scanCtx, scanCursor, match, count).Result()
+	}, cursor, pattern, redisscan.Budget{
+		Count:       usageLogsExportSweepScanCount,
+		MaxCommands: usageLogsExportSweepScanCommands,
+		MaxKeys:     maxKeys,
+	})
 }
 
 func (kv *redisUsageLogsExportKV) Exists(ctx context.Context, key string) (bool, error) {
@@ -692,13 +688,15 @@ func (m *usageLogsModule) failUsageLogsExportJob(ctx context.Context, jobID stri
 //
 // 为什么需要（Node 只靠 TTL）：状态键与结果键分开写、TTL 各自计时，进程在「结果写成功、
 // 状态写失败」之间崩掉时结果键会留在 Redis 里直到过期；清扫把这段窗口收掉。
-// 有界：每轮至多扫 usageLogsExportSweepLimit 个键，不做全量遍历。
+// 有界且跨轮：每轮至多 usageLogsExportSweepScanCommands 条 SCAN，游标保存在模块里，
+// 下一轮从上次停下的位置继续；一圈走完游标归零，下一轮从头开始。
+// 本页全部处理成功才推进游标——扫描、状态查询或删除失败都留在原页重试，不漏处理。
 func (m *usageLogsModule) sweepUsageLogsExportOrphans(ctx context.Context) (int, error) {
 	kv := m.exportKV()
 	if kv == nil {
 		return 0, nil
 	}
-	keys, err := kv.Scan(ctx, usageLogsExportResultPrefix+"*", usageLogsExportSweepLimit)
+	keys, next, err := kv.Scan(ctx, m.exportSweepCursor, usageLogsExportResultPrefix+"*", usageLogsExportSweepLimit)
 	if err != nil {
 		return 0, err
 	}
@@ -719,6 +717,7 @@ func (m *usageLogsModule) sweepUsageLogsExportOrphans(ctx context.Context) (int,
 	if err := kv.Del(ctx, orphans...); err != nil {
 		return 0, err
 	}
+	m.exportSweepCursor = next
 	return len(orphans), nil
 }
 

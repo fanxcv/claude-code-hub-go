@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/fanxcv/claude-code-hub-go/go/internal/redisscan"
 )
 
 // 本文件是投影写侧的第三段：**重建 worker**——把 rollup 桶折算成一代投影并发布。
@@ -29,6 +31,12 @@ const (
 	TempProjectionTTLSeconds = 300
 	// GenerationProjectionTTLSeconds 是正式投影的基准存活时长（rebuild-worker.ts:46，30 天）。
 	GenerationProjectionTTLSeconds = 60 * 60 * 24 * 30
+
+	// projectionScanCount / projectionScanMaxCommands 是重建提示扫描的双上界：
+	// 单命令 COUNT=64，单轮最多 32 条命令（≤2048 个槽位）。低命中提示键在约 2.4 万键
+	// 空间里最坏约 12 轮（30 秒/轮）走完一圈；旧实现会在一轮里发完整圈命令。
+	projectionScanCount       = 64
+	projectionScanMaxCommands = 32
 )
 
 // RetentionTTLResolver 复刻 resolveRedisRetentionTtlSeconds（proxy-runtime.ts:101-103）。
@@ -64,8 +72,9 @@ type ProjectionRedis interface {
 	ReleaseLock(ctx context.Context, key string, value string) error
 	// HGetAll 读一个 rollup 桶的全部字段。
 	HGetAll(ctx context.Context, key string) (map[string]string, error)
-	// Scan 按模式扫描键（重建提示用）。limit 为上限。
-	Scan(ctx context.Context, pattern string, limit int) ([]string, error)
+	// Scan 按模式扫描一页键：cursor 为续扫游标，maxKeys 为结果上限；返回本页键与
+	// 下一次续扫的游标（0 表示一轮遍历完成）。
+	Scan(ctx context.Context, cursor uint64, pattern string, maxKeys int) ([]string, uint64, error)
 }
 
 // NewRedisProjectionRedis 把 go-redis 客户端包成 ProjectionRedis；client 为 nil 时返回 nil。
@@ -168,24 +177,18 @@ func (r *redisProjectionRedis) HGetAllMany(ctx context.Context, keys []string) [
 	return results
 }
 
-func (r *redisProjectionRedis) Scan(ctx context.Context, pattern string, limit int) ([]string, error) {
-	var cursor uint64
-	keys := make([]string, 0, limit)
-	for {
-		batch, next, err := r.client.Scan(ctx, cursor, pattern, 64).Result()
-		if err != nil {
-			return keys, err
-		}
-		keys = append(keys, batch...)
-		cursor = next
-		if cursor == 0 || (limit > 0 && len(keys) >= limit) {
-			break
-		}
-	}
-	if limit > 0 && len(keys) > limit {
-		keys = keys[:limit]
-	}
-	return keys, nil
+func (r *redisProjectionRedis) Scan(
+	ctx context.Context, cursor uint64, pattern string, maxKeys int,
+) ([]string, uint64, error) {
+	return redisscan.Page(ctx, func(
+		scanCtx context.Context, scanCursor uint64, match string, count int64,
+	) ([]string, uint64, error) {
+		return r.client.Scan(scanCtx, scanCursor, match, count).Result()
+	}, cursor, pattern, redisscan.Budget{
+		Count:       projectionScanCount,
+		MaxCommands: projectionScanMaxCommands,
+		MaxKeys:     maxKeys,
+	})
 }
 
 // BuildGenerationFingerprint 复刻 buildGenerationFingerprint（redis-contract.ts:55-69）：
