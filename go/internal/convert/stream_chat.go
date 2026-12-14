@@ -1,6 +1,7 @@
 package convert
 
 import (
+	"encoding/json"
 	"strconv"
 	"strings"
 )
@@ -68,6 +69,17 @@ type chatStreamDecoder struct {
 	deferredTools map[int]*chatDeferredTool
 	deferredOrder []int
 
+	// pendingText 是「工具组开着、参数尚未完整时穿插到达的正文」的合并缓冲。
+	//
+	// 为什么不能直接开文本块：开块会关掉工具块，随后同 index 的参数尾片落在已关块上，客户端
+	// 拿到半截 JSON 而流仍报成功。故先合并（不按帧持有），在参数完整或工具组收尾时整段交付
+	// 一次；上限 chatPendingTextLimit，超出即视为不可恢复并拒绝伪成功。
+	pendingText strings.Builder
+	// pendingTextStart 是 pendingText 在 text 里的起点：对账时块级基准。
+	pendingTextStart int
+	// pendingTextParts 是 pendingText 由几个上游帧拼成，语义同 textBlockParts。
+	pendingTextParts int
+
 	usage      *Usage
 	stopReason *StopReason
 	// sawFrame 记录是否已消费过至少一个可解析、非错误、非终止哨兵的帧：零有效帧的上游
@@ -79,6 +91,10 @@ type chatOpenBlock struct {
 	index int
 	kind  chatOpenBlockKind
 }
+
+// chatPendingTextLimit 是穿插正文的合并上限：超过即放弃等待工具组收口并拒绝伪成功。
+// 64 KiB 与入站单帧量级同阶，正常的一次穿插正文远小于它。
+const chatPendingTextLimit = 64 << 10
 
 // chatDeferredTool 是挂起中的并行工具：只记块起始要用的 id/name，参数增量照旧记在
 // toolArgsEmitted / toolArgsParts 里（复用同一套对账），交付留到工具组结束。
@@ -120,7 +136,15 @@ func (d *chatStreamDecoder) Flush() []Chunk {
 	}
 	var out []Chunk
 	d.ensureStart(&out)
+	// 工具组收尾：先交付延后的穿插正文再关块；参数确属残缺且上游没有显式报截断时
+	// 拒绝伪成功（不发正常终止事件）。
+	incomplete := d.anyToolArgsIncomplete()
+	d.deliverPendingText(&out)
 	d.closeBlock(&out)
+	if incomplete && !d.upstreamDeclaredTruncation() {
+		d.failStream(&out, LossUnknownFieldTool, "tool_call.arguments")
+		return out
+	}
 	reason := StopUnknown
 	if d.stopReason != nil {
 		reason = *d.stopReason
@@ -157,7 +181,9 @@ func (d *chatStreamDecoder) consumeFrame(frame SSEFrame, out *[]Chunk) {
 		for _, choice := range choices.Items() {
 			if choice.IsObject() {
 				d.consumeChoice(choice, out)
-				continue
+				if d.finished {
+					return
+				}
 			}
 		}
 	}
@@ -188,6 +214,9 @@ func (d *chatStreamDecoder) consumeChoice(choice *Value, out *[]Chunk) {
 		for _, call := range calls {
 			if d.toolKnown(call.index) {
 				d.consumeToolCall(call, declared, out)
+				if d.finished {
+					return
+				}
 			}
 		}
 
@@ -195,10 +224,16 @@ func (d *chatStreamDecoder) consumeChoice(choice *Value, out *[]Chunk) {
 			d.emitReasoning(reasoning, out)
 		}
 		d.emitContent(fieldOrNil(delta, "content"), out, declared)
+		if d.finished {
+			return
+		}
 
 		for _, call := range calls {
 			if !d.toolKnown(call.index) {
 				d.consumeToolCall(call, declared, out)
+				if d.finished {
+					return
+				}
 			}
 		}
 	}
@@ -245,9 +280,16 @@ func (d *chatStreamDecoder) emitText(text string, out *[]Chunk, declared bool) {
 		return
 	}
 	newBlock := d.openBlock == nil || d.openBlock.kind != chatBlockText
-	// 对账只在**同一块内**做：新块没有已发内容可比，块起点随开块挪到末尾。
-	if !newBlock {
-		tail, isReplay := chatReconcile(d.text.String()[d.textBlockStart:], text, declared, d.textBlockParts)
+	// 对账基准：有延后正文时与它比；否则只在**同一块内**做（新块没有已发内容可比）。
+	var emitted string
+	parts := 0
+	if d.pendingText.Len() > 0 {
+		emitted, parts = d.text.String()[d.pendingTextStart:], d.pendingTextParts
+	} else if !newBlock {
+		emitted, parts = d.text.String()[d.textBlockStart:], d.textBlockParts
+	}
+	if emitted != "" {
+		tail, isReplay := chatReconcile(emitted, text, declared, parts)
 		if isReplay {
 			text = tail
 		}
@@ -257,6 +299,10 @@ func (d *chatStreamDecoder) emitText(text string, out *[]Chunk, declared bool) {
 		return
 	}
 	if newBlock {
+		if d.shouldDeferText() {
+			d.deferText(text, out)
+			return
+		}
 		d.closeBlock(out)
 		index := d.nextBlockIndex
 		d.nextBlockIndex++
@@ -278,6 +324,164 @@ func (d *chatStreamDecoder) emitText(text string, out *[]Chunk, declared bool) {
 		BlockIndex: intPtr(d.openBlock.index),
 		TextDelta:  stringPtr(text),
 	})
+}
+
+// shouldDeferText 报告当前正文是否必须延后：工具组还未收口（参数未完整或分片未到）时
+// 不能关工具块；已有延后正文时继续合并。
+func (d *chatStreamDecoder) shouldDeferText() bool {
+	return d.pendingText.Len() > 0 || !d.openToolArgsComplete()
+}
+
+// deferText 把穿插正文并入延后缓冲（不关工具块、不持有帧）。超限即不可恢复：
+// 不能丢弃工具参数，也不能向客户端宣称响应完整。
+func (d *chatStreamDecoder) deferText(text string, out *[]Chunk) {
+	if d.pendingText.Len() == 0 {
+		d.pendingTextStart = d.text.Len()
+	}
+	if d.pendingText.Len()+len(text) > chatPendingTextLimit {
+		d.failStream(out, LossUnknownFieldContent, "content.interleaved_tool_args")
+		return
+	}
+	d.pendingText.WriteString(text)
+	d.pendingTextParts++
+	d.text.WriteString(text)
+	d.textParts++
+	d.textStarted = true
+}
+
+// deliverPendingText 把延后的穿插正文一次性交付：先关工具块（及挂起的并行工具），
+// 再把它作为单个文本块增量发出。没有延后正文时是空操作。
+func (d *chatStreamDecoder) deliverPendingText(out *[]Chunk) {
+	if d.pendingText.Len() == 0 {
+		return
+	}
+	text := d.pendingText.String()
+	d.pendingText.Reset()
+	d.closeBlock(out)
+	index := d.nextBlockIndex
+	d.nextBlockIndex++
+	d.openBlock = &chatOpenBlock{index: index, kind: chatBlockText}
+	d.textBlockStart = d.pendingTextStart
+	d.textBlockParts = d.pendingTextParts
+	d.pendingTextParts = 0
+	d.textStarted = true
+	*out = append(*out, Chunk{
+		Kind:       ChunkBlockStart,
+		BlockIndex: intPtr(index),
+		Block:      &Block{Kind: BlockText, Text: ""},
+	})
+	*out = append(*out, Chunk{
+		Kind:       ChunkBlockDelta,
+		BlockIndex: intPtr(index),
+		TextDelta:  stringPtr(text),
+	})
+}
+
+// deliverPendingTextIfReady 在参数分片可能使工具组收口时尝试交付延后正文。
+// appendedArgs 是本帧新增参数：先用 O(1) 末字节闸门收敛，只有「可能完整」才做全量校验，
+// 避开了每个参数分片反复 json.Valid 的 O(n²)。
+func (d *chatStreamDecoder) deliverPendingTextIfReady(out *[]Chunk, appendedArgs string) {
+	if d.pendingText.Len() == 0 || !chatToolArgsMightEnd(appendedArgs) {
+		return
+	}
+	if !d.openToolArgsComplete() {
+		return
+	}
+	d.deliverPendingText(out)
+}
+
+// openToolArgsComplete 报告当前工具组（已开块的首工具 + 挂起队列）的参数是否都已完整。
+// 空参数视为未收口：上游可能只是还没发参数分片，此时若立刻关块，后续分片将无处安放。
+func (d *chatStreamDecoder) openToolArgsComplete() bool {
+	for index := range d.deferredTools {
+		if !chatToolArgsSettled(d.toolArgsOf(index)) {
+			return false
+		}
+	}
+	if d.openBlock != nil && d.openBlock.kind == chatBlockTool {
+		for index, blockIndex := range d.toolBlocks {
+			if blockIndex == d.openBlock.index {
+				return chatToolArgsSettled(d.toolArgsOf(index))
+			}
+		}
+	}
+	return true
+}
+
+// anyToolArgsIncomplete 报告整条流里是否还有非空且不是合法 JSON 的工具参数（含已关块）。
+func (d *chatStreamDecoder) anyToolArgsIncomplete() bool {
+	for index := range d.toolArgsEmitted {
+		if !chatToolArgsValid(d.toolArgsOf(index)) {
+			return true
+		}
+	}
+	return false
+}
+
+// toolArgsOf 取某工具下标已记账的参数全文（不存在时为空串）。
+func (d *chatStreamDecoder) toolArgsOf(index int) string {
+	if emitted := d.toolArgsEmitted[index]; emitted != nil {
+		return emitted.String()
+	}
+	return ""
+}
+
+// chatToolArgsSettled 判断参数账本是否已是不可能再续的完整 JSON。
+// 空参数不算 settled；末字节闸门把全量校验收敛到「可能完整」的形态。
+func chatToolArgsSettled(args string) bool {
+	trimmed := strings.TrimRight(args, " \t\r\n")
+	if trimmed == "" {
+		return false
+	}
+	switch trimmed[len(trimmed)-1] {
+	case '}', ']', '"':
+		return json.Valid([]byte(trimmed))
+	default:
+		return false
+	}
+}
+
+// chatToolArgsValid 判断收尾时的参数是否合法：空参（无参工具）是合法的。
+func chatToolArgsValid(args string) bool {
+	trimmed := strings.TrimRight(args, " \t\r\n")
+	return trimmed == "" || json.Valid([]byte(trimmed))
+}
+
+// chatToolArgsMightEnd 是「本片可能把 JSON 补完整」的 O(1) 闸门。
+func chatToolArgsMightEnd(args string) bool {
+	trimmed := strings.TrimRight(args, " \t\r\n")
+	if trimmed == "" {
+		return false
+	}
+	switch trimmed[len(trimmed)-1] {
+	case '}', ']', '"':
+		return true
+	default:
+		return false
+	}
+}
+
+// chatToolArgsCarryNewBytes 判断已关块后的参数分片是不是重复回放：完全相同或为已发前缀
+// 算回放（忽略），其余是新字节（补不回去）。
+func chatToolArgsCarryNewBytes(emitted string, args string) bool {
+	if args == "" {
+		return false
+	}
+	return args != emitted && !strings.HasPrefix(emitted, args)
+}
+
+// upstreamDeclaredTruncation 报告上游是否已显式声明截断 / 过滤：这类终态不是伪成功，
+// 不得改写失败。
+func (d *chatStreamDecoder) upstreamDeclaredTruncation() bool {
+	return d.stopReason != nil && (*d.stopReason == StopMaxTokens || *d.stopReason == StopContentFilte)
+}
+
+// failStream 拒绝伪成功：记一条流式损失并发出带 Failed 的 ChunkEnd，让编码器只关块、
+// 不补正常终止帧。
+func (d *chatStreamDecoder) failStream(out *[]Chunk, capability, detail string) {
+	d.ctx.reportStreamLoss(capability, detail)
+	d.finished = true
+	*out = append(*out, Chunk{Kind: ChunkEnd, Failed: true})
 }
 
 // chatReconcile 判定本帧文本是否已在之前发过，并算出应发的差额（返回 isReplay 为真时 text 已被改写）。
@@ -421,11 +625,13 @@ func (d *chatStreamDecoder) consumeToolCall(call chatToolCallEntry, declared boo
 	if !opened {
 		if _, deferred := d.deferredTools[call.index]; deferred {
 			// 挂起中：只记账，交付留到工具组结束。
-			d.reconcileToolArgs(call.index, args, declared)
+			appended := d.reconcileToolArgs(call.index, args, declared)
+			d.deliverPendingTextIfReady(out, appended)
 			return
 		}
 		if d.openBlock != nil && d.openBlock.kind == chatBlockTool {
-			d.deferTool(call, fn, args, declared)
+			appended := d.deferTool(call, fn, args, declared)
+			d.deliverPendingTextIfReady(out, appended)
 			return
 		}
 		d.closeBlock(out)
@@ -440,24 +646,31 @@ func (d *chatStreamDecoder) consumeToolCall(call chatToolCallEntry, declared boo
 			Block:      &Block{Kind: BlockToolCall, ID: id, Name: name},
 		})
 	} else if d.openBlock == nil || d.openBlock.index != blockIndex {
-		// 块已关：下游对已关块的增量一律丢弃，补不回，也不再发。
+		// 块已关：完全相同/前缀重复按回放忽略；出现新字节则补不回去，只能记损并
+		// 拒绝伪成功（不得让客户端拿半截 JSON 当成功结果）。
+		if chatToolArgsCarryNewBytes(d.toolArgsOf(call.index), args) {
+			d.deliverPendingText(out)
+			d.failStream(out, LossUnknownFieldTool, "tool_call.arguments")
+		}
 		return
 	}
-	if args = d.reconcileToolArgs(call.index, args, declared); args != "" {
+	appended := d.reconcileToolArgs(call.index, args, declared)
+	if appended != "" {
 		*out = append(*out, Chunk{
 			Kind:       ChunkBlockDelta,
 			BlockIndex: intPtr(blockIndex),
-			ArgsDelta:  stringPtr(args),
+			ArgsDelta:  stringPtr(appended),
 		})
 	}
+	d.deliverPendingTextIfReady(out, appended)
 }
 
 // deferTool 把并行交错到达的工具挂起：块起始要用的 id/name 先存下，参数照旧记账。
-func (d *chatStreamDecoder) deferTool(call chatToolCallEntry, fn *Value, args string, declared bool) {
+func (d *chatStreamDecoder) deferTool(call chatToolCallEntry, fn *Value, args string, declared bool) string {
 	id, name := d.toolIdentity(call, fn)
 	d.deferredTools[call.index] = &chatDeferredTool{id: id, name: name}
 	d.deferredOrder = append(d.deferredOrder, call.index)
-	d.reconcileToolArgs(call.index, args, declared)
+	return d.reconcileToolArgs(call.index, args, declared)
 }
 
 // toolIdentity 定出块起始的 id 与客户端原名。

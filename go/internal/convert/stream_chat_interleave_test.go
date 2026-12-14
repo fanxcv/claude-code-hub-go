@@ -378,3 +378,354 @@ func TestChatStreamMessageSnapshotToolCallsStayDistinct(t *testing.T) {
 		})
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 工具参数未完整时穿插普通正文
+// ---------------------------------------------------------------------------
+//
+// 形态：index=0 的参数首片 `{"n":` → 一段独立正文 → 同 index 的尾片 `1}`。
+// 旧实现一见到正文就关掉工具块，尾片落在已关块上被静默丢弃：客户端拿到 `{"n":` 这种半截
+// JSON，却仍收到正常终止事件（伪成功）。修复要求首工具照旧随流流出，只把穿插正文有界延后、
+// 合并成一段，在参数完整或工具组收尾时交付一次；参数确实残缺（且上游没有显式报 length /
+// content_filter）时必须拒绝伪成功。
+
+// chatToolTextStream 构造「工具参数未完整时穿插正文」的上游流。
+// tools 控制工具个数；tail 为假表示尾片永不到达（残缺工具）；finish 是上游给的 finish_reason。
+func chatToolTextStream(tools int, tail bool, finish string) string {
+	var builder strings.Builder
+	builder.WriteString(chatToolFrame(`{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"n\":"}}]}`))
+	if tools > 1 {
+		builder.WriteString(chatToolFrame(`{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"beta","arguments":"{\"n\":"}}]}`))
+	}
+	builder.WriteString(chatToolFrame(`{"content":"MIDDLE"}`))
+	if tail {
+		builder.WriteString(chatToolFrame(`{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}`))
+		if tools > 1 {
+			builder.WriteString(chatToolFrame(`{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]}`))
+		}
+	}
+	builder.WriteString(chatToolFinishFrame(finish))
+	builder.WriteString("data: [DONE]\n\n")
+	return builder.String()
+}
+
+// runChatToolTextPipe 走完整转换路径并带回流式损失。
+func runChatToolTextPipe(t *testing.T, client WireProtocol, input string) (string, []LossEntry) {
+	t.Helper()
+	pipe, ok := NewStreamPipe(ProtocolOpenAIChat, client, crossSceneCtx(ProtocolOpenAIChat, client, false))
+	if !ok {
+		t.Fatalf("建管道失败：chat -> %s", client)
+	}
+	out := pipe.Push([]byte(input))
+	out = append(out, pipe.Flush()...)
+	var entries []LossEntry
+	if report := pipe.Loss(); report != nil {
+		entries = report.Entries
+	}
+	return normalizeSyntheticIDs(string(out)), entries
+}
+
+// wantChatToolTextSpine 是「工具组 + 延后正文」的期望骨架：工具按首次出现顺序在前，正文一次在后。
+func wantChatToolTextSpine(tools int) []spineEntry {
+	want := []spineEntry{{kind: "tool", id: "call_a", name: "alpha", text: `{"n":1}`}}
+	if tools > 1 {
+		want = append(want, spineEntry{kind: "tool", id: "call_b", name: "beta", text: `{"n":2}`})
+	}
+	return append(want, spineEntry{kind: "text", text: "MIDDLE"})
+}
+
+// assertNoSuccessTerminal 钉住「不得向客户端宣称响应完整」：失败流没有正常终止事件。
+func assertNoSuccessTerminal(t *testing.T, client WireProtocol, frames []outFrame) {
+	t.Helper()
+	for _, item := range frames {
+		event, _ := stringField(item.data, "type")
+		switch client {
+		case ProtocolAnthropicMessages:
+			if event == "message_delta" || event == "message_stop" {
+				t.Fatalf("残缺工具流不得发 %s（伪成功）：%s", event, item.frame.Data)
+			}
+		case ProtocolOpenAIResponses:
+			switch event {
+			case "response.completed", "response.incomplete", "response.done":
+				t.Fatalf("残缺工具流不得发 %s（伪成功）：%s", event, item.frame.Data)
+			}
+		default:
+			t.Fatalf("未覆盖的客户端线 %q", client)
+		}
+	}
+}
+
+// assertStreamLoss 钉住失败流的记损类别：工具参数残缺记 unknown_field.tool，正文缓冲溢出记
+// unknown_field.content；同类一条流只记一次。
+func assertStreamLoss(t *testing.T, entries []LossEntry, capability string) {
+	t.Helper()
+	matches := 0
+	for _, entry := range entries {
+		if entry.Capability != capability {
+			continue
+		}
+		matches++
+		if entry.Action != LossDropped || entry.Direction != "response" {
+			t.Fatalf("%s 损失应为 dropped/response，实际 %+v", capability, entry)
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("应恰记一条 %s 损失，实际 %d 条：%+v", capability, matches, entries)
+	}
+}
+
+func TestChatStreamInterleavedToolTextDeliveredOnce(t *testing.T) {
+	for _, tools := range []int{1, 2} {
+		for _, client := range []WireProtocol{ProtocolAnthropicMessages, ProtocolOpenAIResponses} {
+			tools, client := tools, client
+			t.Run(string(client)+"/"+strconv.Itoa(tools)+"tool", func(t *testing.T) {
+				out, loss := runChatToolTextPipe(t, client, chatToolTextStream(tools, true, "tool_calls"))
+				if len(loss) != 0 {
+					t.Fatalf("正常交错流不得记损，实际 %+v", loss)
+				}
+				frames := parseOutFrames(t, out)
+				want := wantChatToolTextSpine(tools)
+				spine := spineOfClientStream(t, client, frames)
+				if !reflect.DeepEqual(spine, want) {
+					t.Fatalf("工具组与延后正文的骨架不符（参数/ID/名称/顺序）\n实得：%+v\n期望：%+v\n原始输出：\n%s",
+						spine, want, out)
+				}
+				if got := deliveredClientText(t, client, frames); got != "MIDDLE" {
+					t.Fatalf("穿插正文必须恰好交付一次（内容 delta 拼接），实际 %q\n%s", got, out)
+				}
+				for _, entry := range spine {
+					if entry.kind != "tool" {
+						continue
+					}
+					if _, err := ParseJSON([]byte(entry.text)); err != nil {
+						t.Fatalf("工具 %q 的参数不是合法 JSON：%v（原文 %q）", entry.name, err, entry.text)
+					}
+				}
+				assertTerminalEvent(t, client, frames)
+			})
+		}
+	}
+}
+
+// deliveredClientText 取客户端实际收到的正文增量拼接（不算协议在 done/completed 里的回显）。
+func deliveredClientText(t *testing.T, client WireProtocol, frames []outFrame) string {
+	t.Helper()
+	var text strings.Builder
+	for _, item := range frames {
+		if item.data == nil {
+			continue
+		}
+		event, _ := stringField(item.data, "type")
+		switch client {
+		case ProtocolAnthropicMessages:
+			if event != "content_block_delta" {
+				continue
+			}
+			delta := item.data.ObjectField("delta")
+			if deltaType, _ := stringField(delta, "type"); deltaType != "text_delta" {
+				continue
+			}
+			piece, _ := stringField(delta, "text")
+			text.WriteString(piece)
+		case ProtocolOpenAIResponses:
+			if event != "response.output_text.delta" {
+				continue
+			}
+			piece, _ := stringField(item.data, "delta")
+			text.WriteString(piece)
+		}
+	}
+	return text.String()
+}
+
+func TestChatStreamFirstToolStillStreamsBeforeDeferredText(t *testing.T) {
+	decoder := newChatStreamDecoder(ConvertCtx{ClientFormat: FormatOpenAI, TargetProto: ProtocolOpenAIChat})
+	chunks := decoder.Push([]byte(chatToolFrame(`{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"n\":"}}]}`)))
+	started, args := false, ""
+	for _, chunk := range chunks {
+		switch chunk.Kind {
+		case ChunkBlockStart:
+			started = chunk.Block != nil && chunk.Block.Kind == BlockToolCall && chunk.Block.Name == "alpha"
+		case ChunkBlockDelta:
+			if chunk.ArgsDelta != nil {
+				args += *chunk.ArgsDelta
+			}
+		}
+	}
+	if !started || args != `{"n":` {
+		t.Fatalf("首工具必须随流及时流出（块起始 + 参数首片），实际 started=%v args=%q", started, args)
+	}
+}
+
+// TestChatStreamInterleavedToolTextTruncatedRejectsFalseSuccess 钉住「参数残缺却报普通成功」的拒绝。
+func TestChatStreamInterleavedToolTextTruncatedRejectsFalseSuccess(t *testing.T) {
+	for _, client := range []WireProtocol{ProtocolAnthropicMessages, ProtocolOpenAIResponses} {
+		client := client
+		t.Run(string(client), func(t *testing.T) {
+			out, loss := runChatToolTextPipe(t, client, chatToolTextStream(1, false, "tool_calls"))
+			frames := parseOutFrames(t, out)
+			assertNoSuccessTerminal(t, client, frames)
+			assertStreamLoss(t, loss, LossUnknownFieldTool)
+			want := []spineEntry{
+				{kind: "tool", id: "call_a", name: "alpha", text: `{"n":`},
+				{kind: "text", text: "MIDDLE"},
+			}
+			if spine := spineOfClientStream(t, client, frames); !reflect.DeepEqual(spine, want) {
+				t.Fatalf("残缺工具流仍须交付已收到的内容且只交付一次\n实得：%+v\n期望：%+v\n原始输出：\n%s",
+					spine, want, out)
+			}
+		})
+	}
+}
+
+func TestChatStreamInterleavedTextOverflowRejectsFalseSuccess(t *testing.T) {
+	input := chatToolFrame(`{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"n\":"}}]}`) +
+		chatToolFrame(`{"content":`+jsonString(strings.Repeat("x", chatPendingTextLimit+1))+`}`) +
+		chatToolFinishFrame("tool_calls") +
+		"data: [DONE]\n\n"
+	for _, client := range []WireProtocol{ProtocolAnthropicMessages, ProtocolOpenAIResponses} {
+		client := client
+		t.Run(string(client), func(t *testing.T) {
+			out, loss := runChatToolTextPipe(t, client, input)
+			frames := parseOutFrames(t, out)
+			assertNoSuccessTerminal(t, client, frames)
+			assertStreamLoss(t, loss, LossUnknownFieldContent)
+		})
+	}
+}
+
+// TestChatStreamInterleavedTextAtLimitKeepsExplicitTruncation 钉住「显式 length/content_filter 不得改成误报」。
+func TestChatStreamInterleavedTextAtLimitKeepsExplicitTruncation(t *testing.T) {
+	cases := []struct {
+		finish          string
+		anthropicReason string
+		responsesReason string
+		responsesStatus string
+	}{
+		{finish: "length", anthropicReason: "max_tokens", responsesReason: "max_output_tokens", responsesStatus: "incomplete"},
+		{finish: "content_filter", anthropicReason: "refusal", responsesReason: "content_filter", responsesStatus: "incomplete"},
+	}
+	for _, testCase := range cases {
+		testCase := testCase
+		t.Run(testCase.finish, func(t *testing.T) {
+			input := chatToolTextStream(1, false, testCase.finish)
+			out, loss := runChatToolTextPipe(t, ProtocolAnthropicMessages, input)
+			if len(loss) != 0 {
+				t.Fatalf("显式 %s 是上游声明的终结，不得记流式损失：%+v", testCase.finish, loss)
+			}
+			if reason := streamAnthropicStopReasonOf(t, out); reason != testCase.anthropicReason {
+				t.Fatalf("显式 %s 应报 %q，实际 %q\n%s", testCase.finish, testCase.anthropicReason, reason, out)
+			}
+			frames := parseOutFrames(t, out)
+			assertTerminalEvent(t, ProtocolAnthropicMessages, frames)
+			want := []spineEntry{
+				{kind: "tool", id: "call_a", name: "alpha", text: `{"n":`},
+				{kind: "text", text: "MIDDLE"},
+			}
+			if spine := spineOfClientStream(t, ProtocolAnthropicMessages, frames); !reflect.DeepEqual(spine, want) {
+				t.Fatalf("显式 %s 仍须交付已收到的内容\n实得：%+v\n期望：%+v\n%s", testCase.finish, spine, want, out)
+			}
+
+			out, loss = runChatToolTextPipe(t, ProtocolOpenAIResponses, input)
+			if len(loss) != 0 {
+				t.Fatalf("显式 %s 是上游声明的终结，不得记流式损失：%+v", testCase.finish, loss)
+			}
+			frames = parseOutFrames(t, out)
+			event, response := responsesStreamFinal(t, out)
+			if event != "response."+testCase.responsesStatus {
+				t.Fatalf("显式 %s 应出 response.%s，实际 %q\n%s", testCase.finish, testCase.responsesStatus, event, out)
+			}
+			if status, _ := response.StringField("status"); status != testCase.responsesStatus {
+				t.Fatalf("status 应为 %s，实际 %q\n%s", testCase.responsesStatus, status, out)
+			}
+			details := response.ObjectField("incomplete_details")
+			if details == nil {
+				t.Fatalf("incomplete 必须带 incomplete_details：%s", out)
+			}
+			if reason, _ := details.StringField("reason"); reason != testCase.responsesReason {
+				t.Fatalf("incomplete_details.reason 应为 %q，实际 %q\n%s", testCase.responsesReason, reason, out)
+			}
+		})
+	}
+}
+
+// TestChatStreamToolArgsAfterClosedBlockRejectsFalseSuccess 钉住「已关块后的非重复续片」：
+// 参数已完整、正文已开块之后再来的新参数字节补不回去，必须拒绝伪成功。
+func TestChatStreamToolArgsAfterClosedBlockRejectsFalseSuccess(t *testing.T) {
+	input := chatToolFrame(`{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"n\":1}"}}]}`) +
+		chatToolFrame(`{"content":"MIDDLE"}`) +
+		chatToolFrame(`{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}`) +
+		chatToolFinishFrame("tool_calls") +
+		"data: [DONE]\n\n"
+	for _, client := range []WireProtocol{ProtocolAnthropicMessages, ProtocolOpenAIResponses} {
+		client := client
+		t.Run(string(client), func(t *testing.T) {
+			out, loss := runChatToolTextPipe(t, client, input)
+			frames := parseOutFrames(t, out)
+			assertNoSuccessTerminal(t, client, frames)
+			assertStreamLoss(t, loss, LossUnknownFieldTool)
+			want := []spineEntry{
+				{kind: "tool", id: "call_a", name: "alpha", text: `{"n":1}`},
+				{kind: "text", text: "MIDDLE"},
+			}
+			if spine := spineOfClientStream(t, client, frames); !reflect.DeepEqual(spine, want) {
+				t.Fatalf("已交付内容不得被改动\n实得：%+v\n期望：%+v\n%s", spine, want, out)
+			}
+		})
+	}
+}
+
+// TestChatStreamClosedToolArgsCumulativeReplayIsIgnored 钉住「正常累计回放不得误报」：
+// 工具块关闭后上游在末帧重发完整参数，是与已发账本逐字节相同的回放，不是新续片。
+func TestChatStreamClosedToolArgsCumulativeReplayIsIgnored(t *testing.T) {
+	input := chatToolFrame(`{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"n\":"}}]}`) +
+		chatToolFrame(`{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}`) +
+		chatToolFrame(`{"content":"MIDDLE"}`) +
+		sseFrame("", `{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"n\":1}"}}]},"finish_reason":"tool_calls"}]}`) +
+		"data: [DONE]\n\n"
+	for _, client := range []WireProtocol{ProtocolAnthropicMessages, ProtocolOpenAIResponses} {
+		client := client
+		t.Run(string(client), func(t *testing.T) {
+			out, loss := runChatToolTextPipe(t, client, input)
+			if len(loss) != 0 {
+				t.Fatalf("累计回放不是新续片，不得记损：%+v", loss)
+			}
+			frames := parseOutFrames(t, out)
+			want := []spineEntry{
+				{kind: "tool", id: "call_a", name: "alpha", text: `{"n":1}`},
+				{kind: "text", text: "MIDDLE"},
+			}
+			if spine := spineOfClientStream(t, client, frames); !reflect.DeepEqual(spine, want) {
+				t.Fatalf("累计回放被误当成新续片\n实得：%+v\n期望：%+v\n%s", spine, want, out)
+			}
+			assertTerminalEvent(t, client, frames)
+		})
+	}
+}
+
+// TestChatStreamEmptyArgsWithInterleavedTextEndsNormally 钉住「空参不得改成误报」：
+// 工具声明已到、参数分片尚未到，正文延后到组收尾交付；空参本身仍是合法的无参工具。
+func TestChatStreamEmptyArgsWithInterleavedTextEndsNormally(t *testing.T) {
+	input := chatToolFrame(`{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":""}}]}`) +
+		chatToolFrame(`{"content":"MIDDLE"}`) +
+		chatToolFinishFrame("tool_calls") +
+		"data: [DONE]\n\n"
+	for _, client := range []WireProtocol{ProtocolAnthropicMessages, ProtocolOpenAIResponses} {
+		client := client
+		t.Run(string(client), func(t *testing.T) {
+			out, loss := runChatToolTextPipe(t, client, input)
+			if len(loss) != 0 {
+				t.Fatalf("空参是合法工具，不得记损：%+v", loss)
+			}
+			frames := parseOutFrames(t, out)
+			want := []spineEntry{
+				{kind: "tool", id: "call_a", name: "alpha", text: ""},
+				{kind: "text", text: "MIDDLE"},
+			}
+			if spine := spineOfClientStream(t, client, frames); !reflect.DeepEqual(spine, want) {
+				t.Fatalf("空参工具与延后正文的骨架不符\n实得：%+v\n期望：%+v\n%s", spine, want, out)
+			}
+			assertTerminalEvent(t, client, frames)
+		})
+	}
+}
