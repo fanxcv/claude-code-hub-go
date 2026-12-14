@@ -85,7 +85,7 @@ type authStoreOptions struct {
 // 某实例删掉密钥后，其它实例最迟在一个 TTL 或一次 api_keys 失效消息后跟上。
 type AuthStore struct {
 	pools    *store.Pools
-	keys     *cfgsync.KeyedCache[authEntry]
+	keys     *cfgsync.KeyedCache[string, []authEntry]
 	users    *cfgsync.TTLMap[int64, User]
 	logger   *logx.Logger
 	registry *cfgsync.Registry
@@ -104,7 +104,7 @@ func newAuthStore(opts authStoreOptions) *AuthStore {
 	}
 	return &AuthStore{
 		pools:    opts.pools,
-		keys:     cfgsync.NewKeyedCache[authEntry](opts.keyTTL, DefaultAPIKeyCacheSize),
+		keys:     cfgsync.NewKeyedCache[string, []authEntry](opts.keyTTL, DefaultAPIKeyCacheSize),
 		users:    cfgsync.NewTTLMap[int64, User](opts.userTTL, DefaultUserCacheSize),
 		logger:   opts.logger,
 		registry: opts.registry,
@@ -366,28 +366,39 @@ func derefString(value *string) string {
 // TTL 取 cfgsync 的域规格（SystemSettingsTTL）：失效消息之外还有时间自愈上界，
 // 因为管理面改设置时若失效广播丢失，也不能让错误配置活到进程重启。
 type SettingsCache struct {
-	pools    *store.Pools
 	cache    *cfgsync.ValueCache[store.SystemSettings]
 	logger   *logx.Logger
 	registry *cfgsync.Registry
 	loads    counter
+	// load 是读库缝；测试可替换它，生产永远指向 pools.FindSystemSettings。
+	load func(context.Context) (*store.SystemSettings, error)
+	// staleWarn 让「旧值降级」按实例限频；now 由测试推进窗口。
+	staleWarn *logx.WarnLimiter
+	now       func() time.Time
 }
 
 func newSettingsCache(pools *store.Pools, registry *cfgsync.Registry, logger *logx.Logger) *SettingsCache {
 	ttl := cfgsync.Spec(cfgsync.DomainSystemSettings).TTL
 	return &SettingsCache{
-		pools:    pools,
-		cache:    cfgsync.NewValueCache[store.SystemSettings](ttl),
-		logger:   logger,
-		registry: registry,
+		cache:     cfgsync.NewValueCache[store.SystemSettings](ttl),
+		logger:    logger,
+		registry:  registry,
+		load:      pools.FindSystemSettings,
+		staleWarn: logx.NewWarnLimiter(time.Minute),
+		now:       time.Now,
 	}
 }
 
 // FindSystemSettings 返回快照；加载失败时把错误交给调用方（各守卫按自己的 fail-open 语义处理）。
+//
+// 刷新失败但有旧值时 ValueCache 会静默返回旧值：这里由装载发起者补一条限频告警，
+// 否则「设置已过期但仍按旧值放行/计费」在任何调用方都看不见。等待者不执行装载，不会重复告警。
 func (c *SettingsCache) FindSystemSettings(ctx context.Context) (*store.SystemSettings, error) {
+	var loadErr error
 	settings, err := c.cache.Get(ctx, func(ctx context.Context) (store.SystemSettings, error) {
-		loaded, err := c.pools.FindSystemSettings(ctx)
+		loaded, err := c.load(ctx)
 		if err != nil {
+			loadErr = err
 			return store.SystemSettings{}, err
 		}
 		c.loads.add()
@@ -396,6 +407,9 @@ func (c *SettingsCache) FindSystemSettings(ctx context.Context) (*store.SystemSe
 	}, nil)
 	if err != nil {
 		return nil, err
+	}
+	if loadErr != nil && c.staleWarn.Allow(c.now()) {
+		c.logger.Warn("guard.system_settings_stale_served", map[string]any{"reason": "settings_refresh_failed"})
 	}
 	return &settings, nil
 }

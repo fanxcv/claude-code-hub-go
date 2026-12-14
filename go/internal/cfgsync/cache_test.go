@@ -226,7 +226,7 @@ func TestValueCacheEventDrivenNeverExpiresByTime(t *testing.T) {
 }
 
 func TestKeyedCacheSharesInFlightPerKey(t *testing.T) {
-	cache := NewKeyedCache[int](time.Minute, 16)
+	cache := NewKeyedCache[string, []int](time.Minute, 16)
 	release := make(chan struct{})
 	var loads int32
 	fetch := func(context.Context) ([]int, error) {
@@ -267,7 +267,7 @@ func TestKeyedCacheSharesInFlightPerKey(t *testing.T) {
 }
 
 func TestKeyedCacheInvalidateDropsInFlight(t *testing.T) {
-	cache := NewKeyedCache[int](time.Minute, 16)
+	cache := NewKeyedCache[string, []int](time.Minute, 16)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	done := make(chan struct{})
@@ -365,6 +365,105 @@ func TestSpecMatchesNodeChannels(t *testing.T) {
 // SubscriberBackoffForTest 暴露退避计算供测试断言（生产不应依赖）。
 func SubscriberBackoffForTest(failures int) time.Duration {
 	return subscriberBackoff(failures)
+}
+
+// TestTTLMapByteLimit 钉住字节上界与条数上界同时生效，且超上界的大值不入缓存。
+func TestTTLMapByteLimit(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	table := NewTTLMap[string, string](time.Hour, 4,
+		WithByteLimit(10, func(value string) int { return len(value) }))
+	table.now = func() time.Time { return now }
+
+	table.Set("a", "aaaa")
+	now = now.Add(time.Second)
+	table.Set("b", "bbbb")
+	if table.Bytes() != 8 {
+		t.Fatalf("Bytes = %d, want 8", table.Bytes())
+	}
+
+	// 写入后超字节上界：淘汰最接近到期的一条，结果仍在上界内。
+	now = now.Add(time.Second)
+	table.Set("c", "cccc")
+	if table.Bytes() > 10 {
+		t.Fatalf("Bytes = %d, 超过上界 10", table.Bytes())
+	}
+	if _, ok := table.Get("a"); ok {
+		t.Fatal("最早到期的 a 应被淘汰")
+	}
+	if value, ok := table.Get("c"); !ok || value != "cccc" {
+		t.Fatalf("c = %q/%v，期望命中", value, ok)
+	}
+
+	// 单条超上界：不入表，但 Set 不报错（调用方仍拿自己的值）。
+	table.Set("big", "01234567890")
+	if _, ok := table.Get("big"); ok {
+		t.Fatal("超上界的大值不应入缓存")
+	}
+	if table.Bytes() > 10 {
+		t.Fatalf("拒收大值后 Bytes = %d，超过上界", table.Bytes())
+	}
+
+	// 覆盖写、删除、过期都要退还字节。
+	table.Set("b", "bb")
+	if table.Bytes() != 6 {
+		t.Fatalf("覆盖写后 Bytes = %d, want 6", table.Bytes())
+	}
+	table.Delete("c")
+	if table.Bytes() != 2 {
+		t.Fatalf("删除后 Bytes = %d, want 2", table.Bytes())
+	}
+	now = now.Add(time.Hour)
+	if _, ok := table.Get("b"); ok {
+		t.Fatal("过期项不应命中")
+	}
+	if table.Bytes() != 0 {
+		t.Fatalf("过期删除后 Bytes = %d, want 0", table.Bytes())
+	}
+}
+
+// TestTTLMapCapacityAndBytesBothBound 验证两个上界互不替代。
+func TestTTLMapCapacityAndBytesBothBound(t *testing.T) {
+	table := NewTTLMap[int, string](time.Hour, 4,
+		WithByteLimit(100, func(value string) int { return len(value) }))
+	for index := 0; index < 10; index++ {
+		table.Set(index, "x")
+	}
+	if table.Size() != 4 {
+		t.Fatalf("Size = %d, want 4", table.Size())
+	}
+	if table.Bytes() != 4 {
+		t.Fatalf("Bytes = %d, want 4", table.Bytes())
+	}
+}
+
+// TestKeyedCacheByteLimitSharedAcrossKeys 验证字节上界对逐键缓存整体生效。
+func TestKeyedCacheByteLimitSharedAcrossKeys(t *testing.T) {
+	cache := NewKeyedCache[string, string](time.Hour, 8,
+		WithByteLimit(6, func(value string) int { return len(value) }))
+	load := func(value string) func(context.Context) (string, error) {
+		return func(context.Context) (string, error) { return value, nil }
+	}
+
+	if _, err := cache.Get(context.Background(), "a", load("aaaa")); err != nil {
+		t.Fatalf("加载 a 失败：%v", err)
+	}
+	if _, err := cache.Get(context.Background(), "b", load("bbbb")); err != nil {
+		t.Fatalf("加载 b 失败：%v", err)
+	}
+	if cache.Bytes() > 6 {
+		t.Fatalf("Bytes = %d，超过上界 6", cache.Bytes())
+	}
+
+	value, err := cache.Get(context.Background(), "big", load("0123456"))
+	if err != nil || value != "0123456" {
+		t.Fatalf("超上界的大值必须照常返回，收到 %q/%v", value, err)
+	}
+	if cache.Bytes() > 6 {
+		t.Fatalf("拒收大值后 Bytes = %d，超过上界", cache.Bytes())
+	}
+	if cache.Size() != 1 {
+		t.Fatalf("Size = %d, want 1（只留下后写入的 b，大值不入表）", cache.Size())
+	}
 }
 
 // TestTTLMapConcurrentReadsAndWrites 是 C2（RWMutex）的最小并发自检：

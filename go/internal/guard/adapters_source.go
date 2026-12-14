@@ -25,7 +25,7 @@ import (
 type cachedSource struct {
 	source    route.Source
 	providers *cfgsync.ValueCache[[]route.Provider]
-	endpoints *cfgsync.KeyedCache[route.Endpoint]
+	endpoints *cfgsync.KeyedCache[string, []route.Endpoint]
 	registry  *cfgsync.Registry
 	loads     counter
 }
@@ -37,7 +37,7 @@ func newCachedSource(source route.Source, registry *cfgsync.Registry) *cachedSou
 	return &cachedSource{
 		source:    source,
 		providers: cfgsync.NewValueCache[[]route.Provider](providersTTL),
-		endpoints: cfgsync.NewKeyedCache[route.Endpoint](endpointsTTL, providerGroupTagCacheSize),
+		endpoints: cfgsync.NewKeyedCache[string, []route.Endpoint](endpointsTTL, providerGroupTagCacheSize),
 		registry:  registry,
 	}
 }

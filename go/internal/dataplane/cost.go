@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -29,6 +30,9 @@ const (
 	// 用户分组组合），超出后按 LRU 淘汰最旧的一批。
 	priceCacheSize = 4096
 	groupCacheSize = 1024
+	// priceCacheMaxBytes 是价格缓存的总字节上界，与条数上界同时生效。
+	// 单条超过上界的价格（异常大的 JSON）不入缓存，但仍照常参与本次计费。
+	priceCacheMaxBytes = 4 << 20
 	// priceCacheTTL 是价格的进程内自愈上界。
 	//
 	// model_prices 没有 cfgsync 失效域（管理面改价不会广播），故只能靠 TTL：代价是最多
@@ -76,8 +80,13 @@ type costResolver struct {
 	logger   *logx.Logger
 	// source 是同一次快照里读出的计费设置（取价基准 + 非成功请求计费开关）。
 	source   *cfgsync.TTLMap[int, billingSettings]
-	priceTTL *cfgsync.TTLMap[string, priceSlot]
-	groupTTL *cfgsync.TTLMap[string, float64]
+	priceTTL *cfgsync.KeyedCache[string, priceSlot]
+	groupTTL *cfgsync.KeyedCache[string, float64]
+	// 故障告警按原因各自限频：设置、取价、分组互不压制。
+	settingsWarn *logx.WarnLimiter
+	priceWarn    *logx.WarnLimiter
+	groupWarn    *logx.WarnLimiter
+	now          func() time.Time
 }
 
 // newCostResolver 建计费解析器。pools 或 settings 为空时返回 nil，调用方据此跳过计费。
@@ -104,8 +113,13 @@ func newCostResolverWith(
 		groups:   groups,
 		logger:   logger,
 		source:   cfgsync.NewTTLMap[int, billingSettings](cfgsync.Spec(cfgsync.DomainSystemSettings).TTL, 1),
-		priceTTL: cfgsync.NewTTLMap[string, priceSlot](priceCacheTTL, priceCacheSize),
-		groupTTL: cfgsync.NewTTLMap[string, float64](cfgsync.Spec(cfgsync.DomainProviderGroups).TTL, groupCacheSize),
+		priceTTL: cfgsync.NewKeyedCache[string, priceSlot](priceCacheTTL, priceCacheSize,
+			cfgsync.WithByteLimit(priceCacheMaxBytes, func(slot priceSlot) int { return len(slot.data) })),
+		groupTTL:     cfgsync.NewKeyedCache[string, float64](cfgsync.Spec(cfgsync.DomainProviderGroups).TTL, groupCacheSize),
+		settingsWarn: logx.NewWarnLimiter(time.Minute),
+		priceWarn:    logx.NewWarnLimiter(time.Minute),
+		groupWarn:    logx.NewWarnLimiter(time.Minute),
+		now:          time.Now,
 	}
 }
 
@@ -225,7 +239,7 @@ func (r *costResolver) billingSettings(ctx context.Context) billingSettings {
 	value := billingSettings{}
 	settings, err := r.settings.FindSystemSettings(ctx)
 	if err != nil {
-		r.logger.Warn("dataplane.billing_source_lookup_failed", map[string]any{"error": err.Error()})
+		r.warnLookupFailed("dataplane.billing_source_lookup_failed", "settings_lookup_failed", r.settingsWarn)
 	} else if settings != nil {
 		value.modelSource = settings.BillingModelSource
 		value.billNonSuccessful = settings.BillNonSuccessfulRequests
@@ -255,27 +269,37 @@ func hasPositiveBillableTokens(usage terminal.Usage) bool {
 	return false
 }
 
-// priceFor 取某模型的价格数据（TTL 缓存）。返回 false 表示价格表里没有该模型。
+// priceFor 取某模型的价格数据（按模型名缓存，同键并发只回源一次）。
+// 返回 false 表示价格表里没该模型，或本次查询失败；两者都不阻断请求。
 func (r *costResolver) priceFor(ctx context.Context, model string) ([]byte, bool) {
 	if model == "" {
 		return nil, false
 	}
-	if slot, ok := r.priceTTL.Get(model); ok {
-		return slot.data, slot.data != nil
-	}
-	price, err := r.prices.FindModelPrice(ctx, model)
+	slot, err := r.priceTTL.Get(ctx, model, func(ctx context.Context) (priceSlot, error) {
+		price, err := r.prices.FindModelPrice(ctx, model)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				// 合法缺值：与「行存在但价格为空」同路，写负缓存且不告警。
+				return priceSlot{}, nil
+			}
+			return priceSlot{}, err
+		}
+		if price == nil || len(price.PriceData) == 0 {
+			// 缓存「查不到」：否则不存在的模型会每请求打一次库。
+			return priceSlot{}, nil
+		}
+		return priceSlot{data: price.PriceData}, nil
+	})
 	if err != nil {
-		r.logger.Warn("dataplane.model_price_lookup_failed", map[string]any{"model": model, "error": err.Error()})
+		r.warnLookupFailed("dataplane.model_price_lookup_failed", "price_lookup_failed", r.priceWarn)
 		return nil, false
 	}
-	if price == nil || len(price.PriceData) == 0 {
-		// 缓存「查不到」：否则不存在的模型会每请求打一次库。
-		r.priceTTL.Set(model, priceSlot{})
-		return nil, false
-	}
-	r.priceTTL.Set(model, priceSlot{data: price.PriceData})
-	return price.PriceData, true
+	return slot.data, slot.data != nil
 }
+
+// errGroupMultiplierAbsent 表示查询成功但交集里的分组都没有倍率行。
+// 这是合法缺值：不告警，也不写负缓存——新建分组必须立刻可见。
+var errGroupMultiplierAbsent = errors.New("dataplane: 分组无倍率")
 
 // groupMultiplier 解析用户分组的成本倍率（复刻 getGroupCostMultiplier 的取数口径）。
 //
@@ -287,25 +311,36 @@ func (r *costResolver) groupMultiplier(ctx context.Context, providerTag, userGro
 	if len(names) == 0 {
 		return nil
 	}
-	key := strings.Join(names, ",")
-	if value, ok := r.groupTTL.Get(key); ok {
-		multiplier := value
-		return &multiplier
-	}
-	multipliers, err := r.groups.FindGroupMultipliers(ctx, names)
+	value, err := r.groupTTL.Get(ctx, strings.Join(names, ","), func(ctx context.Context) (float64, error) {
+		multipliers, err := r.groups.FindGroupMultipliers(ctx, names)
+		if err != nil {
+			return 0, err
+		}
+		for _, name := range names {
+			if multiplier, ok := multipliers[name]; ok {
+				// 只缓存真命中：缓存未命中会把新建分组的可见性推迟一个 TTL。
+				return multiplier, nil
+			}
+		}
+		return 0, errGroupMultiplierAbsent
+	})
 	if err != nil {
-		r.logger.Warn("dataplane.group_multiplier_lookup_failed", map[string]any{"groups": key, "error": err.Error()})
+		if !errors.Is(err, errGroupMultiplierAbsent) {
+			r.warnLookupFailed("dataplane.group_multiplier_lookup_failed", "group_lookup_failed", r.groupWarn)
+		}
 		return nil
 	}
-	for _, name := range names {
-		if value, ok := multipliers[name]; ok {
-			// 只缓存真命中：缓存未命中会把新建分组的可见性推迟一个 TTL。
-			r.groupTTL.Set(key, value)
-			multiplier := value
-			return &multiplier
-		}
+	return &value
+}
+
+// warnLookupFailed 按实例、按固定原因限频，一条故障每分钟最多一条日志。
+//
+// 字段在放行后才拼：限频压掉的不只日志本身，也压掉原始错误、模型与分组名。
+func (r *costResolver) warnLookupFailed(event, reason string, limiter *logx.WarnLimiter) {
+	if limiter == nil || !limiter.Allow(r.now()) {
+		return
 	}
-	return nil
+	r.logger.Warn(event, map[string]any{"reason": reason})
 }
 
 // billingProviderGroups 复刻 resolveBillingProviderGroups：用户分组 ∩ 供应商分组标签，

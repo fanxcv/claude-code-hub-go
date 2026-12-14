@@ -181,33 +181,35 @@ func (c *ValueCache[T]) await(ctx context.Context, flight *valueFlight[T]) (T, e
 
 // KeyedCache 是「按键分区 + TTL + 版本守卫 + 逐键 in-flight 合并」的缓存，
 // 对应 src/lib/cache/provider-endpoint-cache.ts（按 vendorId:providerType 分键）。
-type KeyedCache[V any] struct {
+//
+// K 是分区键、V 是值：同一套合并/守卫逻辑既服务端点列表，也服务单价这类单值。
+type KeyedCache[K comparable, V any] struct {
 	mu      sync.Mutex
-	entries *TTLMap[string, []V]
+	entries *TTLMap[K, V]
 	version uint64
-	loading map[string]*keyedFlight[V]
+	loading map[K]*keyedFlight[V]
 }
 
 type keyedFlight[V any] struct {
 	done  chan struct{}
-	value []V
+	value V
 	err   error
 }
 
-// NewKeyedCache 建一个按键缓存的表。
-func NewKeyedCache[V any](ttl time.Duration, maxSize int) *KeyedCache[V] {
-	return &KeyedCache[V]{
-		entries: NewTTLMap[string, []V](ttl, maxSize),
-		loading: make(map[string]*keyedFlight[V]),
+// NewKeyedCache 建一个按键缓存的表；options 与 NewTTLMap 共用（如字节上界）。
+func NewKeyedCache[K comparable, V any](ttl time.Duration, maxSize int, options ...TTLMapOption[V]) *KeyedCache[K, V] {
+	return &KeyedCache[K, V]{
+		entries: NewTTLMap[K, V](ttl, maxSize, options...),
+		loading: make(map[K]*keyedFlight[V]),
 	}
 }
 
 // Get 读缓存；未命中则调用 fetch，同键并发未命中共享一次查询。
-func (c *KeyedCache[V]) Get(
+func (c *KeyedCache[K, V]) Get(
 	ctx context.Context,
-	key string,
-	fetch func(context.Context) ([]V, error),
-) ([]V, error) {
+	key K,
+	fetch func(context.Context) (V, error),
+) (V, error) {
 	if cached, ok := c.entries.Get(key); ok {
 		return cached, nil
 	}
@@ -217,12 +219,10 @@ func (c *KeyedCache[V]) Get(
 		c.mu.Unlock()
 		select {
 		case <-flight.done:
-			if flight.err != nil {
-				return nil, flight.err
-			}
-			return flight.value, nil
+			return flight.value, flight.err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			var zero V
+			return zero, ctx.Err()
 		}
 	}
 	flight := &keyedFlight[V]{done: make(chan struct{})}
@@ -245,32 +245,34 @@ func (c *KeyedCache[V]) Get(
 	flight.err = err
 	close(flight.done)
 
-	if err != nil {
-		return nil, err
-	}
-	return value, nil
+	return value, err
 }
 
 // Invalidate 清空全部键并递增版本号；同时丢弃在途查询。
 //
 // 丢弃在途查询与 provider-endpoint-cache.ts 一致：在途结果因版本守卫已不可能写回，
 // 但它尚未返回，清空后新请求会另起一次查询，直接拿到失效后的数据。
-func (c *KeyedCache[V]) Invalidate() {
+func (c *KeyedCache[K, V]) Invalidate() {
 	c.mu.Lock()
 	c.version++
-	c.loading = make(map[string]*keyedFlight[V])
+	c.loading = make(map[K]*keyedFlight[V])
 	c.mu.Unlock()
 	c.entries.Clear()
 }
 
 // Version 返回当前版本号。
-func (c *KeyedCache[V]) Version() uint64 {
+func (c *KeyedCache[K, V]) Version() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.version
 }
 
 // Size 返回缓存条目数。
-func (c *KeyedCache[V]) Size() int {
+func (c *KeyedCache[K, V]) Size() int {
 	return c.entries.Size()
+}
+
+// Bytes 返回缓存值的字节总量；未设置字节上界时恒为 0。
+func (c *KeyedCache[K, V]) Bytes() int {
+	return c.entries.Bytes()
 }
