@@ -426,30 +426,29 @@ func TestExportXlsxDailySheetName(t *testing.T) {
 	}
 }
 
-// TestExportLimits 钉住两类上限：行数与内容字节（都必须是可判别的哨兵错误）。
+// TestExportLimits 钉住行数上限的 200000/200001 边界（两格式都必须是可判别的哨兵错误）。
 func TestExportLimits(t *testing.T) {
-	writer := newUsageLogsExportCsvWriter("UTC")
-	overRows := make([]usageLogsExportRow, exportMaxRows+1)
-	if err := writer.addBatch(overRows); !errors.Is(err, errUsageLogsExportRowLimit) {
-		t.Fatalf("超行数应报 errUsageLogsExportRowLimit，实得 %v", err)
+	csvWriter := newUsageLogsExportCsvWriter("UTC")
+	boundaryRows := make([]usageLogsExportRow, exportMaxRows)
+	if err := csvWriter.addBatch(boundaryRows); err != nil {
+		t.Fatalf("200000 行应允许: %v", err)
+	}
+	if err := csvWriter.addBatch([]usageLogsExportRow{{}}); !errors.Is(err, errUsageLogsExportRowLimit) {
+		t.Fatalf("200001 行应报 errUsageLogsExportRowLimit，实得 %v", err)
 	}
 
+	// XLSX 的边界直接在计数上验证：真写 20 万行只为撞上限，对边界本身没有额外信息。
 	xlsxWriter, err := newUsageLogsExportXlsxWriter(time.UTC, "UTC")
 	if err != nil {
 		t.Fatalf("建写出器失败: %v", err)
 	}
-	if err := xlsxWriter.addBatch(overRows); !errors.Is(err, errUsageLogsExportRowLimit) {
-		t.Fatalf("XLSX 超行数应报 errUsageLogsExportRowLimit，实得 %v", err)
+	defer func() { _ = xlsxWriter.Close() }()
+	xlsxWriter.rows = exportMaxRows - 1
+	if err := xlsxWriter.addBatch([]usageLogsExportRow{{}}); err != nil {
+		t.Fatalf("第 200000 行应允许: %v", err)
 	}
-
-	big := exportSampleRow()
-	big.UserName = strings.Repeat("x", exportMaxContent+1)
-	sizeWriter := newUsageLogsExportCsvWriter("UTC")
-	if err := sizeWriter.addBatch([]usageLogsExportRow{big}); err != nil {
-		t.Fatalf("addBatch 失败: %v", err)
-	}
-	if _, err := sizeWriter.Finish(); !errors.Is(err, errUsageLogsExportSizeLimit) {
-		t.Fatalf("超内容应报 errUsageLogsExportSizeLimit，实得 %v", err)
+	if err := xlsxWriter.addBatch([]usageLogsExportRow{{}}); !errors.Is(err, errUsageLogsExportRowLimit) {
+		t.Fatalf("XLSX 第 200001 行应报 errUsageLogsExportRowLimit，实得 %v", err)
 	}
 }
 

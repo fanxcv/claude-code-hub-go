@@ -342,14 +342,18 @@ func exportBuildCsvHeaderLine(timezone string) string {
 func exportBuildCsvRows(rows []usageLogsExportRow, location *time.Location) []string {
 	lines := make([]string, 0, len(rows))
 	for index := range rows {
-		row := &rows[index]
-		cells := make([]string, 0, len(exportDetailColumns))
-		for _, column := range exportDetailColumns {
-			cells = append(cells, exportRenderCsvCell(column.get(row), column, location))
-		}
-		lines = append(lines, strings.Join(cells, ","))
+		lines = append(lines, exportBuildCsvRow(&rows[index], location))
 	}
 	return lines
+}
+
+// exportBuildCsvRow 渲染一行；写出器据此逐行增量落缓冲，不再累计整表切片。
+func exportBuildCsvRow(row *usageLogsExportRow, location *time.Location) string {
+	cells := make([]string, 0, len(exportDetailColumns))
+	for _, column := range exportDetailColumns {
+		cells = append(cells, exportRenderCsvCell(column.get(row), column, location))
+	}
+	return strings.Join(cells, ",")
 }
 
 // exportFormatTimestamp 复刻 formatExportTimestamp（yyyy-MM-dd HH:mm:ss，按给定时区）。

@@ -383,6 +383,15 @@ type usageLogsExportBuild struct {
 	onProgress func(processedRows, totalRows int64, hasMore bool) error
 }
 
+// usageLogsExportBatchReader 是批次读取缝：生产走 readUsageLogsExportBatch，测试可注入
+// 读取、取消等错误，不必起真实 PG。
+type usageLogsExportBatchReader func(
+	ctx context.Context,
+	filters store.UsageLogFilters,
+	cursor *store.UsageLogCursor,
+	useLedger bool,
+) (rows []usageLogsExportRow, hasMore bool, nextCursor *store.UsageLogCursor, ledger bool, err error)
+
 // buildUsageLogsExport 复刻 buildUsageLogsExport：按批流式读全量匹配行并拼出导出内容。
 //
 // CSV 返回「BOM + 表头 + 数据行」的文本；XLSX 返回 base64（Node 的 ResultStore 存的就是
@@ -395,14 +404,26 @@ func (m *usageLogsModule) buildUsageLogsExport(
 	if err != nil {
 		return "", err
 	}
+	return assembleUsageLogsExport(ctx, build, estimatedTotal, m.readUsageLogsExportBatch)
+}
 
+// assembleUsageLogsExport 逐批写出。XLSX 构造成功即挂 defer Close，读取、进度、写入、取消
+// 任一路早退都不留临时文件；批间与收尾都复核 ctx，取消不必等到下一批读库才生效。
+func assembleUsageLogsExport(
+	ctx context.Context,
+	build usageLogsExportBuild,
+	estimatedTotal int64,
+	readBatch usageLogsExportBatchReader,
+) (string, error) {
 	csvWriter := (*usageLogsExportCsvWriter)(nil)
 	var xlsxWriter *usageLogsExportXlsxWriter
 	if build.format == "xlsx" {
+		var err error
 		xlsxWriter, err = newUsageLogsExportXlsxWriter(build.location, build.timezone)
 		if err != nil {
 			return "", err
 		}
+		defer func() { _ = xlsxWriter.Close() }()
 	} else {
 		csvWriter = newUsageLogsExportCsvWriter(build.timezone)
 	}
@@ -411,36 +432,36 @@ func (m *usageLogsModule) buildUsageLogsExport(
 	var processedRows int64
 	useLedger := false
 	for {
-		rows, hasMore, nextCursor, ledger, err := m.readUsageLogsExportBatch(
-			ctx, build.filters, cursor, useLedger)
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		rows, hasMore, nextCursor, ledger, err := readBatch(ctx, build.filters, cursor, useLedger)
 		if err != nil {
 			return "", err
 		}
 		useLedger = ledger
 
 		if len(rows) > 0 {
-			switch {
-			case xlsxWriter != nil:
-				if err := xlsxWriter.addBatch(rows); err != nil {
-					return "", err
-				}
-			default:
-				if err := csvWriter.addBatch(rows); err != nil {
-					return "", err
-				}
+			var writeErr error
+			if xlsxWriter != nil {
+				writeErr = xlsxWriter.addBatch(rows)
+			} else {
+				writeErr = csvWriter.addBatch(rows)
+			}
+			if writeErr != nil {
+				return "", writeErr
 			}
 			processedRows += int64(len(rows))
 		}
 
 		// 注意进度用的是 store 的 hasMore/nextCursor，与 Node 一致：两者任一为「无更多」即停止。
-		effectiveTotal, percent := exportProgress(processedRows, estimatedTotal, hasMore)
+		effectiveTotal, _ := exportProgress(processedRows, estimatedTotal, hasMore)
 		estimatedTotal = effectiveTotal
 		if build.onProgress != nil {
 			if err := build.onProgress(processedRows, effectiveTotal, hasMore); err != nil {
 				return "", err
 			}
 		}
-		_ = percent
 
 		if !hasMore || nextCursor == nil {
 			break
@@ -448,12 +469,15 @@ func (m *usageLogsModule) buildUsageLogsExport(
 		cursor = nextCursor
 	}
 
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if xlsxWriter != nil {
-		bytes, err := xlsxWriter.Finish()
+		payload, err := xlsxWriter.Finish()
 		if err != nil {
 			return "", err
 		}
-		return base64.StdEncoding.EncodeToString(bytes), nil
+		return base64.StdEncoding.EncodeToString(payload), nil
 	}
 	return csvWriter.Finish()
 }

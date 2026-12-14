@@ -1,9 +1,11 @@
 package adminapi
 
 import (
+	"archive/zip"
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"time"
@@ -62,17 +64,19 @@ func exportSizeLimitError() error {
 
 // usageLogsExportXlsxWriter 是流式 XLSX 写出器。
 type usageLogsExportXlsxWriter struct {
-	file       *excelize.File
-	stream     *excelize.StreamWriter
-	summary    *usageLogsExportSummaryAccumulator
-	location   *time.Location
-	textStyle  int
-	intStyle   int
-	costStyle  int
-	dateStyle  int
-	headerFont int
-	rows       int
-	finished   bool
+	file         *excelize.File
+	stream       *excelize.StreamWriter
+	summary      *usageLogsExportSummaryAccumulator
+	location     *time.Location
+	textStyle    int
+	intStyle     int
+	costStyle    int
+	dateStyle    int
+	headerFont   int
+	rows         int
+	contentLimit int
+	finished     bool
+	closed       bool
 }
 
 // newUsageLogsExportXlsxWriter 建工作簿：重命名默认表为明细表并写入表头行。
@@ -87,10 +91,18 @@ func newUsageLogsExportXlsxWriter(location *time.Location, timezone string) (*us
 	}
 
 	writer := &usageLogsExportXlsxWriter{
-		file:     file,
-		summary:  newUsageLogsExportSummaryAccumulator(location),
-		location: location,
+		file:         file,
+		summary:      newUsageLogsExportSummaryAccumulator(location),
+		location:     location,
+		contentLimit: exportMaxContent,
 	}
+	// 压缩字节在写进内存缓冲前就限额，而不是整包写完再量（后者峰值已越过上限）。
+	// 仍走 excelize 的 WriteToBuffer，故 ZIP64 头修补保持原样。
+	file.SetZipWriter(func(destination io.Writer) excelize.ZipWriter {
+		return zip.NewWriter(&exportZipLimitWriter{
+			destination: destination, remaining: writer.contentLimit,
+		})
+	})
 
 	// 样式：三档自定义数字格式对 Node 的三个 numFmt 常量，表头加粗对 Node 的 STYLE.header。
 	styles := []struct {
@@ -229,26 +241,54 @@ func (writer *usageLogsExportXlsxWriter) Finish() ([]byte, error) {
 	}
 	writer.finished = true
 	if err := writer.stream.Flush(); err != nil {
-		_ = writer.file.Close()
+		_ = writer.Close()
 		return nil, err
 	}
 	if err := writer.writeSummarySheet(); err != nil {
-		_ = writer.file.Close()
+		_ = writer.Close()
 		return nil, err
 	}
 
 	buffer, err := writer.file.WriteToBuffer()
 	if err != nil {
-		_ = writer.file.Close()
+		_ = writer.Close()
 		return nil, err
 	}
 	// Close 只负责回收临时文件与流缓冲，失败不影响已经成形的字节（内容已完整落在 buffer 里），
 	// 故这里不让它把一次成功的导出变成失败。
-	_ = writer.file.Close()
-	if buffer.Len() > exportMaxContent {
+	_ = writer.Close()
+	if buffer.Len() > writer.contentLimit {
 		return nil, exportSizeLimitError()
 	}
 	return buffer.Bytes(), nil
+}
+
+// Close 幂等回收临时文件；构造成功后由 buildUsageLogsExport 立即 defer，
+// 读取、进度、写入或取消任一路早退都不留 excelize 临时文件。
+func (writer *usageLogsExportXlsxWriter) Close() error {
+	if writer == nil || writer.closed {
+		return nil
+	}
+	writer.closed = true
+	if writer.file == nil {
+		return nil
+	}
+	return writer.file.Close()
+}
+
+// exportZipLimitWriter 在压缩字节写入前判限：越界不写入任何字节，直接报哨兵错误。
+type exportZipLimitWriter struct {
+	destination io.Writer
+	remaining   int
+}
+
+func (writer *exportZipLimitWriter) Write(payload []byte) (int, error) {
+	if len(payload) > writer.remaining {
+		return 0, exportSizeLimitError()
+	}
+	written, err := writer.destination.Write(payload)
+	writer.remaining -= written
+	return written, err
 }
 
 // writeSummarySheet 复刻 buildSummarySheet：表头 + 各期行 + 合计行（合计行的期列用表头样式）。
@@ -345,47 +385,51 @@ func costText(value float64) string {
 	return strconv.FormatFloat(value, 'f', -1, 64)
 }
 
-// usageLogsExportCsvWriter 累积 CSV 行（Node 的 csvLines）。
+// usageLogsExportCsvWriter 按行增量写 CSV（Node 的 csvLines）。
 //
-// 与 XLSX 写出器同形（addBatch + Finish）：两条格式路径共用「批入 + 收尾」的骨架，
-// 上限与 BOM 的处置就只有一处。
+// 不累计 []string：整表留内存再拼接会让峰值多出「行切片 + 拼接缓冲」两份全文。
+// 这里只保留一个缓冲，BOM、表头与行间分隔符都计入同一份字节预算。
 type usageLogsExportCsvWriter struct {
-	location *time.Location
-	lines    []string
-	rows     int
+	location     *time.Location
+	buffer       bytes.Buffer
+	rows         int
+	contentLimit int
 }
 
 func newUsageLogsExportCsvWriter(timezone string) *usageLogsExportCsvWriter {
-	return &usageLogsExportCsvWriter{
-		lines: []string{exportBuildCsvHeaderLine(timezone)},
-	}
+	writer := &usageLogsExportCsvWriter{contentLimit: exportMaxContent}
+	writer.buffer.WriteString(exportCsvBOM)
+	writer.buffer.WriteString(exportBuildCsvHeaderLine(timezone))
+	return writer
 }
 
 func (writer *usageLogsExportCsvWriter) addBatch(rows []usageLogsExportRow) error {
 	if writer.rows+len(rows) > exportMaxRows {
 		return exportRowLimitError()
 	}
-	writer.lines = append(writer.lines, exportBuildCsvRows(rows, writer.location)...)
+	for index := range rows {
+		if err := writer.appendLine(exportBuildCsvRow(&rows[index], writer.location)); err != nil {
+			return err
+		}
+	}
 	writer.rows += len(rows)
 	return nil
 }
 
-// Finish 拼出正文：BOM + 各行（以 \n 连接，行尾无换行）。
-func (writer *usageLogsExportCsvWriter) Finish() (string, error) {
-	content := exportCsvBOM + joinLines(writer.lines)
-	if len(content) > exportMaxContent {
-		return "", exportSizeLimitError()
+// appendLine 先按转义后的 UTF-8 字节数判限，再落缓冲；越界时缓冲保持原样。
+func (writer *usageLogsExportCsvWriter) appendLine(line string) error {
+	if writer.buffer.Len()+1+len(line) > writer.contentLimit {
+		return exportSizeLimitError()
 	}
-	return content, nil
+	writer.buffer.WriteByte('\n')
+	writer.buffer.WriteString(line)
+	return nil
 }
 
-func joinLines(lines []string) string {
-	var builder bytes.Buffer
-	for index, line := range lines {
-		if index > 0 {
-			builder.WriteByte('\n')
-		}
-		builder.WriteString(line)
+// Finish 返回正文：BOM + 各行（以 \n 连接，行尾无换行）。
+func (writer *usageLogsExportCsvWriter) Finish() (string, error) {
+	if writer.buffer.Len() > writer.contentLimit {
+		return "", exportSizeLimitError()
 	}
-	return builder.String()
+	return writer.buffer.String(), nil
 }
