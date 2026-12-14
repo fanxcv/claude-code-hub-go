@@ -35,15 +35,11 @@ function jobBlock(source: string, jobId: string): string {
   return block.join("\n");
 }
 
-/** 门禁固定的提交 SHA：`target_commitish` 记录的正是它。 */
-const GATED_SHA = "0123456789abcdef0123456789abcdef01234567";
-
 function published(tag: string, overrides: Record<string, unknown> = {}) {
   return {
     tag_name: tag,
     draft: false,
     prerelease: false,
-    target_commitish: GATED_SHA,
     ...overrides,
   };
 }
@@ -137,10 +133,14 @@ describe("latest 提升判定", () => {
     );
   });
 
-  test("M045B-04 没有同 SHA 门禁证据的历史 Release 不参与", () => {
+  test("M045B-04 历史正式版即使只记录分支也不得回退", () => {
     const historical = published("v1.20.0", { target_commitish: "main" });
-    expect(policy.selectLatestVersion([historical, published("v1.14.5")])).toBe("1.14.5");
-    expect(policy.shouldPromoteLatest("1.14.5", [historical, published("v1.14.5")])).toBe(true);
+    expect(policy.selectLatestVersion([historical, published("v1.14.5")])).toBe("1.20.0");
+    expect(policy.shouldPromoteLatest("1.14.5", [historical, published("v1.14.5")])).toBe(false);
+    expect(() => policy.selectLatestVersion([[{}]])).toThrow();
+    expect(jobBlock(release, "promote")).toContain(
+      `test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GATED_SHA"`
+    );
   });
 
   test("M045B-05 比较失败不推进；跨版本锁内复查；双仓同规则、无 Hub 凭据只推 GHCR", () => {

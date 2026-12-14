@@ -1,21 +1,7 @@
-/**
- * latest 镜像标签的提升判定：只有「已正式发布 + 通过同 SHA 门禁 + 数值稳定版」里最高的那个版本
- * 配得上 latest。
- *
- * 为什么单独成文件：这段判定必须能离线对拍（见 tests/unit/release/release-latest-policy.test.ts），
- * 而工作流里只允许 promote 作业调用它一次——两处各写一遍等于没有判据。
- *
- * 门禁证据：Release 的 `target_commitish` 记录本次门禁固定的提交 SHA（release.yml 显式写入），
- * 只有本流程会写它。历史 Release 没有这个值，于是不参与比较（fail-closed，宁可不动 latest）。
- *
- * shortcut: 证据只到「本流程在某个固定 SHA 上发布过」，不回溯重跑那次门禁；要改口径得先给
- * Release 附上可验证的门禁产物。
- */
-
+// 同 SHA 的门禁由工作流依赖和锁内 tag 复核保证。历史正式版即使只记录分支，也必须防止回退。
 const fs = require("node:fs");
 
 const STABLE_VERSION_RE = /^(\d+)\.(\d+)\.(\d+)$/;
-const GATED_SHA_RE = /^[0-9a-f]{40}$/;
 
 function parseStableVersion(version) {
   const matched = STABLE_VERSION_RE.exec(typeof version === "string" ? version : "");
@@ -43,14 +29,6 @@ function releaseVersion(release) {
   return tag.startsWith("v") ? tag.slice(1) : tag;
 }
 
-function isGatedStableRelease(release) {
-  if (!release || release.draft === true || release.prerelease === true) return false;
-  if (!GATED_SHA_RE.test(typeof release.target_commitish === "string" ? release.target_commitish : "")) {
-    return false;
-  }
-  return isStableVersion(releaseVersion(release));
-}
-
 /** 展开 Release 列表：`gh api --paginate --slurp` 出来的是「一页一个数组」。 */
 function collectReleases(payload) {
   if (!Array.isArray(payload)) throw new Error("Release 列表必须是数组");
@@ -63,12 +41,15 @@ function collectReleases(payload) {
   return releases;
 }
 
-/** 返回已发布稳定版里的最高版本；一个都不合格时返回 null。草稿、预发布、无门禁 SHA 的一律不参与。 */
+/** 返回最高已发布稳定版本；没有则返回 null。 */
 function selectLatestVersion(releases) {
   let winner = null;
   for (const release of collectReleases(releases)) {
-    if (!isGatedStableRelease(release)) continue;
+    if (typeof release?.tag_name !== "string" || typeof release.draft !== "boolean" || typeof release.prerelease !== "boolean") {
+      throw new Error("Release 元数据不完整");
+    }
     const version = releaseVersion(release);
+    if (release.draft || release.prerelease || !isStableVersion(version)) continue;
     if (winner === null || compareStableVersions(version, winner) > 0) winner = version;
   }
   return winner;

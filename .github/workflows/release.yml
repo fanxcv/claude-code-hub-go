@@ -27,8 +27,7 @@ on:
         type: string
 
 permissions:
-  contents: write # 建 Release 并上传产物
-  packages: write # 推 GHCR（版本标签，以及 promote 后的 latest）
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -83,9 +82,18 @@ jobs:
             publish="false"
           fi
 
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$ ]]; then
+            echo "::error::版本号格式无效"
+            exit 1
+          fi
+
           # 提交只能来自真实 tag：解析不出来就停（绝不把当前分支当成该版本）。
           if ! sha="$(git rev-parse --verify --quiet "${ref}^{commit}")"; then
             echo "::error::找不到 tag ${ref}：手工补发只能针对已存在的 tag"
+            exit 1
+          fi
+          if [ "$publish" = true ] && [ "$sha" != "$GITHUB_SHA" ]; then
+            echo "::error::tag 已变更，停止发布"
             exit 1
           fi
           echo "ref=${ref}  sha=${sha}"
@@ -184,8 +192,13 @@ jobs:
       - name: 类型检查
         run: bun run typecheck
 
-      - name: 前端单元测试
-        run: bun run test
+      - name: 前端静态检查及 Lua 对拍
+        run: |
+          bun run lint
+          bun scripts/verify-lua-parity.ts
+
+      - name: 前端单元测试（含覆盖率）
+        run: bun run test:coverage
 
       - name: gofmt
         working-directory: go
@@ -211,6 +224,9 @@ jobs:
   # 这里**只推版本标签**；latest 由末尾的 promote 在跨版本锁内决定，于是手工补发永远动不到它。
   # ---------------------------------------------------------------------------
   image:
+    permissions:
+      contents: read
+      packages: write
     name: 多架构镜像（amd64 + arm64）
     needs: [resolve, ui, test]
     runs-on: ubuntu-latest
@@ -405,6 +421,8 @@ jobs:
   # 汇总发布
   # ---------------------------------------------------------------------------
   release:
+    permissions:
+      contents: write
     name: 发布 Release
     needs: [resolve, build]
     if: needs.resolve.outputs.publish == 'true'
@@ -433,8 +451,6 @@ jobs:
             artifacts/*.tar.gz
             artifacts/*.zip
             artifacts/SHA256SUMS
-          # 记录本次门禁固定的提交 SHA：promote 只认有这个证据的 Release（历史 Release 没有，
-          # 一律不参与 latest 比较）。
           target_commitish: ${{ needs.resolve.outputs.sha }}
           draft: false
           # 预发布 tag（v1.6.0-rc.1 / -beta.2）必须标成 prerelease：既不进 latest，也不冒充正式版。
@@ -501,11 +517,14 @@ jobs:
   # latest 提升：官方 Release 与镜像都成功之后才可能发生，且只对稳定版 tag。
   #
   # 三条口径（缺一条就会把 latest 指回旧版本）：
-  # 1. 只看「已正式发布 + 记录本次门禁固定 SHA + 数值稳定版」的 Release，历史无此证据的不参与；
+  # 1. 复核 tag 仍指向门禁提交，所有已正式发布的稳定版都参与比较；
   # 2. 锁内重新比较，最高版不是本次版本就跳过——逆序完成（旧版晚发）不会回退 latest；
   # 3. 查询或比较失败一律中止（脚本 exit≠0 / 不打印 promote），latest 保持原样。
   # ---------------------------------------------------------------------------
   promote:
+    permissions:
+      contents: read
+      packages: write
     name: 提升 latest（仅最高已发布稳定版）
     needs: [resolve, image, release]
     if: needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.prerelease == 'false'
@@ -529,8 +548,11 @@ jobs:
         id: policy
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GATED_SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           set -euo pipefail
+          git fetch --no-tags origin "refs/tags/${GITHUB_REF_NAME}"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GATED_SHA"
           # 写文件而不是直接管道：查询失败要立刻中止（set -e），不能拿半截数据做判断。
           # --slurp：分页结果是「一页一个数组」，脚本会展开；只取首页会把最高版漏在外面。
           gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > releases.json
