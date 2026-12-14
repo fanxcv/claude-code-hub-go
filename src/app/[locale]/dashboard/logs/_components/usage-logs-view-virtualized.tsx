@@ -1,7 +1,7 @@
 "use client";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, Expand, Filter, Minimize2, RefreshCw } from "lucide-react";
+import { ChevronDown, Expand, Filter, Minimize2, RefreshCw, X } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -92,10 +92,24 @@ function UsageLogsViewContent({
   // 自动刷新偏好（模式 + 间隔）：本机偏好，存 localStorage；间隔为 0 即「关闭」。
   const refresh = useLogsRefreshPreference(userId, logsRefreshIntervalMs);
   const [streamStatus, setStreamStatus] = useState<UsageLogsStreamStatus>("idle");
-  // 向下翻历史时暂停自动刷新（避免把用户正在看的位置顶走），由表格上报。
-  const [isHistoryBrowsing, setIsHistoryBrowsing] = useState(false);
-  const handleHistoryBrowsingChange = useCallback((browsing: boolean) => {
-    setIsHistoryBrowsing(browsing);
+  // 向下翻历史时暂停自动刷新（避免把用户正在看的位置顶走）。全屏与内嵌两个表格同时挂载，
+  // 各报各的滚动位置：只认当前展示的那一份，否则隐藏那份的滚动位置会冻结全屏。
+  const [browsingSources, setBrowsingSources] = useState({ inline: false, fullscreen: false });
+  const handleInlineHistoryBrowsingChange = useCallback((browsing: boolean) => {
+    setBrowsingSources((previous) =>
+      previous.inline === browsing ? previous : { ...previous, inline: browsing }
+    );
+  }, []);
+  const handleFullscreenHistoryBrowsingChange = useCallback((browsing: boolean) => {
+    setBrowsingSources((previous) =>
+      previous.fullscreen === browsing ? previous : { ...previous, fullscreen: browsing }
+    );
+  }, []);
+  // 详情（Sheet）打开期间也暂停自动刷新：新行 prepend 会把正在看的那一行顶走，
+  // 关闭详情后滚动锚点就对不上了。
+  const [isDetailsOpen, setIsDetailsOpen] = useState(false);
+  const handleDetailsOpenChange = useCallback((open: boolean) => {
+    setIsDetailsOpen(open);
   }, []);
   const handleStreamStatusChange = useCallback((status: UsageLogsStreamStatus) => {
     setStreamStatus(status);
@@ -108,6 +122,7 @@ function UsageLogsViewContent({
 
   const fullscreen = useFullscreen();
   const [isFullscreenOpen, setIsFullscreenOpen] = useState(false);
+  const isHistoryBrowsing = isFullscreenOpen ? browsingSources.fullscreen : browsingSources.inline;
   const [hideProviderColumn, setHideProviderColumn] = useState(false);
   const wasInFullscreenRef = useRef(false);
   const [hiddenColumns, setHiddenColumns] = useState<LogsTableColumn[]>([]);
@@ -220,8 +235,8 @@ function UsageLogsViewContent({
   // 全屏内与全屏外由**同一个**引擎驱动：两个表格读同一份 query 缓存，全屏只是换个展示容器；
   // 若各挂一份轮询，会回到「每 tick 重取所有页」的老行为，并可能双写同一缓存。
   const logsQueryKey = useMemo(() => [USAGE_LOGS_QUERY_KEY_PREFIX, filters], [filters]);
-  const autoRefreshEnabled = refresh.intervalMs > 0 && !isHistoryBrowsing;
-  useLogsRefreshEngine({
+  const autoRefreshEnabled = refresh.intervalMs > 0 && !isHistoryBrowsing && !isDetailsOpen;
+  const { manualRefresh } = useLogsRefreshEngine({
     queryKey: logsQueryKey,
     filters,
     mode: refresh.mode,
@@ -241,14 +256,15 @@ function UsageLogsViewContent({
     setIsManualRefreshing(true);
     // 同时刷新底部调用历史（react-query）与顶部统计汇总（refreshKey 触发）。
     setStatsRefreshKey((k) => k + 1);
-    // 清回首页再重取（而非 invalidate）：invalidate 会留下「新页 0 + 旧页 1」，两者之间的行
-    // 两边都不覆盖，滚动时会跳过一段。理由与代价见 resetUsageLogsPages 的注释。
-    await resetUsageLogsPages(queryClientInstance);
+    // 先换代再清回首页重取（而非 invalidate）：invalidate 会留下「新页 0 + 旧页 1」，两者之间的行
+    // 两边都不覆盖，滚动时会跳过一段；换代则让重取期间仍存活的自动请求一律作废，不会回写。
+    // 理由与代价见 resetUsageLogsPages 与 manualRefresh 的注释。
+    await manualRefresh(() => resetUsageLogsPages(queryClientInstance));
     if (refreshTimeoutRef.current) {
       clearTimeout(refreshTimeoutRef.current);
     }
     refreshTimeoutRef.current = setTimeout(() => setIsManualRefreshing(false), 500);
-  }, [queryClientInstance]);
+  }, [manualRefresh, queryClientInstance]);
 
   const handleEnterFullscreen = useCallback(async () => {
     if (!fullscreen.supported) return;
@@ -384,6 +400,19 @@ function UsageLogsViewContent({
               {isAdmin && !isFilterOpen && (
                 <QuickUserFilter userId={filters.userId} onUserChange={handleQuickUserChange} />
               )}
+
+              {/* 清除筛选不必先展开面板：有生效筛选时就地一键回到无筛选。 */}
+              {activeFilterCount > 0 ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => router.push("/dashboard/logs")}
+                >
+                  <X className="h-3.5 w-3.5" />
+                  {t("logs.filters.reset")}
+                </Button>
+              ) : null}
             </div>
 
             {/* Right: Table controls */}
@@ -471,7 +500,9 @@ function UsageLogsViewContent({
             autoRefreshEnabled={false}
             hiddenColumns={hiddenColumns}
             serverTimeZone={serverTimeZone}
-            onHistoryBrowsingChange={handleHistoryBrowsingChange}
+            onHistoryBrowsingChange={handleInlineHistoryBrowsingChange}
+            onDetailsOpenChange={handleDetailsOpenChange}
+            onApplyFilters={handleFilterChange}
           />
         </div>
       </div>
@@ -562,7 +593,9 @@ function UsageLogsViewContent({
               hiddenColumns={hideProviderColumn ? ["provider"] : undefined}
               bodyClassName="h-[calc(var(--cch-viewport-height,100vh)_-_56px_-_32px_-_40px)]"
               serverTimeZone={serverTimeZone}
-              onHistoryBrowsingChange={handleHistoryBrowsingChange}
+              onHistoryBrowsingChange={handleFullscreenHistoryBrowsingChange}
+              onDetailsOpenChange={handleDetailsOpenChange}
+              onApplyFilters={handleFilterChange}
             />
           </div>
         </div>

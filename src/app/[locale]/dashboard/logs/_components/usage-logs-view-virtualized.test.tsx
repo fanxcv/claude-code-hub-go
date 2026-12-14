@@ -18,6 +18,11 @@ const filterPropMocks = vi.hoisted(() => ({
   panel: undefined as UsageLogFilters | undefined,
   table: undefined as UsageLogFilters | undefined,
   controls: undefined as UsageLogFilters | undefined,
+  // 统计面板的自动刷新间隔：视图把「是否冻结」翻译成 0/STATS 两档传下去，
+  // 故它是观测自动刷新开关最直接的窗口。
+  statsIntervalMs: -1,
+  // 两张表各自收到的 autoRefreshEnabled：两者都是 false 才说明刷新只由单一引擎驱动。
+  tablePolling: [] as boolean[],
 }));
 
 vi.mock("next-intl", () => ({
@@ -54,7 +59,7 @@ vi.mock("@tanstack/react-query", () => ({
 
 vi.mock("@/hooks/use-fullscreen", () => ({
   useFullscreen: () => ({
-    supported: false,
+    supported: true,
     isFullscreen: false,
     request: vi.fn(),
     exit: vi.fn(),
@@ -254,16 +259,56 @@ vi.mock("./column-visibility-dropdown", () => ({
 }));
 
 vi.mock("./usage-logs-stats-panel", () => ({
-  UsageLogsStatsPanel: ({ filters }: { filters: UsageLogFilters }) => {
+  UsageLogsStatsPanel: ({
+    filters,
+    autoRefreshIntervalMs,
+  }: {
+    filters: UsageLogFilters;
+    autoRefreshIntervalMs?: number;
+  }) => {
     filterPropMocks.panel = filters;
+    filterPropMocks.statsIntervalMs = autoRefreshIntervalMs ?? 0;
     return <div data-testid="usage-logs-stats-panel" />;
   },
 }));
 
 vi.mock("./virtualized-logs-table", () => ({
-  VirtualizedLogsTable: ({ filters }: { filters: UsageLogFilters }) => {
+  VirtualizedLogsTable: ({
+    filters,
+    autoRefreshEnabled,
+    hideStatusBar,
+    onHistoryBrowsingChange,
+    onDetailsOpenChange,
+  }: {
+    filters: UsageLogFilters;
+    autoRefreshEnabled?: boolean;
+    hideStatusBar?: boolean;
+    onHistoryBrowsingChange?: (browsing: boolean) => void;
+    onDetailsOpenChange?: (open: boolean) => void;
+  }) => {
     filterPropMocks.table = filters;
-    return <div data-testid="virtualized-logs-table" />;
+    filterPropMocks.tablePolling.push(autoRefreshEnabled ?? true);
+    const testId = hideStatusBar ? "fullscreen-table" : "virtualized-logs-table";
+    return (
+      <div data-testid={testId}>
+        <button
+          type="button"
+          data-action="browsing"
+          onClick={() => onHistoryBrowsingChange?.(true)}
+        />
+        <button type="button" data-action="idle" onClick={() => onHistoryBrowsingChange?.(false)} />
+        <button
+          type="button"
+          data-action="details-open"
+          onClick={() => onDetailsOpenChange?.(true)}
+        />
+        <button
+          type="button"
+          data-action="details-close"
+          onClick={() => onDetailsOpenChange?.(false)}
+        />
+      </div>
+    );
   },
 }));
 
@@ -319,6 +364,7 @@ vi.mock("./usage-logs-filters", () => ({
   },
 }));
 
+import { STATS_REFRESH_INTERVAL_MS } from "../_utils/logs-refresh";
 import { UsageLogsViewVirtualized } from "./usage-logs-view-virtualized";
 
 function renderUsageLogsView({ isAdmin = true }: { isAdmin?: boolean } = {}) {
@@ -503,6 +549,50 @@ describe("UsageLogsViewVirtualized filter navigation", () => {
 
     expect(queryClientMock.resetQueries).toHaveBeenCalledWith({ queryKey: ["usage-logs-batch"] });
     expect(queryClientMock.invalidateQueries).not.toHaveBeenCalled();
+
+    unmount();
+  });
+});
+
+describe("UsageLogsViewVirtualized 冻结与全屏一致性", () => {
+  beforeEach(() => {
+    searchParamMocks.value = new URLSearchParams("userId=7");
+    filterPropMocks.tablePolling = [];
+  });
+
+  function tableAction(container: HTMLElement, tableId: string, action: string): Element | null {
+    return container.querySelector(`[data-testid="${tableId}"] [data-action="${action}"]`);
+  }
+
+  it("冻结只认当前展示的表格；详情打开也暂停；两张表都不自带轮询（单一引擎）", async () => {
+    const { container, unmount } = renderUsageLogsView();
+    expect(filterPropMocks.statsIntervalMs).toBe(STATS_REFRESH_INTERVAL_MS);
+
+    // 内嵌表格翻历史 ⇒ 冻结；回顶 ⇒ 恢复。
+    await actClick(tableAction(container, "virtualized-logs-table", "browsing"));
+    expect(filterPropMocks.statsIntervalMs).toBe(0);
+    await actClick(tableAction(container, "virtualized-logs-table", "idle"));
+    expect(filterPropMocks.statsIntervalMs).toBe(STATS_REFRESH_INTERVAL_MS);
+
+    // 详情打开期间冻结，关闭恢复（返回时正在看的那一行不被顶走）。
+    await actClick(tableAction(container, "virtualized-logs-table", "details-open"));
+    expect(filterPropMocks.statsIntervalMs).toBe(0);
+    await actClick(tableAction(container, "virtualized-logs-table", "details-close"));
+    expect(filterPropMocks.statsIntervalMs).toBe(STATS_REFRESH_INTERVAL_MS);
+
+    // 进全屏：内嵌那份仍挂载，但它的滚动位置不再决定冻结态；全屏那份才决定。
+    await actClick(container.querySelector('[aria-label="logs.actions.fullscreen"]'));
+    expect(container.querySelector('[data-testid="fullscreen-table"]')).not.toBeNull();
+    await actClick(tableAction(container, "virtualized-logs-table", "browsing"));
+    expect(filterPropMocks.statsIntervalMs).toBe(STATS_REFRESH_INTERVAL_MS);
+    await actClick(tableAction(container, "fullscreen-table", "browsing"));
+    expect(filterPropMocks.statsIntervalMs).toBe(0);
+    await actClick(tableAction(container, "fullscreen-table", "idle"));
+    expect(filterPropMocks.statsIntervalMs).toBe(STATS_REFRESH_INTERVAL_MS);
+
+    // 单一刷新引擎：两张表收到的都是 autoRefreshEnabled=false（轮询只在视图里那一份）。
+    expect(filterPropMocks.tablePolling.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(filterPropMocks.tablePolling)).toEqual(new Set([false]));
 
     unmount();
   });

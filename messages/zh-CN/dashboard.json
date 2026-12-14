@@ -194,7 +194,9 @@
       "startAutoRefresh": "开启自动刷新",
       "view": "查看",
       "fullscreen": "全屏显示",
-      "exitFullscreen": "退出全屏"
+      "exitFullscreen": "退出全屏",
+      "filterBySession": "只看该会话",
+      "filterByProvider": "只看该供应商"
     },
     "error": {
       "loadFailed": "加载失败",

@@ -223,6 +223,32 @@ describe("UsageLogsFilters export progress UI", () => {
     expect(downloadUsageLogsExportMock).toHaveBeenCalledWith("job-1");
     expect(toastSuccessMock).toHaveBeenCalledWith("Export completed successfully");
     expect(toastErrorMock).not.toHaveBeenCalled();
+    // 结果就地留在导出钮旁（不只靠底部 toast），进度条同时收起。
+    expect(container.textContent).toContain("Export completed successfully");
+    expect(container.textContent).not.toContain("Exported 200 / 200");
+
+    unmount();
+  });
+
+  test("导出失败时同样把结果留在导出钮旁", async () => {
+    startUsageLogsExportMock.mockResolvedValue({ ok: false, error: "boom" });
+
+    const { container, unmount } = renderWithIntl(
+      <UsageLogsFilters
+        isAdmin={true}
+        providers={[]}
+        initialKeys={[]}
+        filters={{}}
+        onChange={() => {}}
+        onReset={() => {}}
+      />
+    );
+
+    await actClick(findButtonByText(container, "Export as CSV") ?? null);
+    await flushPromises();
+
+    expect(toastErrorMock).toHaveBeenCalledWith("Export failed");
+    expect(container.textContent).toContain("Export failed");
 
     unmount();
   });

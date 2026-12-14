@@ -66,6 +66,8 @@ interface ErrorDetailsDialogProps {
   firstByteMs?: number | null;
   externalOpen?: boolean;
   onExternalOpenChange?: (open: boolean) => void;
+  /** 开合通知（不论受控与否）：上层据此暂停自动刷新，避免详情阅读期间行被顶走。 */
+  onOpenChange?: (open: boolean) => void;
   scrollToRedirect?: boolean;
   /** Initial tab to display when opening */
   initialTab?: TabValue;
@@ -125,6 +127,7 @@ export function ErrorDetailsDialog({
   firstByteMs,
   externalOpen,
   onExternalOpenChange,
+  onOpenChange,
   scrollToRedirect,
   initialTab,
   initialExpandedChainIndex,
@@ -141,13 +144,27 @@ export function ErrorDetailsDialog({
   const open = isControlled ? externalOpen : internalOpen;
   const setOpen = useCallback(
     (value: boolean) => {
+      onOpenChange?.(value);
       if (isControlled) {
         onExternalOpenChange?.(value);
       } else {
         setInternalOpen(value);
       }
     },
-    [isControlled, onExternalOpenChange]
+    [isControlled, onExternalOpenChange, onOpenChange]
+  );
+
+  // 行被虚拟列表回收时 Sheet 会跟着卸载，但上层收不到关闭事件——
+  // 不在卸载时补报，冻结态会一直挂着。
+  const openRef = useRef(open);
+  openRef.current = open;
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  useEffect(
+    () => () => {
+      if (openRef.current) onOpenChangeRef.current?.(false);
+    },
+    []
   );
 
   const isInProgress = statusCode === null;

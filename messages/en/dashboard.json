@@ -194,7 +194,9 @@
       "startAutoRefresh": "Start Auto-Refresh",
       "view": "View",
       "fullscreen": "Fullscreen",
-      "exitFullscreen": "Exit Fullscreen"
+      "exitFullscreen": "Exit Fullscreen",
+      "filterBySession": "Only this session",
+      "filterByProvider": "Only this provider"
     },
     "error": {
       "loadFailed": "Load Failed",

@@ -87,6 +87,10 @@ vi.mock("@/actions/usage-logs", () => ({
   getUsageLogsBatch: vi.fn(),
 }));
 
+vi.mock("@/lib/utils/clipboard", () => ({
+  copyTextToClipboard: vi.fn(async () => true),
+}));
+
 vi.mock("@/components/ui/tooltip", () => ({
   TooltipProvider: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Tooltip: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -134,7 +138,18 @@ vi.mock("./error-details-dialog", () => ({
         data-replay-source-request-id={
           props.isReplay ? String(props.replaySourceRequestId ?? "") : undefined
         }
-      />
+      >
+        <button
+          type="button"
+          data-slot="open-details"
+          onClick={() => (props.onOpenChange as ((open: boolean) => void) | undefined)?.(true)}
+        />
+        <button
+          type="button"
+          data-slot="close-details"
+          onClick={() => (props.onOpenChange as ((open: boolean) => void) | undefined)?.(false)}
+        />
+      </div>
     );
   },
 }));
@@ -1234,5 +1249,110 @@ describe("virtualized-logs-table live chain display", () => {
     );
     expect(html).toContain("logs.details.inProgress");
     expect(html).toContain("animate-spin");
+  });
+});
+
+describe("virtualized-logs-table 就近操作", () => {
+  async function renderDomTable(
+    props: Partial<ComponentProps<typeof VirtualizedLogsTable>>,
+    log: Partial<UsageLogRow>
+  ) {
+    mockIsLoading = false;
+    mockIsError = false;
+    mockError = null;
+    mockHasNextPage = false;
+    mockIsFetchingNextPage = false;
+    mockIsProviderFinalized = true;
+    mockLogs = [makeLog({ id: 1, ...log })];
+    mockSourceSessionIdsByIdentity = {};
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<VirtualizedLogsTable filters={{}} autoRefreshEnabled={false} {...props} />);
+    });
+    return {
+      container,
+      unmount: async () => {
+        await act(async () => {
+          root.unmount();
+        });
+        container.remove();
+      },
+    };
+  }
+
+  test("行内「只看该会话/该供应商」把单一维度交给上层，不必展开筛选面板", async () => {
+    const applied: Array<Record<string, unknown>> = [];
+    const { container, unmount } = await renderDomTable(
+      { onApplyFilters: (patch) => applied.push({ ...patch }) },
+      {
+        sessionId: "sess-1",
+        sourceSessionId: null,
+        providerName: "prov-9",
+        providerChain: [
+          { id: 9, name: "prov-9", reason: "request_success", statusCode: 200 },
+        ] as UsageLogRow["providerChain"],
+      }
+    );
+
+    const sessionFilter = container.querySelector(
+      'button[aria-label="logs.actions.filterBySession"]'
+    );
+    expect(sessionFilter).not.toBeNull();
+    await act(async () => {
+      sessionFilter?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const providerFilter = container.querySelector(
+      'button[aria-label="logs.actions.filterByProvider"]'
+    );
+    expect(providerFilter).not.toBeNull();
+    await act(async () => {
+      providerFilter?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    expect(applied).toEqual([{ sessionId: "sess-1" }, { providerId: 9 }]);
+    await unmount();
+  });
+
+  test("复制会话后就在行内显示勾，不必去底部找提示", async () => {
+    const { container, unmount } = await renderDomTable({}, { sessionId: "sess-2" });
+
+    expect(container.querySelector('[aria-label="actions.copied"]')).toBeNull();
+    const copyButton = container.querySelector('button[data-session-id="sess-2"]');
+    expect(copyButton).not.toBeNull();
+    await act(async () => {
+      copyButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector('[aria-label="actions.copied"]')).not.toBeNull();
+    await unmount();
+  });
+
+  test("详情开合上报上层（打开期间上层据此冻结自动刷新）", async () => {
+    const events: boolean[] = [];
+    const { container, unmount } = await renderDomTable(
+      { onDetailsOpenChange: (open) => events.push(open) },
+      { sessionId: "sess-3" }
+    );
+
+    // 挂载时先报一次当前态（false），打开后转 true。
+    const open = container.querySelector('[data-slot="open-details"]');
+    await act(async () => {
+      open?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(events[events.length - 1]).toBe(true);
+
+    const close = container.querySelector('[data-slot="close-details"]');
+    await act(async () => {
+      close?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(events[events.length - 1]).toBe(false);
+    await unmount();
   });
 });

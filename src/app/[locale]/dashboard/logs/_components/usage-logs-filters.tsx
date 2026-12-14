@@ -88,7 +88,17 @@ export function UsageLogsFilters({
   const [localFilters, setLocalFilters] = useState<UsageLogFilters>(filters);
   const [isExporting, setIsExporting] = useState(false);
   const [exportStatus, setExportStatus] = useState<UsageLogsExportStatus | null>(null);
+  // 导出结果就地展示（就在触发钮旁边）：只看底部 toast 容易错过，而进度条完成即消失。
+  const [exportResult, setExportResult] = useState<"success" | "error" | null>(null);
   const exportRunIdRef = useRef(0);
+  const exportResultTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (exportResultTimerRef.current !== null) clearTimeout(exportResultTimerRef.current);
+    },
+    []
+  );
 
   // Track users and keys for display name resolution
   const [availableUsers, setAvailableUsers] = useState<Array<{ id: number; name: string }>>([]);
@@ -221,6 +231,7 @@ export function UsageLogsFilters({
     const runId = exportRunIdRef.current + 1;
     exportRunIdRef.current = runId;
     setIsExporting(true);
+    setExportResult(null);
     setExportStatus({
       jobId: "",
       status: "queued",
@@ -230,6 +241,7 @@ export function UsageLogsFilters({
       format: exportFormat,
     });
 
+    let downloaded = false;
     try {
       const exportFilters = sanitizeFilters(localFilters);
       const startResult = await startUsageLogsExport({ ...exportFilters, format: exportFormat });
@@ -299,6 +311,7 @@ export function UsageLogsFilters({
       }
 
       downloadBlob(downloadResult.data.blob, exportFormat === "xlsx" ? "xlsx" : "csv");
+      downloaded = true;
 
       toast.success(t("logs.filters.exportSuccess"));
     } catch (error) {
@@ -308,6 +321,9 @@ export function UsageLogsFilters({
       if (exportRunIdRef.current === runId) {
         setExportStatus(null);
         setIsExporting(false);
+        setExportResult(downloaded ? "success" : "error");
+        if (exportResultTimerRef.current !== null) clearTimeout(exportResultTimerRef.current);
+        exportResultTimerRef.current = setTimeout(() => setExportResult(null), 5000);
       }
     }
   };
@@ -476,6 +492,18 @@ export function UsageLogsFilters({
             </div>
             <Progress value={Math.max(exportStatus.progressPercent, 2)} />
           </div>
+        ) : null}
+        {exportResult ? (
+          <span
+            role="status"
+            className={
+              exportResult === "success" ? "text-xs text-emerald-600" : "text-xs text-destructive"
+            }
+          >
+            {exportResult === "success"
+              ? t("logs.filters.exportSuccess")
+              : t("logs.filters.exportError")}
+          </span>
         ) : null}
       </div>
     </div>

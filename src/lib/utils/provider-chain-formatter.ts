@@ -207,27 +207,35 @@ export function isHedgeRace(chain: ProviderChainItem[]): boolean {
  * Priority order:
  *  1. hedge_winner  -- the provider that won a hedge race
  *  2. Last request_success / retry_success with a statusCode
- *  3. Fallback to the last entry's name
- *
- * Returns null for empty / nullish chains.
+ *  3. Fallback to the last entry
  */
-export function getFinalProviderName(chain: ProviderChainItem[] | null | undefined): string | null {
+function getFinalProvider(chain: ProviderChainItem[] | null | undefined): ProviderChainItem | null {
   if (!chain || chain.length === 0) return null;
 
   // Priority 1: hedge_winner
   const hedgeWinner = chain.find((item) => item.reason === "hedge_winner");
-  if (hedgeWinner) return hedgeWinner.name;
+  if (hedgeWinner) return hedgeWinner;
 
   // Priority 2: last successful request (must have statusCode)
   for (let i = chain.length - 1; i >= 0; i--) {
     const item = chain[i];
     if ((item.reason === "request_success" || item.reason === "retry_success") && item.statusCode) {
-      return item.name;
+      return item;
     }
   }
 
   // Priority 3: fallback to last entry
-  return chain[chain.length - 1].name;
+  return chain[chain.length - 1];
+}
+
+/** 最终（胜出）供应商的名字；空链返回 null。 */
+export function getFinalProviderName(chain: ProviderChainItem[] | null | undefined): string | null {
+  return getFinalProvider(chain)?.name ?? null;
+}
+
+/** 最终（胜出）供应商的 id：供「只看该供应商」这类就近筛选使用。 */
+export function getFinalProviderId(chain: ProviderChainItem[] | null | undefined): number | null {
+  return getFinalProvider(chain)?.id ?? null;
 }
 
 /**

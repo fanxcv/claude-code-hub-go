@@ -1,7 +1,7 @@
 "use client";
 
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { ArrowUp, GitBranch, Loader2 } from "lucide-react";
+import { ArrowUp, Check, Filter, GitBranch, Loader2 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import {
   type MouseEvent,
@@ -13,7 +13,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { toast } from "sonner";
 import { IpDetailsDialog } from "@/app/[locale]/dashboard/_components/ip-details-dialog";
 import { IpDisplayTrigger } from "@/app/[locale]/dashboard/_components/ip-display-trigger";
 import { Badge } from "@/components/ui/badge";
@@ -37,6 +36,7 @@ import {
   shouldHideOutputRate,
 } from "@/lib/utils/performance-formatter";
 import {
+  getFinalProviderId,
   getFinalProviderName,
   isProviderFinalized,
   shouldShowCostBadgeInCell,
@@ -167,6 +167,10 @@ interface VirtualizedLogsTableProps {
    * 继续往顶部插新行，把用户正在看的位置顶走。
    */
   onHistoryBrowsingChange?: (browsing: boolean) => void;
+  /** 详情（Sheet）开合：打开期间上层应暂停自动刷新，返回时行不跳位。 */
+  onDetailsOpenChange?: (open: boolean) => void;
+  /** 行内「只看该会话/该供应商」：只带一个维度，其余筛选保持不变。 */
+  onApplyFilters?: (patch: VirtualizedLogsTableFilters) => void;
 }
 
 export function VirtualizedLogsTable({
@@ -185,6 +189,8 @@ export function VirtualizedLogsTable({
   disableDetailDialog = false,
   ipLookupMode = "default",
   onHistoryBrowsingChange,
+  onDetailsOpenChange,
+  onApplyFilters,
 }: VirtualizedLogsTableProps) {
   const t = useTranslations("dashboard");
   const tChain = useTranslations("provider-chain");
@@ -214,17 +220,34 @@ export function VirtualizedLogsTable({
   const [ipDialogOpen, setIpDialogOpen] = useState(false);
   const [ipDialogValue, setIpDialogValue] = useState<string | null>(null);
 
-  const handleCopySessionIdClick = useCallback(
-    (event: MouseEvent<HTMLButtonElement>) => {
-      const sessionId = event.currentTarget.dataset.sessionId;
-      if (!sessionId) return;
+  // 行内复制的就地反馈：1.5 秒内该会话显示成勾，不必盯着底部的 toast。
+  const [copiedSessionId, setCopiedSessionId] = useState<string | null>(null);
+  const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handleCopySessionIdClick = useCallback((event: MouseEvent<HTMLButtonElement>) => {
+    const sessionId = event.currentTarget.dataset.sessionId;
+    if (!sessionId) return;
 
-      void copyTextToClipboard(sessionId).then((ok) => {
-        if (ok) toast.success(t("actions.copied"));
-      });
+    void copyTextToClipboard(sessionId).then((ok) => {
+      if (!ok) return;
+      setCopiedSessionId(sessionId);
+      if (copyResetTimerRef.current !== null) clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = setTimeout(() => setCopiedSessionId(null), 1500);
+    });
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (copyResetTimerRef.current !== null) clearTimeout(copyResetTimerRef.current);
     },
-    [t]
+    []
   );
+
+  // 详情开合汇总：外部控制的（模型重定向/决策链跳转）与行内自开的都算。
+  const [detailsSheetOpen, setDetailsSheetOpen] = useState(false);
+  const detailsOpen = dialogState.logId !== null || detailsSheetOpen;
+  useEffect(() => {
+    onDetailsOpenChange?.(detailsOpen);
+  }, [detailsOpen, onDetailsOpenChange]);
 
   // Infinite query with cursor-based pagination
   const { data, fetchNextPage, hasNextPage, isFetchingNextPage, isLoading, isError, error } =
@@ -914,35 +937,60 @@ export function VirtualizedLogsTable({
                     {hideSessionIdColumn ? null : (
                       <div className="flex-[0.8] min-w-[80px] px-1.5">
                         {log.sessionId ? (
-                          <TooltipProvider>
-                            <Tooltip delayDuration={300}>
-                              <TooltipTrigger asChild>
-                                <button
-                                  type="button"
-                                  className="w-full text-left font-mono text-xs truncate cursor-pointer hover:underline"
-                                  data-session-id={log.sourceSessionId ?? log.sessionId}
-                                  onClick={handleCopySessionIdClick}
+                          <div className="group/session flex min-w-0 items-center gap-1">
+                            <TooltipProvider>
+                              <Tooltip delayDuration={300}>
+                                <TooltipTrigger asChild>
+                                  <button
+                                    type="button"
+                                    className="min-w-0 flex-1 truncate text-left font-mono text-xs cursor-pointer hover:underline"
+                                    data-session-id={log.sourceSessionId ?? log.sessionId}
+                                    onClick={handleCopySessionIdClick}
+                                  >
+                                    {log.sourceSessionId ?? log.sessionId}
+                                  </button>
+                                </TooltipTrigger>
+                                <TooltipContent
+                                  side="bottom"
+                                  align="start"
+                                  className="max-w-[500px]"
                                 >
-                                  {log.sourceSessionId ?? log.sessionId}
-                                </button>
-                              </TooltipTrigger>
-                              <TooltipContent side="bottom" align="start" className="max-w-[500px]">
-                                <p className="text-xs whitespace-normal break-words font-mono">
-                                  {displayedSourceSessionIds.map((id) => (
-                                    <span className="block" key={id}>
-                                      {id}
-                                    </span>
-                                  ))}
-                                  {log.sessionId &&
-                                    !displayedSourceSessionIds.includes(log.sessionId) && (
-                                      <span className="mt-1 block text-muted-foreground">
-                                        {log.sessionId}
+                                  <p className="text-xs whitespace-normal break-words font-mono">
+                                    {displayedSourceSessionIds.map((id) => (
+                                      <span className="block" key={id}>
+                                        {id}
                                       </span>
-                                    )}
-                                </p>
-                              </TooltipContent>
-                            </Tooltip>
-                          </TooltipProvider>
+                                    ))}
+                                    {log.sessionId &&
+                                      !displayedSourceSessionIds.includes(log.sessionId) && (
+                                        <span className="mt-1 block text-muted-foreground">
+                                          {log.sessionId}
+                                        </span>
+                                      )}
+                                  </p>
+                                </TooltipContent>
+                              </Tooltip>
+                            </TooltipProvider>
+                            {copiedSessionId === (log.sourceSessionId ?? log.sessionId) ? (
+                              <Check
+                                className="h-3 w-3 shrink-0 text-emerald-600"
+                                aria-label={t("actions.copied")}
+                              />
+                            ) : null}
+                            {onApplyFilters ? (
+                              <button
+                                type="button"
+                                className="shrink-0 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/session:opacity-100"
+                                aria-label={t("logs.actions.filterBySession")}
+                                title={t("logs.actions.filterBySession")}
+                                onClick={() =>
+                                  onApplyFilters({ sessionId: log.sessionId ?? undefined })
+                                }
+                              >
+                                <Filter className="h-3 w-3" />
+                              </button>
+                            ) : null}
+                          </div>
                         ) : (
                           <span className="font-mono text-xs text-muted-foreground">-</span>
                         )}
@@ -1045,6 +1093,8 @@ export function VirtualizedLogsTable({
                                   log.routingTrace
                                 );
 
+                                const finalProviderId = getFinalProviderId(log.providerChain);
+
                                 return (
                                   <>
                                     <div className="flex-1 min-w-0 overflow-hidden">
@@ -1067,6 +1117,19 @@ export function VirtualizedLogsTable({
                                         }}
                                       />
                                     </div>
+                                    {onApplyFilters && finalProviderId !== null ? (
+                                      <button
+                                        type="button"
+                                        className="shrink-0 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
+                                        aria-label={t("logs.actions.filterByProvider")}
+                                        title={t("logs.actions.filterByProvider")}
+                                        onClick={() =>
+                                          onApplyFilters({ providerId: finalProviderId })
+                                        }
+                                      >
+                                        <Filter className="h-3 w-3" />
+                                      </button>
+                                    ) : null}
                                     {/* Cost multiplier badge - only show when no retry */}
                                     {showBadgeInTable && (
                                       <Badge
@@ -1420,6 +1483,7 @@ export function VirtualizedLogsTable({
                           ttftMs={log.ttftMs}
                           firstByteMs={log.firstByteMs}
                           externalOpen={dialogState.logId === log.id ? true : undefined}
+                          onOpenChange={setDetailsSheetOpen}
                           onExternalOpenChange={(open) => {
                             if (!open) setDialogState({ logId: null, scrollToRedirect: false });
                           }}
