@@ -1197,7 +1197,7 @@ func (r *hedgeRace) finishAttemptFailed(attempt *hedgeAttempt, failure *Failure)
 		Attempt:       attempt.seq,
 		StatusCode:    failure.StatusCode,
 		Category:      failure.Category,
-		Message:       failure.Message,
+		Message:       attemptMessage(failure),
 		Reason:        reasonForCategory(failure.Category, failure.StatusCode),
 		ModelRedirect: attemptModelRedirect(attempt.plan),
 		StartedAt:     attempt.startedAt,

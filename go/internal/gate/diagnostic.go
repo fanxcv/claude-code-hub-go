@@ -1,0 +1,135 @@
+package gate
+
+import (
+	"strconv"
+	"strings"
+)
+
+// gateDiagnosticMaxBytes 是尝试留痕摘要的字节上限。
+const gateDiagnosticMaxBytes = 160
+
+// diagnosticEvents 是摘要里允许出现的事件名（逐字白名单）。
+//
+// 白名单而非透传：事件名来自上游，原样落库等于把上游自由字符串写进 errorMessage。
+var diagnosticEvents = map[string]bool{
+	"error":           true, // Anthropic / OpenAI Chat 的流内错误事件
+	"response.error":  true, // Responses 的流内错误事件
+	"response.failed": true, // Responses 的整条失败事件
+}
+
+// diagnosticCodes 是摘要里允许出现的上游错误码（逐字白名单）。
+//
+// 覆盖三家的 error.type / error.code / Gemini 的 error.status 文档取值；未列出的值一律
+// 省略——上游 code 同样是自由字符串（可能回显密钥），宁少一个字段也不多一个泄漏面。
+var diagnosticCodes = map[string]bool{
+	// Anthropic / OpenAI
+	"invalid_request_error":   true,
+	"authentication_error":    true,
+	"permission_error":        true,
+	"not_found_error":         true,
+	"request_too_large":       true,
+	"rate_limit_error":        true,
+	"rate_limit_exceeded":     true,
+	"insufficient_quota":      true,
+	"invalid_api_key":         true,
+	"model_not_found":         true,
+	"context_length_exceeded": true,
+	"api_error":               true,
+	"server_error":            true,
+	"overloaded_error":        true,
+	"timeout_error":           true,
+	// Gemini 的 error.status（gRPC 状态名）
+	"INVALID_ARGUMENT":    true,
+	"UNAUTHENTICATED":     true,
+	"PERMISSION_DENIED":   true,
+	"NOT_FOUND":           true,
+	"RESOURCE_EXHAUSTED":  true,
+	"FAILED_PRECONDITION": true,
+	"OUT_OF_RANGE":        true,
+	"UNIMPLEMENTED":       true,
+	"INTERNAL":            true,
+	"UNAVAILABLE":         true,
+	"DEADLINE_EXCEEDED":   true,
+}
+
+// DiagnosticSummary 生成门控失败的**尝试留痕**摘要（provider_chain[].errorMessage）。
+//
+// 与 GateErrorBody 分工：那是客户端可见错误体，gate_error 时含上游原文（既有契约，不改）；
+// 本函数产出的串只由固定词、白名单常量与整数状态码组成，任何上游自由字符串都进不来——
+// 落库与日志不依赖「上游文案恰好干净」。成功路径从不调用本函数，故不新增解析；失败路径只解析
+// 这一个被拒的帧，不复用分类器内部那次解析（那需要改分类热路径的签名，得不偿失）。
+func DiagnosticSummary(e *PrecommitError) string {
+	if e == nil {
+		return ""
+	}
+	parts := []string{"stream_gate_precommit", "reason=" + string(e.Reason)}
+	// 畸形帧的 data 不是 JSON 对象：只记原因，绝不从原文里再抽任何东西。
+	if e.Reason == FailGateError {
+		if record, ok := parseJSONRecord(e.FrameData); ok {
+			if event := diagnosticEvent(e.FrameEvent, record); event != "" {
+				parts = append(parts, "event="+event)
+			}
+			if code := diagnosticCode(record); code != "" {
+				parts = append(parts, "code="+code)
+			}
+			if status := diagnosticUpstreamStatus(record); status != 0 {
+				parts = append(parts, "upstream_status="+strconv.Itoa(status))
+			}
+		}
+	}
+	summary := strings.Join(parts, " ")
+	// 白名单已把长度压在上限内；截断是给未来扩充白名单的硬保证——摘要长度不能只靠
+	// 「大概够短」。
+	if len(summary) > gateDiagnosticMaxBytes {
+		summary = summary[:gateDiagnosticMaxBytes]
+	}
+	return summary
+}
+
+// diagnosticEvent 归一事件名（SSE 事件名优先，无事件行时回退载荷顶层 type），只回白名单内的值。
+func diagnosticEvent(event string, record map[string]any) string {
+	effective := effectiveEventName(event, record)
+	if !diagnosticEvents[effective] {
+		return ""
+	}
+	return effective
+}
+
+// diagnosticCode 按固定路径取首个命中白名单的错误码。
+func diagnosticCode(record map[string]any) string {
+	for _, path := range [...]string{
+		"error.code",
+		"error.type",
+		"response.error.code",
+		"response.error.type",
+		"error.status", // Gemini 把错误码放在 status 里
+	} {
+		code, ok := ResolvePath(record, path).(string)
+		if ok && diagnosticCodes[code] {
+			return code
+		}
+	}
+	return ""
+}
+
+// diagnosticUpstreamStatus 按固定路径取首个 400–599 的整数状态码；0 表示无可记。
+func diagnosticUpstreamStatus(record map[string]any) int {
+	for _, path := range [...]string{
+		"error.status_code",
+		"error.status",
+		"status_code",
+		"response.error.status_code",
+		"error.code", // Gemini 的 code 就是 HTTP 状态码
+	} {
+		number, ok := ResolvePath(record, path).(float64)
+		if !ok {
+			continue
+		}
+		status := int(number)
+		// 只认整数：400.5 这类值不是状态码，记下来只会误导归因。
+		if float64(status) == number && status >= 400 && status <= 599 {
+			return status
+		}
+	}
+	return 0
+}

@@ -613,7 +613,7 @@ func forwardLoop(
 			finishedAt := deps.now()
 			outcome.StatusCode = failure.StatusCode
 			outcome.Category = failure.Category
-			outcome.Message = failure.Message
+			outcome.Message = attemptMessage(failure)
 			outcome.Reason = reasonForCategory(failure.Category, failure.StatusCode)
 			outcome.DurationMS = finishedAt.Sub(attemptStartedAt).Milliseconds()
 			outcome.StartedAt = attemptStartedAt

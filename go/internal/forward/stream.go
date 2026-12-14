@@ -459,11 +459,16 @@ func (d Deps) gateFailure(err error, plan *Plan, outcome *AttemptOutcome) *Failu
 
 	body := gate.GateErrorBody(precommit)
 	status := gateStatusForPrecommit(precommit)
+	// 决策输入（错误规则匹配、被动整流、客户端错误体）已在上面取走；原始帧的引用在这里
+	// 释放，不让一次失败的完整上游帧随 Failure 驻留。尝试留痕只写白名单摘要。
+	chainMessage := gate.DiagnosticSummary(precommit)
+	precommit.FrameData = ""
 	failure := &Failure{
 		Category:      classifyForStatus(status, false, d.Rules, body),
 		StatusCode:    status,
 		Message:       precommit.Error(),
 		Body:          truncateText(body, int(d.Limits.withDefaults().MaxErrorBodyBytes)),
+		ChainMessage:  chainMessage,
 		RequestScoped: gate.IsRequestScopedGateFailure(err),
 		ProviderID:    outcome.ProviderID,
 		ProviderName:  outcome.ProviderName,

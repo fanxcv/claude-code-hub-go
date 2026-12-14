@@ -78,11 +78,16 @@ const (
 // 与 TS 的差异：不携带 HTTP 状态码——TS 侧会用错误规则把上游错误文本推断成 4xx/5xx
 // （ProxyError + inferUpstreamErrorStatusCodeFromText），那是错误规则层的职责。
 type PrecommitError struct {
-	Reason                FailReason
-	Family                Family
-	ProviderID            int
-	ProviderName          string
+	Reason       FailReason
+	Family       Family
+	ProviderID   int
+	ProviderName string
+
+	// FrameData 是触发失败那一帧的原文（gate_error 时即上游错误帧），FrameEvent 是它的
+	// SSE 事件名（无事件行时为空）。两者只在门控内部与错误规则/整流之间作**瞬时**决策
+	// 输入：尝试留痕只写 DiagnosticSummary 的白名单摘要，绝不写原文。
 	FrameData             string
+	FrameEvent            string
 	FramesSeen            int
 	BufferedBytes         int
 	EchoExcludedBytes     int
@@ -304,13 +309,14 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 		}
 	}()
 
-	fail := func(reason FailReason, frameData string, terminalBeforeContent bool) (Result, error) {
+	fail := func(reason FailReason, frame Frame, terminalBeforeContent bool) (Result, error) {
 		return Result{}, &PrecommitError{
 			Reason:                reason,
 			Family:                opts.Family,
 			ProviderID:            opts.ProviderID,
 			ProviderName:          opts.ProviderName,
-			FrameData:             frameData,
+			FrameData:             frame.Data,
+			FrameEvent:            frame.Event,
 			FramesSeen:            framesSeen,
 			BufferedBytes:         bufferedBytes,
 			EchoExcludedBytes:     echoExcludedBytes,
@@ -450,9 +456,9 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 				continue
 			}
 			if probeDecidesTimeout {
-				return fail(FailSlowProbe, "", false)
+				return fail(FailSlowProbe, Frame{}, false)
 			}
-			return fail(FailIdleTimeout, "", false)
+			return fail(FailIdleTimeout, Frame{}, false)
 		}
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			// 首字节超时 abort / 客户端断开 / 传输错误：原样上抛，调用方按来源归类
@@ -473,7 +479,7 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 			// 回显豁免最多把门禁前缀抬到 2×cap。先检查再持有引用，避免一个超大网络
 			// chunk 在帧分类和事后检查之前直接越过宣称的内存边界。
 			if len(chunk) > opts.PrebufferByteCap*2-bufferedBytes {
-				return fail(FailPrebufferOverflow, "", false)
+				return fail(FailPrebufferOverflow, Frame{}, false)
 			}
 			owned := make([]byte, len(chunk))
 			copy(owned, chunk)
@@ -503,22 +509,22 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 						return true
 					}
 					if exceedsByteCap() {
-						decided = newOutcome(fail(FailPrebufferOverflow, "", false))
+						decided = newOutcome(fail(FailPrebufferOverflow, Frame{}, false))
 					} else {
 						decided = newOutcome(commit(frame.Event, false))
 					}
 					return false
 				case VerdictError:
-					decided = newOutcome(fail(FailGateError, frame.Data, false))
+					decided = newOutcome(fail(FailGateError, frame, false))
 					return false
 				case VerdictMalformed:
-					decided = newOutcome(fail(FailDecodeError, frame.Data, false))
+					decided = newOutcome(fail(FailDecodeError, frame, false))
 					return false
 				case VerdictTerminal:
 					if ladder.Started() {
 						// 短响应豁免：已见语义内容却先到终止帧（总长不够阈值）⇒ 直接提交。
 						if exceedsByteCap() {
-							decided = newOutcome(fail(FailPrebufferOverflow, "", false))
+							decided = newOutcome(fail(FailPrebufferOverflow, Frame{}, false))
 						} else {
 							decided = newOutcome(commit(frame.Event, false))
 						}
@@ -528,12 +534,12 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 						(IsCleanResponsesCompletion(frame.Event, frame.Data) ||
 							IsResponsesIncompleteCompletion(frame.Event, frame.Data)) {
 						if exceedsByteCap() {
-							decided = newOutcome(fail(FailPrebufferOverflow, "", false))
+							decided = newOutcome(fail(FailPrebufferOverflow, Frame{}, false))
 						} else {
 							decided = newOutcome(commit(frame.Event, false))
 						}
 					} else {
-						decided = newOutcome(fail(FailEmptyStream, frame.Data, true))
+						decided = newOutcome(fail(FailEmptyStream, frame, true))
 					}
 					return false
 				default:
@@ -542,7 +548,7 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 						echoExcludedBytes += len(frame.Data)
 					}
 					if framesSeen > opts.PrebufferEventCap {
-						decided = newOutcome(fail(FailPrebufferOverflow, "", false))
+						decided = newOutcome(fail(FailPrebufferOverflow, Frame{}, false))
 						return false
 					}
 					return true
@@ -550,7 +556,7 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 			}); err != nil {
 				var limitErr *BufferLimitError
 				if errors.As(err, &limitErr) {
-					return fail(FailPrebufferOverflow, "", false)
+					return fail(FailPrebufferOverflow, Frame{}, false)
 				}
 				return Result{}, err
 			}
@@ -558,7 +564,7 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 				return decided.result, decided.err
 			}
 			if exceedsByteCap() {
-				return fail(FailPrebufferOverflow, "", false)
+				return fail(FailPrebufferOverflow, Frame{}, false)
 			}
 		}
 
@@ -580,10 +586,10 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 				trailing = newOutcome(commit(frame.Event, true))
 				return false
 			case VerdictError:
-				trailing = newOutcome(fail(FailGateError, frame.Data, false))
+				trailing = newOutcome(fail(FailGateError, frame, false))
 				return false
 			case VerdictMalformed:
-				trailing = newOutcome(fail(FailDecodeError, frame.Data, false))
+				trailing = newOutcome(fail(FailDecodeError, frame, false))
 				return false
 			case VerdictTerminal:
 				if opts.Family == FamilyOpenAIResponses &&
@@ -596,7 +602,7 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 				return true
 			default:
 				if framesSeen > opts.PrebufferEventCap {
-					trailing = newOutcome(fail(FailPrebufferOverflow, "", false))
+					trailing = newOutcome(fail(FailPrebufferOverflow, Frame{}, false))
 					return false
 				}
 				return true
@@ -604,7 +610,7 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 		}); err != nil {
 			var limitErr *BufferLimitError
 			if errors.As(err, &limitErr) {
-				return fail(FailPrebufferOverflow, "", false)
+				return fail(FailPrebufferOverflow, Frame{}, false)
 			}
 			return Result{}, err
 		}
@@ -617,7 +623,7 @@ func Run(ctx context.Context, source io.Reader, opts Options) (Result, error) {
 			return commit("", true)
 		}
 		// 无终止帧的 EOF 是供应商断流；终止帧先于内容则是请求作用域空结果。
-		return fail(FailEmptyStream, "", sawTerminal)
+		return fail(FailEmptyStream, Frame{}, sawTerminal)
 	}
 }
 

@@ -215,6 +215,11 @@ type Failure struct {
 	Message string
 	// Body 是上游正文，已按 BodyLimit 截断。
 	Body string
+	// ChainMessage 是尝试留痕（provider_chain[].errorMessage）要写的说明；空串表示沿用 Message。
+	//
+	// 只有门控失败单独给值：Message 是客户端可见文案（gate_error 时即上游原文，属既有契约），
+	// 而尝试留痕要可查且不得带任何上游自由字符串，两者因此分开。
+	ChainMessage string
 	// Synthetic 为真表示状态码由 200 正文推断而来（fake-200），不是真实传输状态。
 	Synthetic bool
 	// EmptyResponse 为真表示上游返回了空正文（Node 的 EmptyResponseError）。
@@ -267,6 +272,14 @@ func (f *Failure) Error() string {
 		return fmt.Sprintf("forward: %s 返回 %d（%s，第 %d 次尝试）", target, f.StatusCode, f.Category, f.Attempt)
 	}
 	return fmt.Sprintf("forward: %s 失败（%s，第 %d 次尝试）：%s", target, f.Category, f.Attempt, f.Message)
+}
+
+// attemptMessage 取尝试留痕要写的说明：门控失败用脱敏摘要，其余沿用 Message。
+func attemptMessage(failure *Failure) string {
+	if failure.ChainMessage != "" {
+		return failure.ChainMessage
+	}
+	return failure.Message
 }
 
 // Unwrap 暴露底层错误。

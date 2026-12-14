@@ -183,6 +183,13 @@ func TestForwardStreamFailsOverWhenGateRejectsBeforeContent(t *testing.T) {
 	if result.Attempts[0].Category != CategoryProviderError {
 		t.Fatalf("门控失败的分类 = %q", result.Attempts[0].Category)
 	}
+	// 尝试留痕写的是白名单摘要：可诊断，且不把上游原文带进库。
+	if got := result.Attempts[0].Message; got != "stream_gate_precommit reason=gate_error event=error upstream_status=529" {
+		t.Fatalf("尝试留痕 = %q，期望脱敏摘要", got)
+	}
+	if strings.Contains(result.Attempts[0].Message, "上游过载") {
+		t.Fatalf("尝试留痕泄漏了上游原文：%q", result.Attempts[0].Message)
+	}
 
 	received, outcome := consumeStream(t, result.Stream)
 	// 客户端只看到第二个供应商的流：被拒的门控前缀不会被透传。
