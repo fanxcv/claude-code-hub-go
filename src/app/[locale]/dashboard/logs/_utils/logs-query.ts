@@ -1,3 +1,10 @@
+import {
+  CONVERSION_DIRECTIONS,
+  CONVERSION_FILTERS,
+  type ConversionDirection,
+  type ConversionFilter,
+} from "@/lib/constants/usage-logs.constants";
+
 export interface LogsUrlFilters {
   userId?: number;
   keyId?: number;
@@ -12,6 +19,8 @@ export interface LogsUrlFilters {
   endpoint?: string;
   minRetryCount?: number;
   replayFilter?: "all" | "replay" | "non-replay";
+  conversionDirection?: ConversionDirection;
+  conversionFilter?: ConversionFilter;
   page?: number;
 }
 
@@ -54,6 +63,12 @@ export function parseLogsUrlFilters(searchParams: {
     replayFilterParam === "non-replay"
       ? replayFilterParam
       : undefined;
+  const conversionDirectionParam = parseStringParam(searchParams.conversionDirection);
+  const conversionDirection = CONVERSION_DIRECTIONS.find(
+    (direction) => direction === conversionDirectionParam
+  );
+  const conversionFilterParam = parseStringParam(searchParams.conversionFilter);
+  const conversionFilter = CONVERSION_FILTERS.find((filter) => filter === conversionFilterParam);
 
   return {
     userId: parseIntParam(searchParams.userId),
@@ -69,6 +84,8 @@ export function parseLogsUrlFilters(searchParams: {
     endpoint: parseStringParam(searchParams.endpoint),
     minRetryCount: parseIntParam(searchParams.minRetry),
     replayFilter,
+    conversionDirection,
+    conversionFilter,
     page,
   };
 }
@@ -102,6 +119,14 @@ export function buildLogsUrlQuery(filters: LogsUrlFilters): URLSearchParams {
 
   if (filters.replayFilter && filters.replayFilter !== "all") {
     query.set("replayFilter", filters.replayFilter);
+  }
+
+  if (filters.conversionDirection) {
+    query.set("conversionDirection", filters.conversionDirection);
+  }
+
+  if (filters.conversionFilter) {
+    query.set("conversionFilter", filters.conversionFilter);
   }
 
   if (filters.page !== undefined && filters.page > 1) {

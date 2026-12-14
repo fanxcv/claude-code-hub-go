@@ -1,3 +1,4 @@
+import type { ConversionDirection, ConversionFilter } from "@/lib/constants/usage-logs.constants";
 import type { Key } from "@/types/key";
 import type { ProviderDisplay } from "@/types/provider";
 
@@ -20,6 +21,8 @@ export interface UsageLogFilters {
   endpoint?: string;
   minRetryCount?: number;
   replayFilter?: "all" | "replay" | "non-replay";
+  conversionDirection?: ConversionDirection;
+  conversionFilter?: ConversionFilter;
 }
 
 /**

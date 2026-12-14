@@ -47,6 +47,8 @@ const VALID_FILTER_KEYS: (keyof UsageLogFilters)[] = [
   "endpoint",
   "minRetryCount",
   "replayFilter",
+  "conversionDirection",
+  "conversionFilter",
 ];
 
 function sanitizeFilters(filters: UsageLogFilters): UsageLogFilters {
@@ -161,12 +163,16 @@ export function UsageLogsFilters({
     if (localFilters.statusCode !== undefined || localFilters.excludeStatusCode200) count++;
     if (localFilters.minRetryCount !== undefined && localFilters.minRetryCount > 0) count++;
     if (localFilters.replayFilter && localFilters.replayFilter !== "all") count++;
+    if (localFilters.conversionDirection) count++;
+    if (localFilters.conversionFilter) count++;
     return count;
   }, [
     localFilters.statusCode,
     localFilters.excludeStatusCode200,
     localFilters.minRetryCount,
     localFilters.replayFilter,
+    localFilters.conversionDirection,
+    localFilters.conversionFilter,
   ]);
 
   // Quick filter highlight states are derived from the actual filter values, so the quick

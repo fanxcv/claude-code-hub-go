@@ -5,6 +5,7 @@ import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useState } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { getUsageLogsStats } from "@/lib/api-client/v1/actions/usage-logs";
+import type { ConversionDirection, ConversionFilter } from "@/lib/constants/usage-logs.constants";
 import { cn, formatTokenAmount } from "@/lib/utils";
 import type { CurrencyCode } from "@/lib/utils/currency";
 import { formatCurrency } from "@/lib/utils/currency";
@@ -24,6 +25,8 @@ interface UsageLogsStatsPanelProps {
     endpoint?: string;
     minRetryCount?: number;
     replayFilter?: "all" | "replay" | "non-replay";
+    conversionDirection?: ConversionDirection;
+    conversionFilter?: ConversionFilter;
   };
   currencyCode?: CurrencyCode;
   /**

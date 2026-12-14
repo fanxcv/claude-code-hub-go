@@ -11,6 +11,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  CONVERSION_DIRECTIONS,
+  CONVERSION_FILTERS,
+  type ConversionDirection,
+  type ConversionFilter,
+} from "@/lib/constants/usage-logs.constants";
 import { useLazyStatusCodes } from "../../_hooks/use-lazy-filter-options";
 import type { UsageLogFilters } from "./types";
 
@@ -57,6 +63,20 @@ export function StatusFilters({ filters, onFiltersChange }: StatusFiltersProps) 
     onFiltersChange({
       ...filters,
       replayFilter: value as NonNullable<UsageLogFilters["replayFilter"]>,
+    });
+  };
+
+  const handleConversionDirectionChange = (value: string) => {
+    onFiltersChange({
+      ...filters,
+      conversionDirection: value === "all" ? undefined : (value as ConversionDirection),
+    });
+  };
+
+  const handleConversionFilterChange = (value: string) => {
+    onFiltersChange({
+      ...filters,
+      conversionFilter: value === "all" ? undefined : (value as ConversionFilter),
     });
   };
 
@@ -121,6 +141,51 @@ export function StatusFilters({ filters, onFiltersChange }: StatusFiltersProps) 
             <SelectItem value="all">{t("logs.filters.replay.all")}</SelectItem>
             <SelectItem value="replay">{t("logs.filters.replay.only")}</SelectItem>
             <SelectItem value="non-replay">{t("logs.filters.replay.exclude")}</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+
+      {/* Protocol conversion direction selector */}
+      <div className="space-y-2">
+        <Label>{t("logs.filters.conversionDirection.label")}</Label>
+        <Select
+          value={filters.conversionDirection ?? "all"}
+          onValueChange={handleConversionDirectionChange}
+        >
+          <SelectTrigger>
+            <SelectValue placeholder={t("logs.filters.conversionDirection.all")} />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">{t("logs.filters.conversionDirection.all")}</SelectItem>
+            {CONVERSION_DIRECTIONS.map((direction) => {
+              const [client, target] = direction.split(":");
+              return (
+                <SelectItem key={direction} value={direction}>
+                  {t("logs.filters.conversionDirection.pair", { client, target })}
+                </SelectItem>
+              );
+            })}
+          </SelectContent>
+        </Select>
+      </div>
+
+      {/* Protocol conversion outcome selector */}
+      <div className="space-y-2">
+        <Label>{t("logs.filters.conversionFilter.label")}</Label>
+        <Select
+          value={filters.conversionFilter ?? "all"}
+          onValueChange={handleConversionFilterChange}
+        >
+          <SelectTrigger>
+            <SelectValue placeholder={t("logs.filters.conversionFilter.all")} />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">{t("logs.filters.conversionFilter.all")}</SelectItem>
+            {CONVERSION_FILTERS.map((filter) => (
+              <SelectItem key={filter} value={filter}>
+                {t(`logs.filters.conversionFilter.${filter}`)}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
       </div>

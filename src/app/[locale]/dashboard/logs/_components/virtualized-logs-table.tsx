@@ -24,6 +24,7 @@ import { useVirtualizedInfiniteList } from "@/hooks/use-virtualized-infinite-lis
 import type { ActionResult } from "@/lib/api-client/v1/actions/types";
 import { getUsageLogsBatch } from "@/lib/api-client/v1/actions/usage-logs";
 import type { LogsTableColumn } from "@/lib/column-visibility";
+import type { ConversionDirection, ConversionFilter } from "@/lib/constants/usage-logs.constants";
 import { cn, formatTokenAmount } from "@/lib/utils";
 import { copyTextToClipboard } from "@/lib/utils/clipboard";
 import type { CurrencyCode } from "@/lib/utils/currency";
@@ -75,6 +76,8 @@ export interface VirtualizedLogsTableFilters {
   endpoint?: string;
   minRetryCount?: number;
   replayFilter?: "all" | "replay" | "non-replay";
+  conversionDirection?: ConversionDirection;
+  conversionFilter?: ConversionFilter;
 }
 
 const STATUS_BADGE_FALLBACK =

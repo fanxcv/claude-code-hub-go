@@ -95,6 +95,17 @@
         "only": "Replay only",
         "exclude": "Exclude Replay"
       },
+      "conversionDirection": {
+        "label": "Conversion Direction",
+        "all": "All Directions",
+        "pair": "{client} → {target}"
+      },
+      "conversionFilter": {
+        "label": "Conversion Outcome",
+        "all": "All Requests",
+        "failed": "Failed Only",
+        "loss": "With Loss"
+      },
       "apply": "Apply Filter",
       "reset": "Reset",
       "last7days": "7d",
@@ -127,7 +138,7 @@
         "request": "Request",
         "requestDesc": "Filter by provider, model, endpoint",
         "status": "Status",
-        "statusDesc": "Filter by status code and retry"
+        "statusDesc": "Filter by status code, retry, and protocol conversion"
       }
     },
     "columns": {

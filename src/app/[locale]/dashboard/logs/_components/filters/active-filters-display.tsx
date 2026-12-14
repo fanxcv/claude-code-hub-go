@@ -155,6 +155,23 @@ export function ActiveFiltersDisplay({
       });
     }
 
+    if (filters.conversionDirection) {
+      const [client, target] = filters.conversionDirection.split(":");
+      result.push({
+        key: "conversionDirection",
+        label: t("conversionDirection.label"),
+        value: t("conversionDirection.pair", { client, target }),
+      });
+    }
+
+    if (filters.conversionFilter) {
+      result.push({
+        key: "conversionFilter",
+        label: t("conversionFilter.label"),
+        value: t(`conversionFilter.${filters.conversionFilter}`),
+      });
+    }
+
     return result;
   }, [filters, displayNames, isAdmin, serverTimeZone, t]);
 

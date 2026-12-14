@@ -291,6 +291,46 @@ describe("UsageLogsFilters export progress UI", () => {
     unmount();
   });
 
+  test("exports protocol conversion filters", async () => {
+    startUsageLogsExportMock.mockResolvedValue({ ok: true, data: { jobId: "job-conversion" } });
+    getUsageLogsExportStatusMock.mockResolvedValueOnce({
+      ok: true,
+      data: {
+        jobId: "job-conversion",
+        status: "completed",
+        processedRows: 1,
+        totalRows: 1,
+        progressPercent: 100,
+      },
+    });
+    downloadUsageLogsExportMock.mockResolvedValue(csvBlobResult());
+
+    const { container, unmount } = renderWithIntl(
+      <UsageLogsFilters
+        isAdmin={true}
+        providers={[]}
+        initialKeys={[]}
+        filters={{
+          conversionDirection: "anthropic-messages:openai-chat",
+          conversionFilter: "failed",
+        }}
+        onChange={() => {}}
+        onReset={() => {}}
+      />
+    );
+
+    await actClick(findButtonByText(container, "Export as CSV") ?? null);
+    await flushPromises();
+
+    expect(startUsageLogsExportMock).toHaveBeenCalledWith({
+      conversionDirection: "anthropic-messages:openai-chat",
+      conversionFilter: "failed",
+      format: "csv",
+    });
+
+    unmount();
+  });
+
   test("exports as XLSX when the XLSX option is selected", async () => {
     startUsageLogsExportMock.mockResolvedValue({ ok: true, data: { jobId: "job-3" } });
     getUsageLogsExportStatusMock.mockResolvedValueOnce({

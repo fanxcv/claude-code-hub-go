@@ -43,6 +43,73 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
+function findSelectByOption(container: HTMLElement, optionValue: string): HTMLSelectElement {
+  const select = Array.from(container.querySelectorAll("select")).find((item) =>
+    Array.from(item.options).some((option) => option.value === optionValue)
+  );
+  if (!select) throw new Error(`select not found: ${optionValue}`);
+  return select;
+}
+
+function renderStatusFilters(
+  filters: UsageLogFilters,
+  onFiltersChange: (filters: UsageLogFilters) => void
+) {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  act(() => {
+    root.render(<StatusFilters filters={filters} onFiltersChange={onFiltersChange} />);
+  });
+
+  return { container, unmount: () => act(() => root.unmount()) };
+}
+
+describe("StatusFilters protocol conversion filters", () => {
+  test("emits the selected conversion direction and keeps other filters", () => {
+    const onFiltersChange = vi.fn<(filters: UsageLogFilters) => void>();
+    const { container, unmount } = renderStatusFilters(
+      { statusCode: 200, conversionDirection: "openai-chat:anthropic-messages" },
+      onFiltersChange
+    );
+
+    const select = findSelectByOption(container, "anthropic-messages:openai-responses");
+    act(() => {
+      select.value = "anthropic-messages:openai-responses";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(onFiltersChange).toHaveBeenCalledWith({
+      statusCode: 200,
+      conversionDirection: "anthropic-messages:openai-responses",
+    });
+
+    unmount();
+  });
+
+  test("clears the conversion outcome when selecting all", () => {
+    const onFiltersChange = vi.fn<(filters: UsageLogFilters) => void>();
+    const { container, unmount } = renderStatusFilters(
+      { conversionFilter: "loss", replayFilter: "replay" },
+      onFiltersChange
+    );
+
+    const select = findSelectByOption(container, "failed");
+    act(() => {
+      select.value = "all";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(onFiltersChange).toHaveBeenCalledWith({
+      conversionFilter: undefined,
+      replayFilter: "replay",
+    });
+
+    unmount();
+  });
+});
+
 describe("StatusFilters Replay filter", () => {
   test("preserves existing filters when selecting non-Replay requests", () => {
     const container = document.createElement("div");

@@ -95,6 +95,17 @@
         "only": "仅 Replay 请求",
         "exclude": "排除 Replay 请求"
       },
+      "conversionDirection": {
+        "label": "协议转换方向",
+        "all": "全部方向",
+        "pair": "{client} → {target}"
+      },
+      "conversionFilter": {
+        "label": "协议转换结果",
+        "all": "全部请求",
+        "failed": "仅转换失败",
+        "loss": "仅有转换损失"
+      },
       "apply": "应用筛选",
       "reset": "重置",
       "last7days": "近7天",
@@ -127,7 +138,7 @@
         "request": "请求参数",
         "requestDesc": "按供应商、模型、端点筛选",
         "status": "状态信息",
-        "statusDesc": "按状态码和重试次数筛选"
+        "statusDesc": "按状态码、重试与协议转换筛选"
       }
     },
     "columns": {

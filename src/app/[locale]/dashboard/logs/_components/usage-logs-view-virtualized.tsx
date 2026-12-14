@@ -215,17 +215,24 @@ function UsageLogsViewContent({
       endpoint: _params.get("endpoint") ?? undefined,
       minRetry: _params.get("minRetry") ?? undefined,
       replayFilter: _params.get("replayFilter") ?? undefined,
+      conversionDirection: _params.get("conversionDirection") ?? undefined,
+      conversionFilter: _params.get("conversionFilter") ?? undefined,
       page: _params.get("page") ?? undefined,
     });
 
     return parsed;
   }, [_params]);
 
+  // 自动刷新总开关：关闭、翻历史、开详情三者任一都停；全屏概览与列表共用这一个判据。
+  const autoRefreshEnabled = refresh.intervalMs > 0 && !isHistoryBrowsing && !isDetailsOpen;
+
+  // 全屏概览：首次进入取一次（enabled 不随暂停变化，暂停时保留已取到的数据），
+  // 轮询间隔跟随列表的自动刷新间隔；关闭/暂停时不再轮询。
   const { data: overviewData } = useQuery<OverviewData>({
     queryKey: ["overview-data"],
     queryFn: fetchOverviewData,
     enabled: isFullscreenOpen,
-    refetchInterval: isFullscreenOpen ? 3000 : false,
+    refetchInterval: isFullscreenOpen && autoRefreshEnabled ? refresh.intervalMs : false,
     refetchOnWindowFocus: false,
   });
 
@@ -235,7 +242,6 @@ function UsageLogsViewContent({
   // 全屏内与全屏外由**同一个**引擎驱动：两个表格读同一份 query 缓存，全屏只是换个展示容器；
   // 若各挂一份轮询，会回到「每 tick 重取所有页」的老行为，并可能双写同一缓存。
   const logsQueryKey = useMemo(() => [USAGE_LOGS_QUERY_KEY_PREFIX, filters], [filters]);
-  const autoRefreshEnabled = refresh.intervalMs > 0 && !isHistoryBrowsing && !isDetailsOpen;
   const { manualRefresh } = useLogsRefreshEngine({
     queryKey: logsQueryKey,
     filters,
@@ -351,6 +357,8 @@ function UsageLogsViewContent({
     if (statsFilters.endpoint) count++;
     if (statsFilters.minRetryCount !== undefined && statsFilters.minRetryCount > 0) count++;
     if (statsFilters.replayFilter && statsFilters.replayFilter !== "all") count++;
+    if (statsFilters.conversionDirection) count++;
+    if (statsFilters.conversionFilter) count++;
     return count;
   }, [statsFilters]);
   const [isFilterOpen, setIsFilterOpen] = useState(activeFilterCount > 0);

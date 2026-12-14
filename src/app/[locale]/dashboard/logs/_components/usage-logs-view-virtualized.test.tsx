@@ -50,8 +50,37 @@ const queryClientMock = vi.hoisted(() => ({
   setQueryData: vi.fn(),
 }));
 
+const queryOptionsMocks = vi.hoisted(() => ({
+  calls: [] as Array<{
+    queryKey?: readonly unknown[];
+    enabled?: boolean;
+    refetchInterval?: number | false;
+  }>,
+  overviewData: {
+    concurrentSessions: 12,
+    todayRequests: 34,
+    todayCost: 56,
+    avgResponseTime: 789,
+    todayErrorRate: 0,
+    yesterdaySamePeriodRequests: 0,
+    yesterdaySamePeriodCost: 0,
+    yesterdaySamePeriodAvgResponseTime: 0,
+    recentMinuteRequests: 0,
+  },
+}));
+
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: () => ({ data: undefined, isLoading: false }),
+  useQuery: (options: {
+    queryKey?: readonly unknown[];
+    enabled?: boolean;
+    refetchInterval?: number | false;
+  }) => {
+    queryOptionsMocks.calls.push(options);
+    return {
+      data: options.queryKey?.[0] === "overview-data" ? queryOptionsMocks.overviewData : undefined,
+      isLoading: false,
+    };
+  },
   // 刷新引擎会读/写列表缓存（增量合并走 setQueryData）、手动刷新会清回首页（resetQueries）；
   // 三者必须齐备，否则未处理的 Promise 会被 vitest 记为错误。
   useQueryClient: () => queryClientMock,
@@ -341,6 +370,8 @@ vi.mock("./usage-logs-filters", () => ({
               endpoint: "/v1/messages",
               minRetryCount: 1,
               replayFilter: "replay",
+              conversionDirection: "anthropic-messages:openai-chat",
+              conversionFilter: "failed",
             })
           }
         >
@@ -485,7 +516,7 @@ describe("UsageLogsViewVirtualized filter navigation", () => {
     clickButton(container, "apply all filters");
 
     expect(routerMocks.pushedHref).toBe(
-      "/zh-CN/dashboard/logs?userId=2&keyId=3&providerId=4&sessionId=session-abc&startTime=1000&endTime=2000&statusCode=500&model=claude-sonnet&actualResponseModelMismatch=true&endpoint=%2Fv1%2Fmessages&minRetry=1&replayFilter=replay"
+      "/zh-CN/dashboard/logs?userId=2&keyId=3&providerId=4&sessionId=session-abc&startTime=1000&endTime=2000&statusCode=500&model=claude-sonnet&actualResponseModelMismatch=true&endpoint=%2Fv1%2Fmessages&minRetry=1&replayFilter=replay&conversionDirection=anthropic-messages%3Aopenai-chat&conversionFilter=failed"
     );
 
     unmount();
@@ -512,6 +543,39 @@ describe("UsageLogsViewVirtualized filter navigation", () => {
     expect(filterPropMocks.table?.replayFilter).toBe("all");
     expect(filterPropMocks.panel).toBeUndefined();
     expect(container.querySelector('[data-testid="usage-logs-stats-panel"]')).toBeNull();
+
+    unmount();
+  });
+
+  it("propagates protocol conversion URL filters to controls, stats, and table", () => {
+    searchParamMocks.value = new URLSearchParams(
+      "conversionDirection=openai-chat:openai-responses&conversionFilter=loss"
+    );
+
+    const { unmount } = renderUsageLogsView();
+
+    expect(filterPropMocks.controls?.conversionDirection).toBe("openai-chat:openai-responses");
+    expect(filterPropMocks.controls?.conversionFilter).toBe("loss");
+    expect(filterPropMocks.panel?.conversionDirection).toBe("openai-chat:openai-responses");
+    expect(filterPropMocks.panel?.conversionFilter).toBe("loss");
+    expect(filterPropMocks.table?.conversionDirection).toBe("openai-chat:openai-responses");
+    expect(filterPropMocks.table?.conversionFilter).toBe("loss");
+
+    unmount();
+  });
+
+  it("ignores invalid protocol conversion URL filters", () => {
+    searchParamMocks.value = new URLSearchParams(
+      "conversionDirection=openai-chat:openai-chat&conversionFilter=all"
+    );
+
+    const { unmount } = renderUsageLogsView();
+
+    expect(filterPropMocks.controls?.conversionDirection).toBeUndefined();
+    expect(filterPropMocks.controls?.conversionFilter).toBeUndefined();
+    expect(filterPropMocks.panel).toBeUndefined();
+    expect(filterPropMocks.table?.conversionDirection).toBeUndefined();
+    expect(filterPropMocks.table?.conversionFilter).toBeUndefined();
 
     unmount();
   });
@@ -554,15 +618,21 @@ describe("UsageLogsViewVirtualized filter navigation", () => {
   });
 });
 
+function tableAction(container: HTMLElement, tableId: string, action: string): Element | null {
+  return container.querySelector(`[data-testid="${tableId}"] [data-action="${action}"]`);
+}
+
+function lastOverviewQueryOptions() {
+  return [...queryOptionsMocks.calls]
+    .reverse()
+    .find((options) => options.queryKey?.[0] === "overview-data");
+}
+
 describe("UsageLogsViewVirtualized 冻结与全屏一致性", () => {
   beforeEach(() => {
     searchParamMocks.value = new URLSearchParams("userId=7");
     filterPropMocks.tablePolling = [];
   });
-
-  function tableAction(container: HTMLElement, tableId: string, action: string): Element | null {
-    return container.querySelector(`[data-testid="${tableId}"] [data-action="${action}"]`);
-  }
 
   it("冻结只认当前展示的表格；详情打开也暂停；两张表都不自带轮询（单一引擎）", async () => {
     const { container, unmount } = renderUsageLogsView();
@@ -593,6 +663,60 @@ describe("UsageLogsViewVirtualized 冻结与全屏一致性", () => {
     // 单一刷新引擎：两张表收到的都是 autoRefreshEnabled=false（轮询只在视图里那一份）。
     expect(filterPropMocks.tablePolling.length).toBeGreaterThanOrEqual(2);
     expect(new Set(filterPropMocks.tablePolling)).toEqual(new Set([false]));
+
+    unmount();
+  });
+});
+
+describe("UsageLogsViewVirtualized 全屏概览刷新", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    queryOptionsMocks.calls = [];
+    searchParamMocks.value = new URLSearchParams();
+    document.body.innerHTML = "";
+  });
+
+  it("跟随列表间隔，翻历史/开详情时暂停并保留已取到的数据", async () => {
+    window.localStorage.setItem(
+      "cch:logs-refresh:1",
+      JSON.stringify({ mode: "pull", intervalMs: 5000 })
+    );
+    const { container, unmount } = renderUsageLogsView();
+
+    await actClick(container.querySelector('[aria-label="logs.actions.fullscreen"]'));
+    expect(lastOverviewQueryOptions()?.enabled).toBe(true);
+    expect(lastOverviewQueryOptions()?.refetchInterval).toBe(5000);
+    expect(container.textContent).toContain("12");
+    expect(container.textContent).toContain("34");
+
+    await actClick(tableAction(container, "fullscreen-table", "browsing"));
+    expect(lastOverviewQueryOptions()?.enabled).toBe(true);
+    expect(lastOverviewQueryOptions()?.refetchInterval).toBe(false);
+    // 暂停只停轮询，不清空已取到的初次数据。
+    expect(container.textContent).toContain("12");
+    expect(container.textContent).toContain("34");
+
+    await actClick(tableAction(container, "fullscreen-table", "idle"));
+    expect(lastOverviewQueryOptions()?.refetchInterval).toBe(5000);
+
+    await actClick(tableAction(container, "fullscreen-table", "details-open"));
+    expect(lastOverviewQueryOptions()?.enabled).toBe(true);
+    expect(lastOverviewQueryOptions()?.refetchInterval).toBe(false);
+
+    unmount();
+  });
+
+  it("关闭自动刷新时仍取一次初次数据，只是不再轮询", async () => {
+    window.localStorage.setItem(
+      "cch:logs-refresh:1",
+      JSON.stringify({ mode: "pull", intervalMs: 0 })
+    );
+    const { container, unmount } = renderUsageLogsView();
+
+    await actClick(container.querySelector('[aria-label="logs.actions.fullscreen"]'));
+
+    expect(lastOverviewQueryOptions()?.enabled).toBe(true);
+    expect(lastOverviewQueryOptions()?.refetchInterval).toBe(false);
 
     unmount();
   });
