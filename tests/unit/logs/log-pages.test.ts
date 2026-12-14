@@ -304,7 +304,7 @@ describe("LP05 筛选与历史定位保持", () => {
         }),
       ],
     });
-    const second = serverPage([], { rows: [makeRow(118, { sessionId: "s118" })] });
+    const second = serverPage([], { hasMore: true, rows: [makeRow(118, { sessionId: "s118" })] });
     const pages = pagesOf(first, second);
 
     const merged = mergeNewLogs(pages, {
@@ -329,5 +329,10 @@ describe("LP05 筛选与历史定位保持", () => {
       hasMore: false,
     }) as UsageLogsPages;
     expect(allIds(outside)).not.toContain(110);
+
+    const exhausted = pagesOf(first, { ...second, hasMore: false });
+    const late = mergeNewLogs(exhausted, serverPage([110])) as UsageLogsPages;
+    expect(pageIds(late.pages[1])).toEqual([118, 110]);
+    expect(late.pages[1].nextCursor).toBeNull();
   });
 });

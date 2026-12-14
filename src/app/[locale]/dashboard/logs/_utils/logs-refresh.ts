@@ -429,7 +429,12 @@ function routeBelowFront(
       const lower = out[index].logs[out[index].logs.length - 1];
       // 比上一页尾行新 ⇒ 属于更上面那页；比本页尾行旧 ⇒ 属于更下面那页。
       if (upper !== undefined && compareLogsDesc(row, upper) < 0) break;
-      if (lower !== undefined && compareLogsDesc(row, lower) > 0) continue;
+      if (
+        lower !== undefined &&
+        compareLogsDesc(row, lower) > 0 &&
+        (index < out.length - 1 || out[index].hasMore)
+      )
+        continue;
       const bucket = routed.get(index);
       if (bucket === undefined) routed.set(index, [row]);
       else bucket.push(row);
@@ -438,7 +443,9 @@ function routeBelowFront(
   }
   let placed = 0;
   for (const [index, bucket] of routed) {
-    out[index] = { ...out[index], logs: sortLogsDesc([...bucket, ...out[index].logs]) };
+    const page = out[index];
+    const logs = sortLogsDesc([...bucket, ...page.logs]);
+    out[index] = { ...page, logs, nextCursor: page.hasMore ? page.nextCursor : null };
     placed += bucket.length;
   }
   return { pageList: out, placed };
@@ -515,7 +522,14 @@ function trimFrontPage(
   mergedLogs: UsageLogRow[]
 ): { page: UsageLogsBatchResult; droppedTail: boolean } | null {
   if (mergedLogs.length <= MAX_FIRST_PAGE_ROWS) {
-    return { page: { ...firstPage, logs: mergedLogs }, droppedTail: false };
+    return {
+      page: {
+        ...firstPage,
+        logs: mergedLogs,
+        nextCursor: firstPage.hasMore ? firstPage.nextCursor : null,
+      },
+      droppedTail: false,
+    };
   }
   const logs = mergedLogs.slice(0, MAX_FIRST_PAGE_ROWS);
   const cursor = cursorFromLog(logs[logs.length - 1]);
@@ -584,7 +598,13 @@ function mergeLogPages(
   const above: UsageLogRow[] = [];
   const below: UsageLogRow[] = [];
   for (const log of fresh) {
-    if (tail === undefined || compareLogsDesc(log, tail) < 0) above.push(log);
+    // 末页已取尽时没有后续翻页能补回晚结算行，即使低于旧尾行也要收下。
+    if (
+      tail === undefined ||
+      (pages.pages.length === 1 && !firstPage.hasMore) ||
+      compareLogsDesc(log, tail) < 0
+    )
+      above.push(log);
     else below.push(log);
   }
 
