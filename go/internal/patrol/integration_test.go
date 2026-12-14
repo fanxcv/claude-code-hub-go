@@ -54,7 +54,8 @@ func patrolKey(t *testing.T) string {
 	return "go-patrol-it-" + time.Now().Format("20060102150405.000000000")
 }
 
-// createPatrolRow 建一行未终态的 message_request，并把 created_at 钉到指定时刻。
+// createPatrolRow 建一行未终态的 message_request，并把 created_at 与 updated_at 一起钉到
+// 指定时刻：候选判据是「建行年龄 + 活性年龄」双过期，只回拨一个时间戳的夹具不再成立。
 func createPatrolRow(t *testing.T, pools *store.Pools, key string, createdAt time.Time) int64 {
 	t.Helper()
 	ctx := context.Background()
@@ -78,7 +79,7 @@ func createPatrolRow(t *testing.T, pools *store.Pools, key string, createdAt tim
 		t.Fatalf("取分道失败: %v", err)
 	}
 	if _, err := pool.Exec(ctx,
-		`UPDATE message_request SET created_at = $2 WHERE id = $1`, row.ID, createdAt); err != nil {
+		`UPDATE message_request SET created_at = $2, updated_at = $2 WHERE id = $1`, row.ID, createdAt); err != nil {
 		t.Fatalf("钉夹具行时间失败: %v", err)
 	}
 	return row.ID
@@ -140,7 +141,7 @@ func countOlderCandidates(t *testing.T, pools *store.Pools, key string) int {
 	if err := pool.QueryRow(context.Background(),
 		`SELECT count(*) FROM message_request
 		 WHERE status_code IS NULL AND deleted_at IS NULL
-		   AND created_at < $1 AND key <> $2`,
+		   AND created_at < $1 AND COALESCE(updated_at, created_at) < $1 AND key <> $2`,
 		time.Now().Add(-patrolThreshold), key).Scan(&total); err != nil {
 		t.Fatalf("统计候选行失败: %v", err)
 	}
@@ -159,6 +160,27 @@ func newIntegrationPatrol(t *testing.T, pools *store.Pools) *Patrol {
 		t.Fatalf("构造巡检失败: %v", err)
 	}
 	return runner
+}
+
+func TestIntegrationPatrolRenewalBeatsStaleScan(t *testing.T) {
+	pools := openPatrolPools(t)
+	key := patrolKey(t)
+	t.Cleanup(func() { cleanupPatrolRows(t, pools, key) })
+	id := createPatrolRow(t, pools, key, fixtureEpoch)
+	ctx := context.Background()
+	observer := NewDBStore(openPatrolPools(t))
+	rows, err := observer.ListUnsettledRequests(ctx, patrolThreshold, store.UnsettledCursor{}, 10)
+	if err != nil || len(rows) != 1 || rows[0].ID != id {
+		t.Fatalf("扫描夹具：%v %v", rows, err)
+	}
+	if n, err := pools.RenewLiveRequests(ctx, []int64{id}, time.Minute); err != nil || n != 1 {
+		t.Fatalf("续租：%d %v", n, err)
+	}
+	patch := newIntegrationPatrol(t, pools).repairPatch(rows[0])
+	applied, err := observer.RepairUnsettled(ctx, id, patch, patrolThreshold, rows[0].UpdatedAt)
+	if err != nil || applied || readPatrolRow(t, pools, id).Status != nil {
+		t.Fatalf("旧扫描不得覆盖续租：%v %v", applied, err)
+	}
 }
 
 // TestIntegrationPatrolRepairsStaleUnsettledRow 用例①：老于阈值的未终态行被补成 499/CLIENT_ABORTED。

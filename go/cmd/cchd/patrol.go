@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"time"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/config"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
@@ -50,6 +51,21 @@ func startPatrol(
 	})
 	patrolRunner.Start(ctx)
 	return patrolRunner.Stop, nil
+}
+
+// liveLeaseRenewEvery 把巡检阈值换算成活流续租节奏：阈值的 1/6，钳在 [10s, 5m]。
+//
+// 阈值之内至少留六次续租，单次失败才不会让活跃行直接过期；上限 5 分钟保持「低频」
+// （默认阈值 30 分钟即取上限），下限 10 秒对应配置允许的最小阈值 60 秒。
+func liveLeaseRenewEvery(unsettledAfter time.Duration) time.Duration {
+	renewEvery := unsettledAfter / 6
+	if renewEvery < 10*time.Second {
+		return 10 * time.Second
+	}
+	if renewEvery > 5*time.Minute {
+		return 5 * time.Minute
+	}
+	return renewEvery
 }
 
 // patrolAbsentReason 说明巡检为何不装配（可观测优先：静默关闭最难发现）。

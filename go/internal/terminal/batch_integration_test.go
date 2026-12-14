@@ -202,17 +202,24 @@ func TestIntegrationPatrolRepairsAsyncCrashWindowRow(t *testing.T) {
 	}
 	// 批未满、间隔未到：此时它正躺在内存队列里，硬崩即丢——正是 patrol 要兜的窗口。
 	assertRowUnsettled(t, pools, ctx, row.ID)
+	// 候选窗口按库时钟判定（双过期），故把夹具行的时间戳一起回拨，而不是前移应用时钟。
+	pool, err := pools.Control()
+	if err != nil {
+		t.Fatalf("取分道失败: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE message_request SET created_at = now() - interval '2 hours', updated_at = now() - interval '2 hours' WHERE id = $1`, row.ID); err != nil {
+		t.Fatalf("回拨夹具行时间失败: %v", err)
+	}
 
 	patrolStore := &scopedUnsettledStore{
 		db:  patrol.NewDBStore(pools),
 		ids: map[int64]bool{row.ID: true},
 	}
-	// 时钟前移而不是等待：UnsettledAfter 的语义是「多久没终态」，与真实墙钟无关。
 	runner, err := patrol.New(patrol.Options{
 		Store:          patrolStore,
 		Logger:         logx.New(nil),
 		UnsettledAfter: time.Minute,
-		Now:            func() time.Time { return time.Now().Add(10 * time.Minute) },
 	})
 	if err != nil {
 		t.Fatalf("构造巡检失败: %v", err)
@@ -225,7 +232,7 @@ func TestIntegrationPatrolRepairsAsyncCrashWindowRow(t *testing.T) {
 		t.Fatalf("巡检应补掉 1 行，实际 result=%+v", result)
 	}
 
-	pool, err := pools.Control()
+	pool, err = pools.Control()
 	if err != nil {
 		t.Fatalf("取分道失败: %v", err)
 	}
@@ -288,11 +295,11 @@ type scopedUnsettledStore struct {
 
 func (s *scopedUnsettledStore) ListUnsettledRequests(
 	ctx context.Context,
-	cutoff time.Time,
+	staleAfter time.Duration,
 	after store.UnsettledCursor,
 	limit int,
 ) ([]store.UnsettledRequest, error) {
-	rows, err := s.db.ListUnsettledRequests(ctx, cutoff, after, limit)
+	rows, err := s.db.ListUnsettledRequests(ctx, staleAfter, after, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -309,11 +316,13 @@ func (s *scopedUnsettledStore) RepairUnsettled(
 	ctx context.Context,
 	id int64,
 	patch store.DetailsPatch,
+	staleAfter time.Duration,
+	seenUpdatedAt time.Time,
 ) (bool, error) {
 	if !s.ids[id] {
 		return false, errors.New("scopedUnsettledStore: 不该补写本次用例之外的行")
 	}
-	return s.db.RepairUnsettled(ctx, id, patch)
+	return s.db.RepairUnsettled(ctx, id, patch, staleAfter, seenUpdatedAt)
 }
 
 // assertRowUnsettled 断言该行尚未终态。

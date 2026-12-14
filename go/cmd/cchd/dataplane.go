@@ -14,6 +14,7 @@ import (
 	"github.com/fanxcv/claude-code-hub-go/go/internal/dial"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/patrol"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/route"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/session"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/store"
@@ -136,6 +137,20 @@ func openDataPlane(ctx context.Context, options dataPlaneOptions) (http.Handler,
 	// 「走 Go 的请求不查配额」的可见痕迹，不能静默丢掉。
 	rateLimiter := openRateLimiter(ctx, options.Cfg, pools, redisClient, options.Logger)
 
+	// 活流存活续租：把在途行的 updated_at 低速推到现在，使巡检的「双过期」判据不把
+	// 仍在流中的行当丢失行。写侧与巡检开关无关：CCH_PATROL_ENABLED=false 时它照旧
+	// 续租，否则重新启用巡检的第一轮会把所有活过长流的行补成 499。
+	renewEvery := liveLeaseRenewEvery(options.Cfg.Patrol.UnsettledAfter)
+	liveLeases := patrol.NewLiveLeaseKeeper(patrol.LiveLeaseOptions{
+		Store:      patrol.NewDBStore(pools),
+		Logger:     options.Logger,
+		RenewEvery: renewEvery,
+	})
+	liveLeases.Start(ctx)
+	options.Logger.Info("live_lease_started", map[string]any{
+		"renewEveryMs": renewEvery.Milliseconds(),
+	})
+
 	assembly, err := dataplane.NewStoreBacked(dataplane.StoreOptions{
 		Pools:        pools,
 		Redis:        redisClient,
@@ -162,6 +177,8 @@ func openDataPlane(ctx context.Context, options dataPlaneOptions) (http.Handler,
 		NewRows: usageRows,
 		// 终态上报：拿到行 id 且赢得终态后交给出站观测面（未配 key 时为空接口）。
 		Tracer: tracing.AsTracer(traces),
+		// 活流登记面：行开好后登记、终态实际落库后释放（见上面的构造）。
+		LiveLeases: liveLeases,
 		// 亲和总闸的 env 侧：与 system_settings.affinity_enabled 取或（见 affinityDecision），
 		// 逐请求由 dataplane 的 affinitySwitchesFor 合并。
 		AffinityEnvEnabled: options.Cfg.Env.EnablePrefixAffinity,
@@ -212,6 +229,7 @@ func openDataPlane(ctx context.Context, options dataPlaneOptions) (http.Handler,
 		CircuitAlerts: newCircuitBreakerAlerts(options.Logger, pools, redisClient),
 	})
 	if err != nil {
+		liveLeases.Stop()
 		affinity.close()
 		_ = closeRedis(redisClient)
 		return nil, nil, err
@@ -223,6 +241,8 @@ func openDataPlane(ctx context.Context, options dataPlaneOptions) (http.Handler,
 		"affinity": affinity.status.describe(),
 	})
 	return assembly.Handler, func() {
+		// 续租先停：它在关池之前就要停发写，否则释放函数之后的一拍会撞上已关的连接池。
+		liveLeases.Stop()
 		// 亲和连接先于命令连接释放：它只在转发与终态写回期间被用，而此时 handler 已在收口。
 		affinity.close()
 		// 新行信号的发布面：释放它自己持有的连接，再关命令连接。

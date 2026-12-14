@@ -12,8 +12,8 @@ import (
 	"github.com/fanxcv/claude-code-hub-go/go/internal/store"
 )
 
-// fakeStore 是 UnsettledStore 的内存实现：它按与 SQL 相同的语义过滤（阈值 + (created_at,id)
-// 游标），因此分页与上界逻辑可以在没有数据库的情况下被钉住。
+// fakeStore 是 UnsettledStore 的内存实现：它按与 SQL 相同的语义过滤（双过期 + (created_at,id)
+// 游标 + 扫描版本 CAS），因此分页、上界与「续租即落败」逻辑可以在没有数据库的情况下被钉住。
 type fakeStore struct {
 	mu        sync.Mutex
 	rows      []store.UnsettledRequest
@@ -26,8 +26,11 @@ type fakeStore struct {
 	// repairErr 按 id 注入补写错误；applyLost 按 id 注入「谓词未命中」。
 	repairErr map[int64]error
 	applyLost map[int64]bool
-	patches   map[int64]store.DetailsPatch
-	calls     []int64
+	// renewAfterScan 按 id 模拟「扫描之后有实例续了租」：补写前把活性时间戳推到现在。
+	renewAfterScan map[int64]bool
+	patches        map[int64]store.DetailsPatch
+	calls          []int64
+	now            time.Time
 }
 
 type listCall struct {
@@ -36,30 +39,39 @@ type listCall struct {
 	limit  int
 }
 
+// fakeStoreNow 与各用例注入的巡检时钟同值，用来模拟库时钟的过期判定。
+var fakeStoreNow = time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC)
+
 func newFakeStore(rows ...store.UnsettledRequest) *fakeStore {
 	return &fakeStore{
-		rows:      rows,
-		repairErr: map[int64]error{},
-		applyLost: map[int64]bool{},
-		patches:   map[int64]store.DetailsPatch{},
+		rows:           rows,
+		repairErr:      map[int64]error{},
+		applyLost:      map[int64]bool{},
+		renewAfterScan: map[int64]bool{},
+		patches:        map[int64]store.DetailsPatch{},
+		now:            fakeStoreNow,
 	}
 }
 
 func (f *fakeStore) ListUnsettledRequests(
 	_ context.Context,
-	cutoff time.Time,
+	staleAfter time.Duration,
 	after store.UnsettledCursor,
 	limit int,
 ) ([]store.UnsettledRequest, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.listCalls = append(f.listCalls, listCall{cutoff: cutoff, after: after, limit: limit})
+	staleBefore := f.now.Add(-staleAfter)
+	f.listCalls = append(f.listCalls, listCall{cutoff: staleBefore, after: after, limit: limit})
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
 	out := make([]store.UnsettledRequest, 0, limit)
 	for _, row := range f.rows {
-		if !row.CreatedAt.Before(cutoff) {
+		if !row.CreatedAt.Before(staleBefore) {
+			continue
+		}
+		if !row.UpdatedAt.Before(staleBefore) {
 			continue
 		}
 		if after.ID != 0 || !after.CreatedAt.IsZero() {
@@ -113,21 +125,29 @@ type unsettledOnlyStore struct{ inner *fakeStore }
 
 func (s unsettledOnlyStore) ListUnsettledRequests(
 	ctx context.Context,
-	cutoff time.Time,
+	staleAfter time.Duration,
 	after store.UnsettledCursor,
 	limit int,
 ) ([]store.UnsettledRequest, error) {
-	return s.inner.ListUnsettledRequests(ctx, cutoff, after, limit)
+	return s.inner.ListUnsettledRequests(ctx, staleAfter, after, limit)
 }
 
-func (s unsettledOnlyStore) RepairUnsettled(ctx context.Context, id int64, patch store.DetailsPatch) (bool, error) {
-	return s.inner.RepairUnsettled(ctx, id, patch)
+func (s unsettledOnlyStore) RepairUnsettled(
+	ctx context.Context,
+	id int64,
+	patch store.DetailsPatch,
+	staleAfter time.Duration,
+	seenUpdatedAt time.Time,
+) (bool, error) {
+	return s.inner.RepairUnsettled(ctx, id, patch, staleAfter, seenUpdatedAt)
 }
 
 func (f *fakeStore) RepairUnsettled(
 	_ context.Context,
 	id int64,
 	patch store.DetailsPatch,
+	staleAfter time.Duration,
+	seenUpdatedAt time.Time,
 ) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -138,8 +158,25 @@ func (f *fakeStore) RepairUnsettled(
 	if f.applyLost[id] {
 		return false, nil
 	}
-	f.patches[id] = patch
-	return true, nil
+	for index := range f.rows {
+		if f.rows[index].ID != id {
+			continue
+		}
+		if f.renewAfterScan[id] {
+			f.rows[index].UpdatedAt = f.now
+		}
+		row := f.rows[index]
+		// 与 SQL 的 CAS 同义：扫描版本变了（续租）、或已不再双过期，都不写。
+		if !row.UpdatedAt.Equal(seenUpdatedAt) {
+			return false, nil
+		}
+		if !row.UpdatedAt.Before(f.now.Add(-staleAfter)) {
+			return false, nil
+		}
+		f.patches[id] = patch
+		return true, nil
+	}
+	return false, nil
 }
 
 func (f *fakeStore) snapshot() ([]int64, map[int64]store.DetailsPatch, []listCall) {
@@ -293,15 +330,26 @@ func TestRepairPatchMatchesNodeSemantics(t *testing.T) {
 		t.Fatalf("标记应含真实年龄，实际 %q", *patch.ErrorStack)
 	}
 	// 不变量 P2/P3：同语句不得带 duration_ms（无从知道，编造比留空更糟），也不得带任何成本列。
-	query, args := store.BuildDetailsPatchQuery(row.ID, patch)
-	if !strings.Contains(query, "WHERE id = $") || !strings.Contains(query, "status_code IS NULL") {
-		t.Fatalf("补写必须复用条件终态谓词，实际 %s", query)
+	query, args := store.BuildRepairUnsettledQuery(row.ID, patch, 30*time.Minute, row.UpdatedAt)
+	for _, want := range []string{
+		"status_code IS NULL",
+		"deleted_at IS NULL",
+		`COALESCE("updated_at", created_at)`,
+		"IS NOT DISTINCT FROM",
+		"RETURNING id",
+	} {
+		if !strings.Contains(query, want) {
+			t.Fatalf("补写必须带 CAS 谓词 %q，实际 %s", want, query)
+		}
 	}
 	if strings.Contains(query, "duration_ms") || strings.Contains(query, "cost_usd") {
 		t.Fatalf("补写不得触碰 duration_ms 或成本列，实际 %s", query)
 	}
-	if len(args) != 4 {
-		t.Fatalf("参数应为 status/error_message/error_stack/id 四条，实际 %d", len(args))
+	if len(args) != 6 {
+		t.Fatalf("参数应为 status/error_message/error_stack/id/阈值/扫描版本六条，实际 %d", len(args))
+	}
+	if seen, ok := args[5].(time.Time); !ok || !seen.Equal(row.UpdatedAt) {
+		t.Fatalf("最后一条参数必须是扫描时看到的活性时间戳，实际 %v", args[5])
 	}
 }
 
@@ -330,9 +378,9 @@ func TestRunOnceReportsCostGapWithoutRepair(t *testing.T) {
 	old := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	fake := newFakeStore()
 	fake.gapRows = []store.CostGapRequest{
-		{ID: 11, CreatedAt: old},
-		{ID: 12, CreatedAt: old.Add(time.Second)},
-		{ID: 13, CreatedAt: old.Add(2 * time.Second)},
+		{ID: 11, CreatedAt: old, Reason: store.CostGapWriteFailed},
+		{ID: 12, CreatedAt: old.Add(time.Second), Reason: store.CostGapWriteFailed, OnlyLosers: true},
+		{ID: 13, CreatedAt: old.Add(2 * time.Second), Reason: store.CostGapNoUsage},
 	}
 	var logs strings.Builder
 	runner, err := New(Options{
@@ -353,6 +401,12 @@ func TestRunOnceReportsCostGapWithoutRepair(t *testing.T) {
 	if result.CostGapFound != 3 {
 		t.Fatalf("应扫到 3 行成本缺口，实际 %d", result.CostGapFound)
 	}
+	if result.CostGapByReason[store.CostGapWriteFailed] != 2 || result.CostGapByReason[store.CostGapNoUsage] != 1 {
+		t.Fatalf("缺口必须按可证事实分开计数，实际 %+v", result.CostGapByReason)
+	}
+	if result.CostGapOnlyLosers != 1 {
+		t.Fatalf("「只有输家成本已写」的行应单独计数，实际 %d", result.CostGapOnlyLosers)
+	}
 	if result.Repaired != 0 || result.Found != 0 {
 		t.Fatalf("成本缺口不得触发补写，实际 %+v", result)
 	}
@@ -363,8 +417,11 @@ func TestRunOnceReportsCostGapWithoutRepair(t *testing.T) {
 	if !strings.Contains(log, "patrol_cost_gap_found") || !strings.Contains(log, "\"found\":3") {
 		t.Fatalf("应发出带行数的结构化告警，实际日志: %s", log)
 	}
-	if !strings.Contains(log, "sampleIds") {
+	if !strings.Contains(log, "sampleIds") && !strings.Contains(log, "samples") {
 		t.Fatalf("告警应带样本 id，实际日志: %s", log)
+	}
+	if !strings.Contains(log, "byReason") || !strings.Contains(log, "onlyLosers") {
+		t.Fatalf("告警应带分类计数与输家标记，实际日志: %s", log)
 	}
 }
 

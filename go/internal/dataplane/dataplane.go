@@ -282,6 +282,12 @@ type Options struct {
 	// 而「已交付客户端但终态未落库」的计数必须等到队列 flush 完成才能归零——
 	// 退出序列正是靠它判断能否安全关连接池。
 	SettlementBarrier SettlementBarrier
+	// LiveLeases 是活流存活续租面：行开好后登记、终态实际落库后释放。
+	//
+	// 巡检只按「建行年龄」补终态；没有这层登记，任何活过阈值的流都会被先补成 499，
+	// 真实结算随后因终态谓词落败（那次请求的用量与成本就真的丢了）。nil 表示未装配：
+	// 续租不生效，巡检退回只按年龄判定，与接线前一致。
+	LiveLeases LiveLeaseTracker
 	// ProviderConcurrencyTracking 是「供应商并发统计」的**显示面开关**（逐请求调用）。
 	//
 	// 已接线：读 `system_settings.provider_live_stats_enabled boolean NOT NULL DEFAULT false`
@@ -295,6 +301,16 @@ type Options struct {
 	ProviderConcurrencyTracking func(ctx context.Context) bool
 	// providerConcurrency 由本包装配（见 assemble）：nil 表示未接线，转发层整段跳过。
 	providerConcurrency *providerConcurrencyGate
+}
+
+// LiveLeaseTracker 是活流存活续租面（生产实现：patrol.LiveLeaseKeeper）。
+//
+// Track 在行开好之后调用一次；Release 必须在**终态实际落库（或写入失败）之后**调用，
+// 而不是请求 handler 返回时——异步终态写模式下两者相差一个队列积压窗口。
+// 两个方法都必须幂等（同一行重复 Track/Release 不得改变语义）。
+type LiveLeaseTracker interface {
+	Track(id int64)
+	Release(id int64)
 }
 
 // SettlementBarrier 是异步终态写队列的等待面（由 terminal.WriteQueue 实现）。
@@ -555,6 +571,18 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 
+	// 行已开好（messageContext 是链的最后一步）：转发前登记活流。续租节奏由实现侧的
+	// 定时器决定，本层不按帧、也不持有正文。
+	if id, ok := pc.MessageRequestID(); ok && h.options.LiveLeases != nil {
+		h.options.LiveLeases.Track(id)
+		defer func() {
+			if failure := recover(); failure != nil {
+				h.options.LiveLeases.Release(id)
+				panic(failure)
+			}
+		}()
+	}
+
 	// 会话观测在这之后开启：链上早退（限流拦截、预热抢答等）不算一次真实会话，
 	// 与 Node 的 `!warmupMaybeIntercepted` 排除同判。收尾用 defer 而不是在每条
 	// 返回路径上都写一遍——它必须在成功、失败、客户端断开三条路上都执行（计数不能泄漏）。
@@ -633,7 +661,7 @@ func (h *Handler) forward(
 		return rectifySwitches(ctx, h.options.Base.Settings, h.logger)
 	}
 	fwd.Settle = func(ctx context.Context, target *pctx.Context, result *forward.Result, failure *forward.Failure) error {
-		return h.options.Settlers(state).NonStream(ctx, target, result, failure)
+		return h.settler(state).NonStream(ctx, target, result, failure)
 	}
 	fwd.Select = func(ctx context.Context, excludeIDs []int64) (*forward.Candidate, error) {
 		nextFacts := facts
@@ -823,13 +851,83 @@ func (h *Handler) settleFailure(ctx context.Context, state *RequestState, status
 		return
 	}
 	failure := &forward.Failure{StatusCode: status, Internal: true, Message: message}
-	if err := h.options.Settlers(state).NonStream(ctx, state.PC, &forward.Result{
+	if err := h.settler(state).NonStream(ctx, state.PC, &forward.Result{
 		StatusCode: status,
 		StartedAt:  state.StartedAt,
 		EndedAt:    nowOr(h.options.Now),
 	}, failure); err != nil {
 		h.logger.Warn("dataplane.settle_failed", map[string]any{"error": err.Error()})
 	}
+}
+
+// liveLeaseAwaitTimeout 是异步终态写「等到真正落库」的封顶。
+//
+// 它只用于给等待协程收口，与巡检阈值无关：超过它的行由巡检按年龄兜底。取值远大于任何
+// 正常队列积压，也远大于实测最长流；它不是「流时长上限」。
+const liveLeaseAwaitTimeout = 6 * time.Hour
+
+// settler 返回本请求的结算器，并在终态实际落库后释放活流登记。
+//
+// 同步写：Settle 返回即已落库，直接释放。异步写：Settle 只入队，必须经 SettlementBarrier
+// 等到队列真正写完（或报错）再释放——流屏障的 5 秒只是请求侧的等待上限，不能当作落库判据。
+// 队列降级为同步写或条目根本不在队列里时，AwaitSettlement 立即返回，不会漏掉释放。
+func (h *Handler) settler(state *RequestState) Settler {
+	inner := h.options.Settlers(state)
+	if h.options.LiveLeases == nil {
+		return inner
+	}
+	return leasedSettler{inner: inner, handler: h, state: state}
+}
+
+// leasedSettler 在结算器返回后释放活流登记（两条终态路径语义相同）。
+type leasedSettler struct {
+	inner   Settler
+	handler *Handler
+	state   *RequestState
+}
+
+func (s leasedSettler) NonStream(
+	ctx context.Context,
+	pc *pctx.Context,
+	result *forward.Result,
+	failure *forward.Failure,
+) error {
+	defer s.handler.releaseLiveLease(s.state)
+	return s.inner.NonStream(ctx, pc, result, failure)
+}
+
+func (s leasedSettler) Stream(ctx context.Context, pc *pctx.Context, outcome forward.StreamOutcome) error {
+	defer s.handler.releaseLiveLease(s.state)
+	return s.inner.Stream(ctx, pc, outcome)
+}
+
+// releaseLiveLease 释放本请求的行登记；写入失败也释放——那一行已无在途写者，应尽早交回
+// 巡检按年龄判定，而不是让租约把它永远挡在候选之外。
+func (h *Handler) releaseLiveLease(state *RequestState) {
+	if h.options.LiveLeases == nil || state == nil || state.PC == nil {
+		return
+	}
+	id, ok := state.PC.MessageRequestID()
+	if !ok {
+		return
+	}
+	barrier := h.options.SettlementBarrier
+	if barrier == nil {
+		h.options.LiveLeases.Release(id)
+		return
+	}
+	go func() {
+		waitCtx, cancel := context.WithTimeout(context.Background(), liveLeaseAwaitTimeout)
+		defer cancel()
+		if err := barrier.AwaitSettlement(waitCtx, id); err != nil {
+			h.logger.Debug("dataplane.live_lease_await_incomplete", map[string]any{
+				"messageRequestId": id,
+				"timedOut":         errors.Is(err, context.DeadlineExceeded),
+				"error":            err.Error(),
+			})
+		}
+		h.options.LiveLeases.Release(id)
+	}()
 }
 
 // bodyFailure 把「正文不可用」归成可诊断的一档；正文可用时返回 nil。
@@ -944,7 +1042,7 @@ func (s streamSettler) SettleStream(ctx context.Context, outcome forward.StreamO
 	if s.handler == nil {
 		return nil
 	}
-	err := s.handler.options.Settlers(s.state).Stream(ctx, s.state.PC, outcome)
+	err := s.handler.settler(s.state).Stream(ctx, s.state.PC, outcome)
 	// 无论结算成败都收尾回放：失败终态必须 abort（绝不让半截流被重放命中），
 	// 而结算失败本身已有自己的告警路径。
 	s.state.replay.completeAfterSettle(ctx, outcome)

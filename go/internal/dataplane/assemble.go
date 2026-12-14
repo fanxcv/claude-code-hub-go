@@ -115,6 +115,8 @@ type StoreOptions struct {
 	// Tracer 是终态上报面（terminal.Options.Tracer）：把每次终态事实上报给出站观测面
 	// （生产实现见 internal/tracing）。nil 表示未装配（未配置 Langfuse key 时就是它）。
 	Tracer terminal.Tracer
+	// LiveLeases 是活流存活续租面（见 dataplane.Options.LiveLeases）；nil 表示未装配。
+	LiveLeases LiveLeaseTracker
 	// RouteOptions 覆盖选路器参数（健康、亲和、闸门）；Source 恒由本函数填。
 	RouteOptions route.Options
 	// AffinityEnvEnabled 是亲和总闸的 env 侧（ENABLE_PREFIX_AFFINITY），与 system_settings
@@ -581,6 +583,8 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 		ModelCatalog: StoreModelCatalog{Pools: options.Pools},
 		// 异步终态写的等待面（nil 即同步写）：退出序列靠它判断能否安全关连接池。
 		SettlementBarrier: settlementBarrier(settlementQueue),
+		// 活流存活续租：把在途行登记给续租器，终态真正落库后释放。
+		LiveLeases: options.LiveLeases,
 		// 响应修复器的审计落库：终态之后的补写，只需分道（见 store.AppendSpecialSettings）。
 		ResponseFix: ResponseFixWiring{
 			AppendSpecialSettings: options.Pools.AppendSpecialSettings,
