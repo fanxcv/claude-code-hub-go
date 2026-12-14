@@ -2,6 +2,7 @@
 
 import { Award, ChevronRight, Medal, Trophy } from "lucide-react";
 import { useTranslations } from "next-intl";
+import { Button } from "@/components/ui/button";
 import { useRouter } from "@/i18n/routing";
 import { cn, formatTokenAmount } from "@/lib/utils";
 import type { CurrencyCode } from "@/lib/utils/currency";
@@ -21,6 +22,8 @@ interface LeaderboardCardProps {
   entries: LeaderboardEntry[];
   currencyCode: CurrencyCode;
   isLoading?: boolean;
+  isError?: boolean;
+  onRetry?: () => void;
   emptyText?: string;
   viewAllHref?: string;
   maxItems?: number;
@@ -154,6 +157,8 @@ export function LeaderboardCard({
   entries,
   currencyCode,
   isLoading,
+  isError,
+  onRetry,
   emptyText,
   viewAllHref,
   maxItems = 3,
@@ -162,6 +167,8 @@ export function LeaderboardCard({
 }: LeaderboardCardProps) {
   const router = useRouter();
   const t = useTranslations("dashboard.leaderboard");
+  const tDashboard = useTranslations("dashboard");
+  const tCommon = useTranslations("common");
 
   const displayEntries = entries.slice(0, maxItems);
   const maxCost = Math.max(...entries.map((e) => e.totalCost), 0);
@@ -195,6 +202,14 @@ export function LeaderboardCard({
               </div>
             </div>
           ))
+        ) : isError && onRetry ? (
+          // 榜单取数失败不得退化成「暂无数据」：那只重取这一张卡。
+          <div className="flex-1 flex flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
+            <span>{tDashboard("errors.fetchFailed")}</span>
+            <Button variant="outline" size="sm" onClick={onRetry}>
+              {tCommon("retry")}
+            </Button>
+          </div>
         ) : displayEntries.length === 0 ? (
           <div className="flex-1 flex items-center justify-center text-sm text-muted-foreground">
             {emptyText || t("noData")}

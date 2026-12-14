@@ -20,7 +20,7 @@ import type {
 import type { ActiveSessionInfo } from "@/types/session";
 import type { TimeRange, UserStatisticsData } from "@/types/statistics";
 import { DEFAULT_TIME_RANGE } from "@/types/statistics";
-import { BentoGrid } from "./bento-grid";
+import { BentoGrid, BentoRetry } from "./bento-grid";
 import { LeaderboardCard } from "./leaderboard-card";
 import { LiveSessionsPanel } from "./live-sessions-panel";
 import { BentoMetricCard } from "./metric-card";
@@ -126,11 +126,18 @@ export function DashboardBento({
 }: DashboardBentoProps) {
   const t = useTranslations("customs");
   const tl = useTranslations("dashboard.leaderboard");
+  const tDashboard = useTranslations("dashboard");
+  const tCommon = useTranslations("common");
 
   const [timeRange, setTimeRange] = useState<TimeRange>(DEFAULT_TIME_RANGE);
+  const canViewLeaderboard = isAdmin || allowGlobalUsageView;
 
   // Overview metrics (available to all users, but shows different data based on permissions)
-  const { data: overview } = useQuery<OverviewData>({
+  const {
+    data: overview,
+    isError: overviewFailed,
+    refetch: refetchOverview,
+  } = useQuery<OverviewData>({
     queryKey: ["overview-data"],
     queryFn: fetchOverviewData,
     refetchInterval: 15_000,
@@ -146,7 +153,11 @@ export function DashboardBento({
   });
 
   // Statistics
-  const { data: statistics } = useQuery<UserStatisticsData>({
+  const {
+    data: statistics,
+    isError: statisticsFailed,
+    refetch: refetchStatistics,
+  } = useQuery<UserStatisticsData>({
     queryKey: ["statistics", timeRange],
     queryFn: () => fetchStatistics(timeRange),
     initialData: timeRange === DEFAULT_TIME_RANGE ? initialStatistics : undefined,
@@ -155,31 +166,44 @@ export function DashboardBento({
     retry: 3,
   });
 
+  // 榜单延迟到概览落定（成功或失败）再取：它在下半屏，不参与首屏抢带宽。
+  const overviewSettled = overview !== undefined || overviewFailed;
+  const leaderboardEnabled = canViewLeaderboard && overviewSettled;
+
   // Leaderboards
-  const { data: userLeaderboard = [], isLoading: userLeaderboardLoading } = useQuery<
-    LeaderboardData[]
-  >({
+  const {
+    data: userLeaderboard = [],
+    isLoading: userLeaderboardLoading,
+    isError: userLeaderboardFailed,
+    refetch: refetchUserLeaderboard,
+  } = useQuery<LeaderboardData[]>({
     queryKey: ["leaderboard", "user"],
     queryFn: () => fetchLeaderboard("user"),
-    enabled: isAdmin || allowGlobalUsageView,
+    enabled: leaderboardEnabled,
     staleTime: 60_000,
   });
 
-  const { data: providerLeaderboard = [], isLoading: providerLeaderboardLoading } = useQuery<
-    LeaderboardData[]
-  >({
+  const {
+    data: providerLeaderboard = [],
+    isLoading: providerLeaderboardLoading,
+    isError: providerLeaderboardFailed,
+    refetch: refetchProviderLeaderboard,
+  } = useQuery<LeaderboardData[]>({
     queryKey: ["leaderboard", "provider"],
     queryFn: () => fetchLeaderboard("provider"),
-    enabled: isAdmin || allowGlobalUsageView,
+    enabled: leaderboardEnabled,
     staleTime: 60_000,
   });
 
-  const { data: modelLeaderboard = [], isLoading: modelLeaderboardLoading } = useQuery<
-    LeaderboardData[]
-  >({
+  const {
+    data: modelLeaderboard = [],
+    isLoading: modelLeaderboardLoading,
+    isError: modelLeaderboardFailed,
+    refetch: refetchModelLeaderboard,
+  } = useQuery<LeaderboardData[]>({
     queryKey: ["leaderboard", "model"],
     queryFn: () => fetchLeaderboard("model"),
-    enabled: isAdmin || allowGlobalUsageView,
+    enabled: leaderboardEnabled,
     staleTime: 60_000,
   });
 
@@ -215,69 +239,82 @@ export function DashboardBento({
     [sessions]
   );
 
-  const canViewLeaderboard = isAdmin || allowGlobalUsageView;
-
   return (
     <div className="space-y-6">
       {/* Section 1: Metrics (Admin only) */}
-      {isAdmin && (
-        <BentoGrid>
-          <BentoMetricCard
-            title={enableHighConcurrencyMode ? t("metrics.rpm") : t("metrics.concurrent")}
-            value={
-              enableHighConcurrencyMode ? metrics.recentMinuteRequests : metrics.concurrentSessions
-            }
-            icon={Activity}
-            accentColor="emerald"
-            className="min-h-[120px]"
-            comparisons={
-              enableHighConcurrencyMode
-                ? undefined
-                : [
-                    {
-                      value: metrics.recentMinuteRequests,
-                      label: t("metrics.rpm"),
-                      isPercentage: false,
-                    },
-                  ]
-            }
+      {isAdmin &&
+        (overviewFailed ? (
+          <BentoRetry
+            message={tDashboard("errors.fetchFailed")}
+            retryLabel={tCommon("retry")}
+            onRetry={() => refetchOverview()}
           />
-          <BentoMetricCard
-            title={t("metrics.todayRequests")}
-            value={metrics.todayRequests}
-            icon={TrendingUp}
-            accentColor="blue"
-            className="min-h-[120px]"
-            comparisons={[{ value: requestsChange, label: t("metrics.vsYesterday") }]}
-          />
-          <BentoMetricCard
-            title={t("metrics.todayCost")}
-            value={formatCurrency(metrics.todayCost, currencyCode)}
-            icon={DollarSign}
-            accentColor="amber"
-            className="min-h-[120px]"
-            comparisons={[{ value: costChange, label: t("metrics.vsYesterday") }]}
-          />
-          <BentoMetricCard
-            title={t("metrics.avgResponse")}
-            value={metrics.avgResponseTime}
-            icon={Clock}
-            formatter={formatResponseTime}
-            accentColor="purple"
-            className="min-h-[120px]"
-            comparisons={[{ value: -responseTimeChange, label: t("metrics.vsYesterday") }]}
-          />
-        </BentoGrid>
-      )}
+        ) : (
+          <BentoGrid>
+            <BentoMetricCard
+              title={enableHighConcurrencyMode ? t("metrics.rpm") : t("metrics.concurrent")}
+              value={
+                enableHighConcurrencyMode
+                  ? metrics.recentMinuteRequests
+                  : metrics.concurrentSessions
+              }
+              icon={Activity}
+              accentColor="emerald"
+              className="min-h-[120px]"
+              comparisons={
+                enableHighConcurrencyMode
+                  ? undefined
+                  : [
+                      {
+                        value: metrics.recentMinuteRequests,
+                        label: t("metrics.rpm"),
+                        isPercentage: false,
+                      },
+                    ]
+              }
+            />
+            <BentoMetricCard
+              title={t("metrics.todayRequests")}
+              value={metrics.todayRequests}
+              icon={TrendingUp}
+              accentColor="blue"
+              className="min-h-[120px]"
+              comparisons={[{ value: requestsChange, label: t("metrics.vsYesterday") }]}
+            />
+            <BentoMetricCard
+              title={t("metrics.todayCost")}
+              value={formatCurrency(metrics.todayCost, currencyCode)}
+              icon={DollarSign}
+              accentColor="amber"
+              className="min-h-[120px]"
+              comparisons={[{ value: costChange, label: t("metrics.vsYesterday") }]}
+            />
+            <BentoMetricCard
+              title={t("metrics.avgResponse")}
+              value={metrics.avgResponseTime}
+              icon={Clock}
+              formatter={formatResponseTime}
+              accentColor="purple"
+              className="min-h-[120px]"
+              comparisons={[{ value: -responseTimeChange, label: t("metrics.vsYesterday") }]}
+            />
+          </BentoGrid>
+        ))}
 
       {/* Section 2: Statistics Chart - Full width */}
-      {statistics && (
+      {statisticsFailed ? (
+        <BentoRetry
+          message={tDashboard("errors.fetchFailed")}
+          retryLabel={tCommon("retry")}
+          onRetry={() => refetchStatistics()}
+        />
+      ) : statistics ? (
         <StatisticsChartCard
           data={statistics}
           onTimeRangeChange={setTimeRange}
           currencyCode={currencyCode}
         />
-      )}
+      ) : null}
 
       {/* Section 3: Leaderboards */}
       {canViewLeaderboard && (
@@ -295,6 +332,8 @@ export function DashboardBento({
             entries={userLeaderboard}
             currencyCode={currencyCode}
             isLoading={userLeaderboardLoading}
+            isError={userLeaderboardFailed}
+            onRetry={() => refetchUserLeaderboard()}
             emptyText={tl("noData")}
             viewAllHref="/dashboard/leaderboard"
             maxItems={3}
@@ -305,6 +344,8 @@ export function DashboardBento({
             entries={providerLeaderboard}
             currencyCode={currencyCode}
             isLoading={providerLeaderboardLoading}
+            isError={providerLeaderboardFailed}
+            onRetry={() => refetchProviderLeaderboard()}
             emptyText={tl("noData")}
             viewAllHref="/dashboard/leaderboard"
             maxItems={3}
@@ -315,6 +356,8 @@ export function DashboardBento({
             entries={modelLeaderboard}
             currencyCode={currencyCode}
             isLoading={modelLeaderboardLoading}
+            isError={modelLeaderboardFailed}
+            onRetry={() => refetchModelLeaderboard()}
             emptyText={tl("noData")}
             viewAllHref="/dashboard/leaderboard"
             maxItems={3}

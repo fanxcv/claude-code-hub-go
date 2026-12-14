@@ -1,6 +1,7 @@
 "use client";
 
 import { forwardRef, type KeyboardEvent, type ReactNode } from "react";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 interface BentoGridProps {
@@ -104,3 +105,27 @@ export const BentoCard = forwardRef<HTMLDivElement, BentoCardProps>(
 );
 
 BentoCard.displayName = "BentoCard";
+
+interface BentoRetryProps {
+  message: string;
+  retryLabel: string;
+  onRetry: () => void;
+  className?: string;
+}
+
+/** 某一块取数失败时的内联重试：只重取这一块，不牵连同页其它卡片。 */
+export function BentoRetry({ message, retryLabel, onRetry, className }: BentoRetryProps) {
+  return (
+    <div
+      className={cn(
+        "flex items-center justify-between gap-3 rounded-2xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive",
+        className
+      )}
+    >
+      <p>{message}</p>
+      <Button variant="outline" size="sm" onClick={onRetry}>
+        {retryLabel}
+      </Button>
+    </div>
+  );
+}

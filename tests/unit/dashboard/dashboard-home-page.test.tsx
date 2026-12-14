@@ -93,6 +93,15 @@ describe("DashboardPage", () => {
     await act(async () => root.unmount());
   });
 
+  it("价格表探测未落定时已挂 bento，不串行阻塞首屏", async () => {
+    pricesState.current = { data: undefined, isLoading: true };
+    const root = await render();
+
+    expect(bentoProps.current).not.toBeNull();
+    expect(replaceMock).not.toHaveBeenCalled();
+    await act(async () => root.unmount());
+  });
+
   it("非管理员会话下 isAdmin 为 false", async () => {
     sessionState.current = { status: "authenticated", session: { user: { id: 2, role: "user" } } };
     const root = await render();
