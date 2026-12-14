@@ -14,6 +14,7 @@ import { NextIntlClientProvider } from "next-intl";
 import { type ReactNode, act } from "react";
 import { createRoot } from "react-dom/client";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import { ProviderManager } from "@/app/[locale]/settings/providers/_components/provider-manager";
 import type { ProviderDisplay } from "@/types/provider";
 import enMessages from "../../../messages/en";
 
@@ -213,9 +214,7 @@ const providers = [
   makeProvider({ id: 2, name: "Provider B", providerType: "gemini", isEnabled: false }),
 ];
 
-let ProviderManager: typeof import("@/app/[locale]/settings/providers/_components/provider-manager").ProviderManager;
-
-beforeEach(async () => {
+beforeEach(() => {
   vi.clearAllMocks();
   captured.batchDialog.selectedProviderIds = new Set<number>();
   captured.batchDialog.providers = [];
@@ -224,8 +223,6 @@ beforeEach(async () => {
   while (document.body.firstChild) {
     document.body.removeChild(document.body.firstChild);
   }
-  const mod = await import("@/app/[locale]/settings/providers/_components/provider-manager");
-  ProviderManager = mod.ProviderManager;
 });
 
 // ---------------------------------------------------------------------------
