@@ -340,3 +340,41 @@ func dualLedgerAllocs(t *testing.T, texts []string) uint64 {
 	}
 	return alloc
 }
+
+// chatMessageSnapshotToolStream 是「message 整条消息快照」形态：同一帧 message.tool_calls 带两个
+// 完整函数调用，且都无 index。message 是声明式载体（不是增量片），数组位置即工具次序，缺 index 合法。
+func chatMessageSnapshotToolStream() string {
+	var builder strings.Builder
+	builder.WriteString(chatToolFrame(`{"role":"assistant","content":""}`))
+	builder.WriteString(sseFrame("", `{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,`+
+		`"message":{"role":"assistant","content":null,"tool_calls":[`+
+		`{"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"n\":1}"}},`+
+		`{"id":"call_b","type":"function","function":{"name":"bravo","arguments":"{\"n\":2}"}}]},`+
+		`"finish_reason":null}]}`))
+	builder.WriteString(chatToolFinishFrame("tool_calls"))
+	builder.WriteString("data: [DONE]\n\n")
+	return builder.String()
+}
+
+// TestChatStreamMessageSnapshotToolCallsStayDistinct 钉住「message 快照缺 index 按数组位置定下标」。
+//
+// 缺 index 在 delta 里是「上一个工具的续片」，在 message 里却是「两个独立完整调用」：沿用上一个下标
+// 会把第二项并进第一个工具的参数账本，id/name 一并静默丢失（客户端只拿到一个工具）。
+func TestChatStreamMessageSnapshotToolCallsStayDistinct(t *testing.T) {
+	want := []spineEntry{
+		{kind: "tool", id: "call_a", name: "alpha", text: `{"n":1}`},
+		{kind: "tool", id: "call_b", name: "bravo", text: `{"n":2}`},
+	}
+	for _, client := range []WireProtocol{ProtocolAnthropicMessages, ProtocolOpenAIResponses} {
+		client := client
+		t.Run(string(client), func(t *testing.T) {
+			out := runCrossScene(t, ProtocolOpenAIChat, client, chatMessageSnapshotToolStream(), 0, false)
+			frames := parseOutFrames(t, out)
+			if spine := spineOfClientStream(t, client, frames); !reflect.DeepEqual(spine, want) {
+				t.Fatalf("message 快照里的两个工具须各自成块（id/名称/参数/次序，且不得重发）\n实得：%+v\n期望：%+v\n原始输出：\n%s",
+					spine, want, out)
+			}
+			assertTerminalEvent(t, client, frames)
+		})
+	}
+}

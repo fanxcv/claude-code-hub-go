@@ -176,7 +176,7 @@ func (d *chatStreamDecoder) consumeChoice(choice *Value, out *[]Chunk) {
 		// 推理/正文，最后才开新工具块。上游在同一帧里同时带正文与工具参数续片是合法形态
 		// （工具调用途中模型再吐一句正文），若按「正文先、工具后」消费，续片会落在刚被正文
 		// 关掉的块上——工具 JSON 参数被截断成非法 JSON，且丢在暗处。详见 consumeToolCall。
-		calls := d.collectToolCalls(delta)
+		calls := d.collectToolCalls(delta, fromMessage)
 		for _, call := range calls {
 			if d.toolKnown(call.index) {
 				d.consumeToolCall(call, declared, out)
@@ -348,7 +348,7 @@ type chatToolCallEntry struct {
 }
 
 // collectToolCalls 解析一帧里的 tool_calls 数组并定出每项的「仅工具调用的相对下标」。
-func (d *chatStreamDecoder) collectToolCalls(delta *Value) []chatToolCallEntry {
+func (d *chatStreamDecoder) collectToolCalls(delta *Value, fromMessage bool) []chatToolCallEntry {
 	raw, hasToolCalls := delta.Get("tool_calls")
 	if !hasToolCalls || raw.IsNull() {
 		return nil
@@ -357,23 +357,30 @@ func (d *chatStreamDecoder) collectToolCalls(delta *Value) []chatToolCallEntry {
 		return nil
 	}
 	entries := make([]chatToolCallEntry, 0, len(raw.Items()))
-	for _, item := range raw.Items() {
+	for position, item := range raw.Items() {
 		if item == nil || !item.IsObject() {
 			continue
 		}
-		entries = append(entries, chatToolCallEntry{raw: item, index: d.toolCallIndexOf(item)})
+		entries = append(entries, chatToolCallEntry{raw: item, index: d.toolCallIndexOf(item, position, fromMessage)})
 	}
 	return entries
 }
 
 // toolCallIndexOf 定出该项的工具下标，并更新「上一个下标」（缺省的续片沿用上一个）。
-func (d *chatStreamDecoder) toolCallIndexOf(raw *Value) int {
+// 缺省下标在 delta 里是「上一个工具的续片」，在声明式 message 快照里却是「同帧多个独立完整调用」：
+// 后者按数组内原始位置定下标，沿用上一个会把第二项并进第一个工具的参数账本，id/name 静默丢失。
+func (d *chatStreamDecoder) toolCallIndexOf(raw *Value, position int, fromMessage bool) int {
+	if value, ok := numberField(raw, "index"); ok && value != nil {
+		index := int(*value)
+		d.lastToolIndex = index
+		return index
+	}
+	if fromMessage {
+		return position
+	}
 	index := d.lastToolIndex
 	if index < 0 {
 		index = 0
-	}
-	if value, ok := numberField(raw, "index"); ok && value != nil {
-		index = int(*value)
 	}
 	d.lastToolIndex = index
 	return index
