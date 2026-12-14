@@ -1,6 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, test } from "vitest";
-import type { UsageLogsBatchResult } from "@/types/usage-logs";
+import type { UsageLogRow, UsageLogsBatchResult } from "@/types/usage-logs";
 import {
   DEFAULT_LOGS_REFRESH_INTERVAL_MS,
   DEFAULT_LOGS_REFRESH_MODE,
@@ -18,9 +18,15 @@ import {
   writeLogsRefreshPreference,
 } from "./logs-refresh";
 
+/** 固定时间串：同 id 的两次读数取值相等（合并层靠浅比较判定「没变」）。 */
+const FIXED_CREATED_AT = "1970-01-01T00:00:00.000Z";
+
 function pageOf(ids: number[], extra?: Partial<UsageLogsBatchResult>): UsageLogsBatchResult {
   return {
-    logs: ids.map((id) => ({ id }) as UsageLogsBatchResult["logs"][number]),
+    logs: ids.map(
+      (id) =>
+        ({ id, createdAt: FIXED_CREATED_AT }) as unknown as UsageLogsBatchResult["logs"][number]
+    ),
     nextCursor: null,
     hasMore: false,
     ...extra,
@@ -36,6 +42,11 @@ function pagesOf(...idGroups: number[][]): UsageLogsPages {
 
 function logIds(pages: UsageLogsPages): number[] {
   return pages.pages.flatMap((page) => page.logs.map((log) => log.id));
+}
+
+/** 带会话身份的行：映射夹具必须让行与身份对得上，否则剪枝后无法区分。 */
+function fixtureRow(id: number, sessionId: string): UsageLogRow {
+  return { id, sessionId, createdAt: FIXED_CREATED_AT } as unknown as UsageLogRow;
 }
 
 afterEach(() => {
@@ -179,16 +190,23 @@ describe("mergeNewLogs", () => {
     expect(mergeNewLogs(pages, pageOf([30]))).toBe(pages);
   });
 
-  test("合并身份映射（会话来源）", () => {
-    const pages: UsageLogsPages = {
-      pages: [pageOf([30], { sourceSessionIdsByIdentity: { a: ["s1"] } })],
+  test("合并身份映射：只保留本页仍持有的身份，新值优先", () => {
+    const held: UsageLogsPages = {
+      pages: [
+        {
+          ...pageOf([]),
+          logs: [fixtureRow(30, "a")],
+          sourceSessionIdsByIdentity: { a: ["s1"], stale: ["gone"] },
+        },
+      ],
       pageParams: [undefined],
-    } as UsageLogsPages;
-    const merged = mergeNewLogs(pages, {
+    };
+    const merged = mergeNewLogs(held, {
       ...pageOf([31]),
-      sourceSessionIdsByIdentity: { b: ["s2"] },
+      logs: [fixtureRow(31, "b")],
+      sourceSessionIdsByIdentity: { a: ["s1", "s2"], orphan: ["x"] },
     }) as UsageLogsPages;
-    expect(merged.pages[0].sourceSessionIdsByIdentity).toEqual({ a: ["s1"], b: ["s2"] });
+    expect(merged.pages[0].sourceSessionIdsByIdentity).toEqual({ a: ["s1", "s2"] });
   });
 
   test("首页不得超过上限（长时间挂着的页面不得无限膨胀）", () => {
@@ -344,7 +362,7 @@ describe("列表不变量：分页边界与去重", () => {
     expect(duplicates(allIds(scrolled))).toEqual([]);
   });
 
-  test("I3：首页重取后，已加载页之间不得出现取不到的洞", () => {
+  test("I3：首页重取遇到无交集突发时以服务端页重新起链（不拼接断链）", () => {
     // 累积后的首页（200..151，游标 151）+ 已加载的第二页（150..101）。
     const pages = pagesWithCursors(
       Array.from({ length: 50 }, (_, i) => 200 - i),
@@ -352,14 +370,19 @@ describe("列表不变量：分页边界与去重", () => {
     );
     const allIdsDesc = Array.from({ length: 300 }, (_, i) => 300 - i);
 
-    // 兜底重取拿到了「最新的 50 行」——游标因此前移到 251。
+    // 兜底重取拿到了「最新的 50 行」（300..251）：与已加载页没有交集 ⇒ 中间 250..201 未知。
     const refreshed = replaceFirstPage(pages, serverPage(allIdsDesc, null)) as UsageLogsPages;
-    const first = refreshed.pages[0];
-    const second = refreshed.pages[1];
+    expect(refreshed.pages).toHaveLength(1);
+    expect(refreshed.pageParams).toEqual([undefined]);
+    expect(logIds(refreshed)).toEqual(allIdsDesc.slice(0, 50));
 
-    // 链必须连续：首页尾行之下紧接着就该是第二页的首行，中间没有取不到的行。
-    expect(first.nextCursor?.id ?? null).toBe((second.logs[0]?.id ?? 0) + 1);
-    expect(duplicates(allIds(refreshed))).toEqual([]);
+    // 从新首页继续翻页：300..1 连续，无重复、无取不到的洞。
+    const firstNext = fetchNextPage(refreshed, allIdsDesc);
+    const secondNext = fetchNextPage(firstNext, allIdsDesc);
+    expect(firstNext.pages[0].nextCursor?.id).toBe(251);
+    expect(firstNext.pages[1].logs[0]?.id).toBe(250);
+    expect(duplicates(allIds(secondNext))).toEqual([]);
+    expect(logIds(secondNext)).toEqual(allIdsDesc.slice(0, 150));
   });
 });
 

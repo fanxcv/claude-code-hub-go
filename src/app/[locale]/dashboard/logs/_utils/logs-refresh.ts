@@ -57,8 +57,8 @@ export const USAGE_LOGS_QUERY_KEY_PREFIX = "usage-logs-batch";
 
 /**
  * 首页合并上限。增量行会 prepend 到首页，若不设上限，长时间挂着的页面会无限膨胀。
- * 200 行意味着 30 秒内超过 200 条新记录时才会丢视图（约 6.7 req/s 持续），届时下一个
- * 首页兜底重取会把最新 50 条补回来；超限只是少显示，不影响任何落库。
+ * 200 行意味着 30 秒内超过 200 条新记录时才会开始裁剪（约 6.7 req/s 持续）：裁剪时用
+ * 真实尾行重建游标并丢弃已失联的后页，用户继续下滚可把被裁掉的那段重新取回来。
  */
 const MAX_FIRST_PAGE_ROWS = 200;
 
@@ -217,13 +217,56 @@ export function newestLogId(pages: UsageLogsPages | undefined): number | null {
   return newest;
 }
 
-function sortByIdDesc<T extends { id: number }>(rows: T[]): T[] {
-  return [...rows].sort((left, right) => right.id - left.id);
+/** 游标路径的行会多带一列微秒精度的原始时间（Go 侧 `createdAtRaw`），类型未声明。 */
+type UsageLogRowWire = UsageLogRow & { createdAtRaw?: string | null };
+
+function logCreatedAtText(log: UsageLogRow): string | null {
+  const raw = (log as UsageLogRowWire).createdAtRaw;
+  if (typeof raw === "string" && raw !== "") return raw;
+  if (log.createdAt === null || log.createdAt === undefined) return null;
+  const time = new Date(log.createdAt);
+  return Number.isNaN(time.getTime()) ? null : time.toISOString();
 }
 
-/** 一页的游标 id：该页所含的行都不得低于它（服务端按它取下一页）。 */
-function pageBoundaryId(page: UsageLogsBatchResult): number | null {
-  return page.nextCursor?.id ?? null;
+/** 统一到微秒宽度：毫秒 ISO 与微秒原始串必须同宽，字符串序才等于时间序。 */
+function normalizeCreatedAt(text: string): string {
+  const match = /^(.*T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?Z$/.exec(text);
+  return match ? `${match[1]}.${(match[2] ?? "").padEnd(6, "0")}Z` : text;
+}
+
+/**
+ * 列表顺序 = 服务端排序键 `(created_at, id)` 降序。只按 id 排会把同毫秒写入的行排错：
+ * id 是开行顺序，created_at 才是列表顺序。缺时间戳的行退回按 id（不猜测、不抛错）。
+ */
+function compareLogsDesc(left: UsageLogRow, right: UsageLogRow): number {
+  const leftText = logCreatedAtText(left);
+  const rightText = logCreatedAtText(right);
+  if (leftText !== null && rightText !== null) {
+    const leftTime = normalizeCreatedAt(leftText);
+    const rightTime = normalizeCreatedAt(rightText);
+    if (leftTime !== rightTime) return leftTime < rightTime ? 1 : -1;
+  }
+  return right.id - left.id;
+}
+
+function sortLogsDesc(rows: UsageLogRow[]): UsageLogRow[] {
+  return [...rows].sort(compareLogsDesc);
+}
+
+/** 由真实尾行重建游标（微秒原始时间优先），服务端下一跳从这个位置往旧处取。 */
+function cursorFromLog(log: UsageLogRow): { createdAt: string; id: number } | null {
+  const createdAt = logCreatedAtText(log);
+  return createdAt === null ? null : { createdAt, id: log.id };
+}
+
+function newestHeldLog(pages: UsageLogsPages): UsageLogRow | null {
+  let newest: UsageLogRow | null = null;
+  for (const page of pages.pages) {
+    for (const log of page.logs) {
+      if (newest === null || compareLogsDesc(log, newest) < 0) newest = log;
+    }
+  }
+  return newest;
 }
 
 /** 取两个可选下界里更小的那个（合并信号窗口时 `minId` 取 min）。 */
@@ -256,38 +299,31 @@ function collectHeldIds(pages: UsageLogsPages): Set<number> {
   return held;
 }
 
-function mergeSessionMaps(
-  left: UsageLogsBatchResult["sourceSessionIdsByIdentity"],
-  right: UsageLogsBatchResult["sourceSessionIdsByIdentity"]
-): UsageLogsBatchResult["sourceSessionIdsByIdentity"] {
-  if (!right) return left;
-  return { ...left, ...right };
-}
-
-/**
- * 把行分成「属于首页」与「落在首页游标之下」两组。
- *
- * 首页的行必须都**不低于**首页自己的游标：一旦把更旧的行塞进首页，下一次按该游标翻页就会把
- * 同一批行再取一遍，渲染层（`pages.flatMap(p => p.logs)`）于是出现重复行——现场表现为
- * 「使用记录列表一直增长」。而这些更旧的行本来就不属于首页的窗口。
- */
-function splitByFirstPageBoundary(
-  firstPage: UsageLogsBatchResult,
-  rows: UsageLogRow[]
-): { above: UsageLogRow[]; belowOrAt: UsageLogRow[] } {
-  const boundary = pageBoundaryId(firstPage);
-  if (boundary === null) return { above: rows, belowOrAt: [] };
-  return {
-    above: rows.filter((row) => row.id > boundary),
-    belowOrAt: rows.filter((row) => row.id <= boundary),
-  };
+/** 只保留本页仍持有的身份映射：否则映射会随早已丢弃的行无限增长。 */
+function restrictPageIdentityMap(
+  page: UsageLogsBatchResult,
+  incoming?: UsageLogsBatchResult["sourceSessionIdsByIdentity"]
+): UsageLogsBatchResult {
+  const held = new Set<string>();
+  for (const log of page.logs) {
+    if (log.sessionId) held.add(log.sessionId);
+  }
+  const next: Record<string, string[]> = {};
+  for (const [identity, ids] of Object.entries(page.sourceSessionIdsByIdentity ?? {})) {
+    if (held.has(identity)) next[identity] = ids;
+  }
+  // 新值优先：同一身份出现在本次服务端响应里，就以本次的为准。
+  for (const [identity, ids] of Object.entries(incoming ?? {})) {
+    if (held.has(identity)) next[identity] = ids;
+  }
+  return { ...page, sourceSessionIdsByIdentity: next };
 }
 
 /**
  * 定向刷新：把「按 id 重读到的行」就地换掉已持有行的取值，**不新增、不移动、不动游标**。
  *
  * 用于在途行的终态回填（结算之后才写状态/用量/计费，而结算**不改 id**）。重读窗口之外的
- * 未知行一律忽略：它们不在当前已加载窗口里，塞进来会破坏分页边界（见 `routeBelowFirstPage`）。
+ * 未知行一律忽略：它们不在当前已加载窗口里，塞进来会破坏分页边界（见 `routeBelowFront`）。
  */
 export function refreshRowsInPlace(
   pages: UsageLogsPages | undefined,
@@ -365,15 +401,15 @@ export function planNonTerminalRefresh(
 }
 
 /**
- * 把「首页游标之下」的行归位到它们所属的那一页。
+ * 把「首页之下」的行归位到覆盖它的已加载页。
  *
- * 归位规则：页 `i` 覆盖 `(本页游标, 上一页游标)` 区间，插入后仍按 id 降序。插入**不致页尾行**
- * 变动 ⇒ 各页游标与分页链保持有效，也不会与首页重叠。
+ * 页 `i` 覆盖「上一页尾行之下、本页尾行之上」的区间：比较用 `(created_at, id)`（游标同源），
+ * 不再只比 id——同毫秒的行只按 id 会归错页。插入不致尾行变动 ⇒ 各页游标仍然有效。
  *
  * 没有任何已加载页覆盖它时**丢弃**：它不在当前已加载窗口里，用户滚到那个区间时服务端会
  * 把它（及最新取值）带回来。把它塞进首页恰恰就是上面那个重复的成因。
  */
-function routeBelowFirstPage(
+function routeBelowFront(
   pageList: UsageLogsBatchResult[],
   rows: UsageLogRow[]
 ): { pageList: UsageLogsBatchResult[]; placed: number } {
@@ -382,11 +418,12 @@ function routeBelowFirstPage(
   let placed = 0;
   for (const row of rows) {
     for (let index = 1; index < out.length; index += 1) {
-      const upper = pageBoundaryId(out[index - 1]);
-      const lower = pageBoundaryId(out[index]);
-      if (upper !== null && row.id >= upper) continue;
-      if (lower !== null && row.id < lower) continue;
-      out[index] = { ...out[index], logs: sortByIdDesc([row, ...out[index].logs]) };
+      const upper = out[index - 1].logs[out[index - 1].logs.length - 1];
+      const lower = out[index].logs[out[index].logs.length - 1];
+      // 比上一页尾行新 ⇒ 属于更上面那页；比本页尾行旧 ⇒ 属于更下面那页。
+      if (upper !== undefined && compareLogsDesc(row, upper) < 0) break;
+      if (lower !== undefined && compareLogsDesc(row, lower) > 0) continue;
+      out[index] = { ...out[index], logs: sortLogsDesc([row, ...out[index].logs]) };
       placed += 1;
       break;
     }
@@ -440,105 +477,166 @@ function isSameRowValues(left: UsageLogRow, right: UsageLogRow): boolean {
   return true;
 }
 
+/** 去重后的未持有行：同一次响应里的重复 id 也只收一次。 */
+function unheldRows(pages: UsageLogsPages, rows: UsageLogRow[]): UsageLogRow[] {
+  const held = collectHeldIds(pages);
+  const seen = new Set<number>();
+  const fresh: UsageLogRow[] = [];
+  for (const row of rows) {
+    if (held.has(row.id) || seen.has(row.id)) continue;
+    seen.add(row.id);
+    fresh.push(row);
+  }
+  return fresh;
+}
+
+/**
+ * 首页只保留最新 `MAX_FIRST_PAGE_ROWS` 行。溢出时**必须**用留下的真实尾行重建游标：
+ * 沿用旧游标会让被裁掉的那段（新尾行与旧游标之间）再也取不到——现场「300–1 断层」。
+ *
+ * 返回 null 表示尾行缺时间戳、无法可靠构造游标：不拼一条断链，由调用方决定安全路径。
+ * 裁剪丢了原尾行 ⇒ `droppedTail` 为真，已加载的后页与新游标重叠，必须一并丢弃。
+ */
+function trimFrontPage(
+  firstPage: UsageLogsBatchResult,
+  mergedLogs: UsageLogRow[]
+): { page: UsageLogsBatchResult; droppedTail: boolean } | null {
+  if (mergedLogs.length <= MAX_FIRST_PAGE_ROWS) {
+    return { page: { ...firstPage, logs: mergedLogs }, droppedTail: false };
+  }
+  const logs = mergedLogs.slice(0, MAX_FIRST_PAGE_ROWS);
+  const cursor = cursorFromLog(logs[logs.length - 1]);
+  if (cursor === null) return null;
+  return {
+    page: { ...firstPage, logs, nextCursor: cursor, hasMore: true },
+    droppedTail: true,
+  };
+}
+
+/** 服务端首页与已加载链完全无交集且整体更新 ⇒ 中间那段未知，只能以服务端页重新起链。 */
+function isDisjointNewerBurst(pages: UsageLogsPages, incoming: UsageLogsBatchResult): boolean {
+  if (incoming.logs.length < LOGS_PAGE_SIZE || incoming.nextCursor === null) return false;
+  const held = collectHeldIds(pages);
+  if (incoming.logs.some((log) => held.has(log.id))) return false;
+  const newestHeld = newestHeldLog(pages);
+  if (newestHeld === null) return false;
+  const oldestIncoming = incoming.logs.reduce((oldest, log) =>
+    compareLogsDesc(log, oldest) > 0 ? log : oldest
+  );
+  return compareLogsDesc(oldestIncoming, newestHeld) < 0;
+}
+
+/** 以服务端页重新起链：旧页全部丢弃（它们要么与新游标重叠，要么在新尾行之下取不到）。 */
+function restartFromPage(pages: UsageLogsPages, incoming: UsageLogsBatchResult): UsageLogsPages {
+  return {
+    ...pages,
+    pages: [restrictPageIdentityMap(incoming)],
+    pageParams: pages.pageParams.slice(0, 1),
+  };
+}
+
+interface MergeLogPagesOptions {
+  /** 首页重取拿到的是服务端真实页；无法可靠续链时可安全地以它重新起链。 */
+  serverPage: boolean;
+}
+
+/**
+ * `mergeNewLogs` 与 `replaceFirstPage` 共用的合并：去重、同 id 终态就地换值、按
+ * `(created_at, id)` 归页、首页溢出裁剪与身份映射收缩。
+ */
+function mergeLogPages(
+  pages: UsageLogsPages | undefined,
+  incoming: UsageLogsBatchResult,
+  options: MergeLogPagesOptions
+): UsageLogsPages | undefined {
+  if (!pages || pages.pages.length === 0) return pages;
+
+  // 已持有的行**也要**接受新版本：结算不改 id，故「同 id 的终态」必须就地换值。
+  const refreshed = refreshHeldRows(pages.pages, incoming.logs);
+  const fresh = unheldRows(pages, incoming.logs);
+  if (fresh.length === 0) {
+    if (refreshed.refreshed === 0) return pages;
+    const nextPages = refreshed.pageList.map((page) =>
+      restrictPageIdentityMap(page, incoming.sourceSessionIdsByIdentity)
+    );
+    return { ...pages, pages: nextPages, pageParams: pages.pageParams };
+  }
+
+  if (options.serverPage && isDisjointNewerBurst(pages, incoming)) {
+    return restartFromPage(pages, incoming);
+  }
+
+  const firstPage = refreshed.pageList[0];
+  const tail = firstPage.logs[firstPage.logs.length - 1];
+  const above: UsageLogRow[] = [];
+  const below: UsageLogRow[] = [];
+  for (const log of fresh) {
+    if (tail === undefined || compareLogsDesc(log, tail) < 0) above.push(log);
+    else below.push(log);
+  }
+
+  let pageList = refreshed.pageList;
+  if (above.length > 0) {
+    const merged = sortLogsDesc([...above, ...firstPage.logs]);
+    const trimmed = trimFrontPage(firstPage, merged);
+    if (trimmed === null) {
+      if (options.serverPage) return restartFromPage(pages, incoming);
+      // 增量没有可信的服务端页可重起：这一轮不裁剪、不动游标与后页（不拼断链），
+      // 下一次首页重取会带着真实尾行把它裁好。
+      pageList = [{ ...firstPage, logs: merged }, ...pageList.slice(1)];
+    } else {
+      // 裁剪丢掉原尾行 ⇒ 后页与新游标重叠，必须原子丢弃（连 pageParams 一起）。
+      pageList = trimmed.droppedTail ? [trimmed.page] : [trimmed.page, ...pageList.slice(1)];
+    }
+  }
+
+  const routed = routeBelowFront(pageList, below);
+  if (refreshed.refreshed === 0 && above.length === 0 && routed.placed === 0) return pages;
+
+  const nextPages = routed.pageList.map((page) =>
+    restrictPageIdentityMap(page, incoming.sourceSessionIdsByIdentity)
+  );
+  return {
+    ...pages,
+    pages: nextPages,
+    pageParams: pages.pageParams.slice(0, nextPages.length),
+  };
+}
+
 /**
  * 把增量拉到的行并入列表。
  *
- * 按 id 去重并**重排为 id 降序**：即使对端忽略了 `asc`（并行开发期可能发生），或返回了
- * 已经持有的行，结果也仍然正确——去重后无新行时返回原引用，避免无谓重渲染。
- *
- * **只把严格新于首页游标的行并入首页**，其余归位到所属页（见 `routeBelowFirstPage`）：
- * 游标因此不会被留在「指向一个已经不在页里的行」的错位状态，翻页也就不会重复取到同一批行。
+ * 按 `(created_at, id)` 去重并重排；同 id 的行就地换值（终态回填）。只把严格新于首页尾行的
+ * 行并入首页，其余归位到所属页：游标因此不会指向一个已经不在页里的行。
  */
 export function mergeNewLogs(
   pages: UsageLogsPages | undefined,
   incoming: UsageLogsBatchResult
 ): UsageLogsPages | undefined {
-  if (!pages || pages.pages.length === 0) return pages;
-
-  // 已持有的行**也要**接受新版本：结算不改 id，故「同 id 的终态」必须就地换值。
-  // 先前这里只用 heldIds 过滤新行，等于把「同 id 的更新」整类丢掉（现场症状的一半）。
-  const refreshed = refreshHeldRows(pages.pages, incoming.logs);
-  const heldIds = collectHeldIds(pages);
-  const fresh = incoming.logs.filter((log) => !heldIds.has(log.id));
-
-  const firstPage = refreshed.pageList[0];
-  const { above, belowOrAt } = splitByFirstPageBoundary(firstPage, fresh);
-
-  let pageList = refreshed.pageList;
-  if (above.length > 0) {
-    pageList = [
-      {
-        ...firstPage,
-        logs: sortByIdDesc([...above, ...firstPage.logs]).slice(0, MAX_FIRST_PAGE_ROWS),
-      },
-      ...refreshed.pageList.slice(1),
-    ];
-  }
-  const routed = routeBelowFirstPage(pageList, belowOrAt);
-  if (refreshed.refreshed === 0 && above.length === 0 && routed.placed === 0) return pages;
-
-  const head = routed.pageList[0];
-  return {
-    ...pages,
-    pages: [
-      {
-        ...head,
-        sourceSessionIdsByIdentity: mergeSessionMaps(
-          head.sourceSessionIdsByIdentity,
-          incoming.sourceSessionIdsByIdentity
-        ),
-      },
-      ...routed.pageList.slice(1),
-    ],
-  };
+  return mergeLogPages(pages, incoming, { serverPage: false });
 }
 
 /**
- * 用重取到的「最新一页」刷新列表：已持有的行**就地换取值**（用于刷新在途行的用量/计费），
- * 尚未持有的行按首页边界归位。
+ * 用重取到的「最新一页」刷新列表：已持有的行就地换取值，尚未持有的行按首页边界归位。
  *
- * 有意**不动首页游标**：整页替换会让游标前移，把「刚被挤出首页、又还没进第二页」的那些行
- * 变成取不到的洞（用户看到的是「列表一直增长、一刷新就少一批」）。就地刷新既保住了刷新取值
- * 这个初衷，也不会挪动分页链。
+ * 与增量入口共用同一套合并；额外的安全路径是「无交集突发」——服务端首页与已加载链之间
+ * 隔着一段未知的行，拼在一起就是一条取不到中间段的断链，故直接以服务端页重新起链。
  */
 export function replaceFirstPage(
   pages: UsageLogsPages | undefined,
   first: UsageLogsBatchResult
 ): UsageLogsPages | undefined {
-  if (!pages || pages.pages.length === 0) return pages;
+  return mergeLogPages(pages, first, { serverPage: true });
+}
 
-  const refreshed = refreshHeldRows(pages.pages, first.logs);
-  const heldIds = collectHeldIds(pages);
-  const fresh = first.logs.filter((log) => !heldIds.has(log.id));
-  const { above, belowOrAt } = splitByFirstPageBoundary(pages.pages[0], fresh);
-
-  let pageList = refreshed.pageList;
-  if (above.length > 0) {
-    pageList = [
-      {
-        ...pageList[0],
-        logs: sortByIdDesc([...above, ...pageList[0].logs]).slice(0, MAX_FIRST_PAGE_ROWS),
-      },
-      ...pageList.slice(1),
-    ];
-  }
-  const routed = routeBelowFirstPage(pageList, belowOrAt);
-  if (refreshed.refreshed === 0 && above.length === 0 && routed.placed === 0) return pages;
-
-  const head = routed.pageList[0];
-  return {
-    ...pages,
-    pages: [
-      {
-        ...head,
-        sourceSessionIdsByIdentity: mergeSessionMaps(
-          head.sourceSessionIdsByIdentity,
-          first.sourceSessionIdsByIdentity
-        ),
-      },
-      ...routed.pageList.slice(1),
-    ],
-  };
+/**
+ * 无限列表的下一页参数。服务端只要本页有行就会给游标（末页也给），所以停止条件必须是
+ * `hasMore === false` OR 游标为空——否则末页会再发一次必然为空的请求。
+ */
+export function nextPageCursor(
+  page: UsageLogsBatchResult
+): { createdAt: string; id: number } | undefined {
+  return page.hasMore && page.nextCursor !== null ? page.nextCursor : undefined;
 }
 
 interface UseLogsRefreshEngineOptions {

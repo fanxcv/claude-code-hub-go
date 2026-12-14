@@ -44,6 +44,7 @@ import {
 import { hasPriorityServiceTierSpecialSetting } from "@/lib/utils/special-settings";
 import type { BillingModelSource } from "@/types/system-config";
 import type { UsageLogRow, UsageLogsBatchResult } from "@/types/usage-logs";
+import { nextPageCursor } from "../_utils/logs-refresh";
 import { ErrorDetailsDialog } from "./error-details-dialog";
 import { ModelDisplayWithRedirect } from "./model-display-with-redirect";
 import { ProtocolConversionDisplay } from "./protocol-conversion-display";
@@ -241,7 +242,7 @@ export function VirtualizedLogsTable({
         }
         return result.data;
       },
-      getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+      getNextPageParam: nextPageCursor,
       initialPageParam: undefined as { createdAt: string; id: number } | undefined,
       staleTime: 30000, // 30 seconds
       refetchOnWindowFocus: false,
