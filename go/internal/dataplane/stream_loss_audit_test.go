@@ -3,6 +3,7 @@ package dataplane
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
@@ -137,6 +138,12 @@ func newStreamLossHandler(t *testing.T) (*Handler, func() int, func() []byte) {
 				}
 				if ctx.Err() != nil {
 					t.Errorf("落库上下文不得沿用已取消的请求上下文：%v", ctx.Err())
+				}
+				// WithoutCancel 只脱取消、不脱截止时间：无 deadline 的写入能无限占住收尾路径。
+				if deadline, ok := ctx.Deadline(); !ok {
+					t.Errorf("落库上下文必须有截止时间")
+				} else if remaining := time.Until(deadline); remaining <= 0 || remaining > 5*time.Second {
+					t.Errorf("落库上下文上界应在 (0, 5s]，实际 %v", remaining)
 				}
 				appends++
 				appended = entries

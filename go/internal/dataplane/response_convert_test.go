@@ -194,6 +194,66 @@ func TestCrossDialectStreamReframesSSE(t *testing.T) {
 	}
 }
 
+// TestGateOffCrossDialectStreamDeliversSSEContentType 钉住「门控关闭时惰性 JSON→SSE 适配的交付头」。
+//
+// 客户端要流、上游 Chat 线却回完整 application/json：forward 的兼容读取器要等首次 Read
+// 才把上游头改成 SSE，而泵在那之前已经 WriteHeader——修复前客户端收到 SSE 正文却拿着
+// application/json 的响应头。此处同时钉住参数保留（charset 不丢）与终态正常完成。
+func TestGateOffCrossDialectStreamDeliversSSEContentType(t *testing.T) {
+	const chatJSONPONGBody = `{"id":"chatcmpl-pong","object":"chat.completion","created":1730000000,` +
+		`"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"PONG"},` +
+		`"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":7,"total_tokens":19}}`
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, chatJSONPONGBody)
+	}))
+	defer upstream.Close()
+
+	handler := newConversionHandler(t, upstream.URL, convert.ProviderOpenAICompatible, true).(*Handler)
+	handler.options.Base.Settings = streamGateOffSettings{}
+	settler := &fakeSettler{}
+	handler.options.Settlers = func(*RequestState) Settler { return settler }
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"gpt-5.6","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"x"}]}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Api-Key", "fake-client-key")
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("状态码应为 200，收到 %d（%s）", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Result().Header.Get("Content-Type"); got != "text/event-stream; charset=utf-8" {
+		t.Fatalf("正文是 SSE，交付头也必须是 SSE（参数保留），收到 %q", got)
+	}
+	body := recorder.Body.String()
+	if !strings.Contains(body, "PONG") {
+		t.Fatalf("客户端没收到 PONG：%s", body)
+	}
+	if !strings.Contains(body, "event: message_stop") {
+		t.Fatalf("客户端没收到 Anthropic 终止事件：%s", body)
+	}
+	settler.mu.Lock()
+	outcomes := append([]forward.StreamOutcome(nil), settler.stream...)
+	settler.mu.Unlock()
+	if len(outcomes) != 1 {
+		t.Fatalf("终态应结算一次，实际 %d 次", len(outcomes))
+	}
+	if outcomes[0].Kind != forward.TerminalCompleted {
+		t.Fatalf("终态应为正常完成，实际 %q（%v）", outcomes[0].Kind, outcomes[0].Err)
+	}
+}
+
+// streamGateOffSettings 是「门控关闭 + 上游错误透传」的设置桩：
+// 惰性 JSON→SSE 适配只在门控不预读时才暴露「头已发出」的时序。
+type streamGateOffSettings struct{}
+
+func (streamGateOffSettings) FindSystemSettings(context.Context) (*store.SystemSettings, error) {
+	return &store.SystemSettings{PassThroughUpstreamErrorMessage: true, StreamGateMode: "off"}, nil
+}
+
 // TestSameDialectResponseStaysByteIdentical 钉住「同方言零改动」：
 // 计划未施加转换时绝不建立转换器，正文与头部逐字节保持上游原样（native 直通是既有行为）。
 func TestSameDialectResponseStaysByteIdentical(t *testing.T) {

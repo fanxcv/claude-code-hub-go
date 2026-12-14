@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +30,12 @@ const pumpChunkBytes = forward.DefaultPumpChunkBytes
 // 而排空窗口之外的等待并不提高终态存活率（关依赖仍在窗口之后）。
 // 超过上限的部分交给 settlementTracker：退出序列在关依赖之前会再等一次（有界）。
 const settleBarrierTimeout = 5 * time.Second
+
+// streamLossAuditTimeout 是流式损失审计写入的上限。
+//
+// WithoutCancel 只脱开取消、不脱开截止时间：请求没有 deadline 时，一次卡在连接池/DB 上的
+// UPDATE 会无限占住泵的收尾路径（handler 返回被拖住）。有界是必须的。
+const streamLossAuditTimeout = time.Second
 
 // pumpStream 把已提交的流交付给客户端。
 func (h *Handler) pumpStream(
@@ -58,6 +65,18 @@ func (h *Handler) pumpStream(
 			h.recordStreamConversionLoss(request.Context(), state, result.Plan.Conversion, converter)
 		}()
 	}
+	// 惰性适配（forward 的 chatJSONStream）要到首次 Read 才把上游 JSON 头改成 SSE，而本函数
+	// 先 WriteHeader：头一旦发出就改不回来。故成功建出转换器时，提交前按需换一份**本地**头
+	// （原图不动，适配器仍按上游原值分档），媒体类型参数原样保留。
+	deliveredHeaders := result.Headers
+	if converter != nil && !hasStreamContentType(deliveredHeaders) {
+		cloned := deliveredHeaders.Clone()
+		if cloned == nil {
+			cloned = http.Header{}
+		}
+		cloned.Set("Content-Type", sseContentType(deliveredHeaders.Get("Content-Type")))
+		deliveredHeaders = cloned
+	}
 	// 回放 owner：建 spool 必须在**第一字节写回客户端之前**，否则首帧之后的字节会永远
 	// 不在缓存里（重放命中时客户端就看到截断的流）。建不成（并发上限/不匹配/开关关）
 	// 由 startStream 自己释放 owner 租约，本层不再重试。
@@ -66,7 +85,8 @@ func (h *Handler) pumpStream(
 		replayOwner = state.replay
 	}
 	if replayOwner != nil {
-		replayOwner.startStream(request.Context(), result.StatusCode, result.Headers)
+		// 交付头与客户端实际收到的一致（否则回放会按上游的 JSON 头判成不可缓存）。
+		replayOwner.startStream(request.Context(), result.StatusCode, deliveredHeaders)
 	}
 	// 不登记、不等，进程一旦在扇出完成前退出（滚动重启正是断线风暴的窗口），
 	// 未发出的终态 UPDATE 就随进程消失，账本行永久留在 status_code IS NULL。
@@ -91,7 +111,7 @@ func (h *Handler) pumpStream(
 		}
 	}()
 
-	copyUpstreamHeaders(writer.Header(), result.Headers)
+	copyUpstreamHeaders(writer.Header(), deliveredHeaders)
 	// 流式响应长度未知：必须抹掉上游可能带来的长度（门控前缀会改变实际字节数）。
 	writer.Header().Del("Content-Length")
 
@@ -207,9 +227,31 @@ func (h *Handler) recordStreamConversionLoss(
 	if pipe == nil {
 		return
 	}
-	if loss := pipe.Loss(); loss != nil {
-		h.recordResponseConversionLoss(context.WithoutCancel(ctx), state, plan, loss)
+	loss := pipe.Loss()
+	if loss == nil {
+		return
 	}
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), streamLossAuditTimeout)
+	defer cancel()
+	h.recordResponseConversionLoss(auditCtx, state, plan, loss)
+}
+
+// hasStreamContentType 判定交付头是否已是流形态：SSE 与 NDJSON 都不再改写。
+func hasStreamContentType(headers http.Header) bool {
+	if headers == nil {
+		return false
+	}
+	contentType := strings.ToLower(headers.Get("Content-Type"))
+	return strings.Contains(contentType, "text/event-stream") ||
+		strings.Contains(contentType, "application/x-ndjson")
+}
+
+// sseContentType 只换媒体类型，保留原 Content-Type 的参数（如 charset）。
+func sseContentType(current string) string {
+	if idx := strings.IndexByte(current, ';'); idx >= 0 {
+		return "text/event-stream" + current[idx:]
+	}
+	return "text/event-stream"
 }
 
 // settlementRowID 给出本次请求的日志行标识（异步终态写的等待键）。
