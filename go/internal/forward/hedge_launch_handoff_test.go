@@ -14,22 +14,21 @@ import (
 //
 // 起因（reviewer F3）：启动窗口覆盖「选路 + 启动 attempt」两步，而 attempt 的协程可能在
 // 窗口内就跑完 BuildPlan 并因状态型字段被跳过、回到 launchAlternative 申请启动下一个候选。
-// 那次申请撞上 launching 被丢掉后，active 可能已归零、noMoreProviders 又是假，于是既没有
+// 那次申请撞上 launching 被丢掉后，active 可能已归零，于是既没有
 // 在途 attempt 也没有启动者——整局再没人推进，请求只能等 context 取消。
 
 // newLaunchWindowRace 造一个只关心启动窗口的竞速实例：已有一个在途候选（id=1），
 // 并发上限 1，于是被选中的新候选一律在饱和检查处被挡下，不会真的拨号。
 func newLaunchWindowRace(selectFn func(context.Context, []int64) (*Candidate, error)) *hedgeRace {
 	return &hedgeRace{
-		ctx:         context.Background(),
-		deps:        Deps{Select: selectFn, Limits: Limits{RetryDelay: time.Millisecond}},
-		cfg:         HedgeOptions{MaxInFlight: 1, Now: time.Now, After: hedgeTimerAfter},
-		now:         time.Now,
-		launchedSet: map[int64]struct{}{1: {}},
-		launched:    []int64{1},
-		active:      1,
-		attempts:    map[int]*hedgeAttempt{},
-		resultCh:    make(chan hedgeResult, 1),
+		ctx:      context.Background(),
+		deps:     Deps{Select: selectFn, Limits: Limits{RetryDelay: time.Millisecond}},
+		cfg:      HedgeOptions{MaxInFlight: 1, Now: time.Now, After: hedgeTimerAfter},
+		now:      time.Now,
+		launched: []int64{1},
+		active:   1,
+		attempts: map[int]*hedgeAttempt{},
+		resultCh: make(chan hedgeResult, 1),
 	}
 }
 
@@ -48,7 +47,7 @@ func TestHedgeLaunchRequestDuringOpenWindowIsHandedOff(t *testing.T) {
 		selectCalls++
 		if selectCalls == 1 {
 			// 本协程正占着窗口：模拟另一个推进者（跳过的 attempt 或首字节阈值到期）来申请启动。
-			race.launchAlternative(nil)
+			race.launchAlternative()
 			race.mu.Lock()
 			pendingSeen = race.launchPending
 			race.mu.Unlock()
@@ -57,7 +56,7 @@ func TestHedgeLaunchRequestDuringOpenWindowIsHandedOff(t *testing.T) {
 		return nil, nil
 	})
 
-	race.launchAlternative(nil)
+	race.launchAlternative()
 
 	if !pendingSeen {
 		t.Fatal("窗口占用期间的启动申请被丢弃了：它必须挂起，交给窗口持有者补跑")

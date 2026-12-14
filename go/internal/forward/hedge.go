@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -185,22 +186,18 @@ type hedgeRace struct {
 	headersTimeout time.Duration
 
 	mu              sync.Mutex
-	launched        []int64            // 按启动顺序记录供应商 id
-	launchedSet     map[int64]struct{} // 已启动供应商（去重与排除）
-	failed          []int64            // 已判失败的供应商（Select 排除）
+	launched        []int64 // 按启动顺序记录供应商 id
 	attempts        map[int]*hedgeAttempt
 	active          int
 	winnerCommitted bool
 	settled         bool
-	noMoreProviders bool
 	lastFailure     *Failure
 	// statefulRejection 是本次竞速遇到的「候选无法承载状态型字段」拒绝（取首次）。
 	// 它不落成 lastFailure：跳过候选不是上游故障，只有池子耗尽时它才变成客户端的 400。
 	statefulRejection *StatefulConversionError
 	launching         bool
 	// launchPending 记「启动窗口被占用期间收到过一次启动申请」。窗口持有者退出时必须补跑它，
-	// 否则那次申请就凭空消失：active 可能已归零、noMoreProviders 又是假，整局再没人推进
-	// （见 launchAlternative）。
+	// 否则最后一路失败时可能既没有在途请求，也没人再推进选路。
 	launchPending bool
 	outcomes      []AttemptOutcome
 	resultCh      chan hedgeResult
@@ -273,7 +270,6 @@ func ForwardStreamHedge(
 		drainTimeout:   drainTimeout,
 		maxDrainBytes:  maxDrainBytes,
 		headersTimeout: dialHeadersTimeout,
-		launchedSet:    make(map[int64]struct{}),
 		attempts:       make(map[int]*hedgeAttempt),
 		resultCh:       make(chan hedgeResult, 1),
 		shared:         NewPlanShared(),
@@ -353,7 +349,7 @@ func (r *hedgeRace) launchAttempt(c *Candidate, maxInFlight int) {
 		r.mu.Unlock()
 		return
 	}
-	if len(r.launchedSet) > 0 && r.active >= maxInFlight {
+	if r.active >= maxInFlight {
 		// 饱和**不写链**：Node 把它记为 routing-trace 事件（`type: "hedge_slot_saturated"`），
 		// provider_chain 里没有这个词；而链上任何未知 reason 都会被公开状态分类器判成
 		// **失败**（ClassifyRequestOutcomeSignal 的兜底分支只要求 reason 非空），
@@ -361,7 +357,7 @@ func (r *hedgeRace) launchAttempt(c *Candidate, maxInFlight int) {
 		// 故用 debug 日志保留可观测性，同时保持链词表与 Node 逐词一致（见 chainreason.go）。
 		providerID := c.Provider.ID
 		providerName := c.Provider.Name
-		active := len(r.launchedSet)
+		active := r.active
 		at := r.now()
 		r.mu.Unlock()
 		r.deps.logger().Debug("forward.hedge.slot_saturated", map[string]any{
@@ -379,7 +375,7 @@ func (r *hedgeRace) launchAttempt(c *Candidate, maxInFlight int) {
 		return
 	}
 	seq := len(r.launched) + 1
-	if len(r.launchedSet) > 0 {
+	if len(r.launched) > 0 {
 		// hedge_launched 是「备选已启动」的信息性记录：此刻该 attempt 的 plan **尚未编译**
 		// （plan 在 runAttempt 里成形），故没有重定向快照可写；Node 侧此处也只传
 		// circuitState，不传 modelRedirect/statusCode。两项都留空。
@@ -391,7 +387,6 @@ func (r *hedgeRace) launchAttempt(c *Candidate, maxInFlight int) {
 		})
 	}
 	r.launched = append(r.launched, c.Provider.ID)
-	r.launchedSet[c.Provider.ID] = struct{}{}
 	r.active++
 	r.mu.Unlock()
 
@@ -779,10 +774,9 @@ func (r *hedgeRace) triggerThreshold(providerID int64, providerName string, maxI
 		r.mu.Unlock()
 		return
 	}
-	excluded := r.excludedLocked()
 	saturated := r.active >= maxInFlight
 	// active 必须在**锁内**取：解锁后再读 r.active 会与别的 attempt 协程的
-	// decrementLocked（`r.active--`）构成数据竞争——`-race` 实测报 DATA RACE
+	// 名额释放（`r.active--`）构成数据竞争——`-race` 实测报 DATA RACE
 	// （写 hedge.go 的 `r.active--`、读本函数的日志行），且写侧持锁、读侧未持。
 	active := r.active
 	r.mu.Unlock()
@@ -798,55 +792,31 @@ func (r *hedgeRace) triggerThreshold(providerID int64, providerName string, maxI
 		})
 		return
 	}
-	r.launchAlternative(excluded)
+	r.launchAlternative()
 }
 
-// excludedLocked 返回当前排除列表（已启动 + 已失败）；必须持有 mu。
-func (r *hedgeRace) excludedLocked() []int64 {
-	excluded := make([]int64, 0, len(r.launchedSet)+len(r.failed))
-	excluded = append(excluded, r.launched...)
-	excluded = append(excluded, r.failed...)
-	return excluded
-}
-
-// launchAlternative 从候选里选下一个供应商启动（同一时刻只有一个启动协程）。
-// excluded 为 nil 时现场从 launched+failed 组装排除列表。
-//
-// 循环而非单趟：launchAlternativeOnce 返回真表示「它占着窗口时有人申请过启动，而那次申请
-// 被挂起」，此时必须由本循环补跑。为什么不能把那次申请直接丢掉：申请来自「某个 attempt
-// 的 BuildPlan 因状态型字段被拒 —— skipUnservableStateful」或「首字节阈值到期」，两者都是
-// 推进竞速的唯一动力；丢掉它后 active 可能已经归零、noMoreProviders 却仍是假，于是既没有
-// 在途 attempt 也没有启动者，请求只能等 context 取消（竞速悬挂）。
-//
-// 补跑的次数有界：每次补跑必须先有人重新申请，而申请者（跳过/阈值）的数量受候选集与
-// 在途 attempt 数约束；且窗口内的申请只记一个标志位（多次并发申请合并成一次补跑）。
-func (r *hedgeRace) launchAlternative(excluded []int64) {
-	for {
-		if !r.launchAlternativeOnce(excluded) {
-			return
-		}
-		// 补跑时排除列表重新取：这一趟可能已经启动/失败了候选。
-		excluded = nil
+// 同一时刻只有一个启动者。选路期间到达的失败或阈值信号合并为一次补选，重新取排除集。
+func (r *hedgeRace) launchAlternative() {
+	for r.launchAlternativeOnce() {
 	}
 }
 
-// launchAlternativeOnce 开一次启动窗口；返回真表示窗口内有被挂起的启动申请，调用方须补跑。
-func (r *hedgeRace) launchAlternativeOnce(excluded []int64) (relaunch bool) {
+func (r *hedgeRace) launchAlternativeOnce() (relaunch bool) {
 	r.mu.Lock()
-	if r.winnerCommitted || r.settled || r.noMoreProviders {
+	if r.winnerCommitted || r.settled {
 		r.mu.Unlock()
 		return false
 	}
 	if r.launching {
-		// 另一个启动者正占着窗口：把申请挂到它身上（见 launchAlternative），不静默丢弃。
 		r.launchPending = true
 		r.mu.Unlock()
 		return false
 	}
 	r.launching = true
-	if excluded == nil {
-		excluded = r.excludedLocked()
-	}
+	// 首字节阈值触发的是预选。即便查询期间最后一路失败，也不能用旧的空结果
+	// 结束请求，须让失败信号重新检查已恢复的高优先级渠道。
+	hadActive := r.active > 0
+	excluded := r.launchedSnapshotLocked()
 	r.mu.Unlock()
 
 	defer func() {
@@ -857,48 +827,28 @@ func (r *hedgeRace) launchAlternativeOnce(excluded []int64) (relaunch bool) {
 		r.mu.Unlock()
 	}()
 
+	var next *Candidate
+	var err error
+	if r.deps.Select != nil {
+		next, err = r.deps.Select(r.ctx, excluded)
+	}
+	if err == nil && next != nil && slices.Contains(excluded, next.Provider.ID) {
+		err = fmt.Errorf("forward: 选路返回已尝试的供应商 %d", next.Provider.ID)
+	}
+	if err != nil || next == nil {
+		if !hadActive {
+			r.finishExhausted(err)
+		} else if err != nil {
+			r.deps.logger().Warn("forward.hedge.alternative_selection_failed", map[string]any{"error": err.Error()})
+		}
+		return
+	}
 	maxInFlight := r.cfg.MaxInFlight
 	if maxInFlight <= 0 {
 		maxInFlight = DefaultHedgeMaxInFlight
 	}
-
-	for {
-		r.mu.Lock()
-		if r.winnerCommitted || r.settled {
-			r.mu.Unlock()
-			return
-		}
-		r.mu.Unlock()
-
-		next, err := r.deps.Select(r.ctx, excluded)
-		if err != nil {
-			r.failSelection(err)
-			return
-		}
-		if next == nil {
-			r.mu.Lock()
-			r.noMoreProviders = true
-			r.mu.Unlock()
-			r.finishIfExhausted()
-			return
-		}
-
-		r.mu.Lock()
-		if r.winnerCommitted || r.settled {
-			r.mu.Unlock()
-			return
-		}
-		if _, already := r.launchedSet[next.Provider.ID]; already {
-			// 防御：Select 未遵守排除列表则跳过该候选并继续选。
-			excluded = append(excluded, next.Provider.ID)
-			r.mu.Unlock()
-			continue
-		}
-		r.mu.Unlock()
-
-		r.launchAttempt(next, maxInFlight)
-		return
-	}
+	r.launchAttempt(next, maxInFlight)
+	return
 }
 
 // skipUnservableStateful 处理「该候选无法承载状态型字段」：不留**失败**留痕、不计供应商健康度，
@@ -924,7 +874,6 @@ func (r *hedgeRace) skipUnservableStateful(attempt *hedgeAttempt, rejection *Sta
 	if r.statefulRejection == nil {
 		r.statefulRejection = rejection
 	}
-	r.failed = append(r.failed, attempt.provider.ID)
 	attempt.outcomeRecorded = true
 	r.active--
 	r.mu.Unlock()
@@ -937,23 +886,7 @@ func (r *hedgeRace) skipUnservableStateful(attempt *hedgeAttempt, rejection *Sta
 		"race":          true,
 	})
 
-	r.launchAlternative(nil)
-}
-
-// failSelection 记录选路失败并把整局判定为耗尽。
-func (r *hedgeRace) failSelection(err error) {
-	r.mu.Lock()
-	r.noMoreProviders = true
-	if r.lastFailure == nil {
-		r.lastFailure = &Failure{
-			Category: CategorySystemError,
-			Message:  err.Error(),
-			Internal: true,
-			Err:      err,
-		}
-	}
-	r.mu.Unlock()
-	r.finishIfExhausted()
+	r.launchAlternative()
 }
 
 // reportContent 报告潜在胜者并做胜者仲裁。
@@ -1256,10 +1189,6 @@ func (r *hedgeRace) finishAttemptFailed(attempt *hedgeAttempt, failure *Failure)
 				r.deps.RecordFailure(r.ctx, failure)
 			}
 		}
-		// 判慢必须进 failed：excludedLocked 据此把该家排出重选，否则竞速路径会再次选中它，
-		// 「立即换家」就只对串行路径生效（两条路径行为分叉）。计熔断那一支由
-		// CountsTowardCircuit()==false 自然跳过（慢不是错）。
-		r.failed = append(r.failed, attempt.provider.ID)
 	}
 	// 本次尝试的结局在此落定，必须标记：否则日后胜者裁决时 markLoserOutcomeLocked 仍会
 	// 把它当成**在途**输家，再落一条 hedge_loser_billed / hedge_loser_cancelled。
@@ -1271,25 +1200,24 @@ func (r *hedgeRace) finishAttemptFailed(attempt *hedgeAttempt, failure *Failure)
 	r.active--
 	r.mu.Unlock()
 
-	r.launchAlternative(nil)
+	r.launchAlternative()
 }
 
-// decrement 归零一条活跃 attempt；耗尽时终局。
+// 已裁决的胜者或输家只释放名额，不再推进选路。
 func (r *hedgeRace) decrement() {
 	r.mu.Lock()
-	r.decrementLocked()
+	r.active--
 	r.mu.Unlock()
 }
 
-func (r *hedgeRace) decrementLocked() {
-	r.active--
-	r.maybeFinishLocked()
-}
-
-// maybeFinishLocked 在无候选且无在途时终局；必须持有 mu。调用方不释放 mu。
-func (r *hedgeRace) maybeFinishLocked() {
-	if r.settled || r.winnerCommitted || r.active > 0 || !r.noMoreProviders {
+func (r *hedgeRace) finishExhausted(selectErr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.settled || r.winnerCommitted || r.active > 0 {
 		return
+	}
+	if selectErr != nil && r.lastFailure == nil {
+		r.lastFailure = &Failure{Category: CategorySystemError, Message: selectErr.Error(), Internal: true, Err: selectErr}
 	}
 	r.settled = true
 	var err error
@@ -1332,13 +1260,6 @@ func (r *hedgeRace) exhaustedResultLocked() *StreamResult {
 			EndedAt:                 r.now(),
 		},
 	}
-}
-
-// finishIfExhausted 无 mu 版本：拿锁后检查耗尽。
-func (r *hedgeRace) finishIfExhausted() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.maybeFinishLocked()
 }
 
 // appendOutcome 追加一条留痕。

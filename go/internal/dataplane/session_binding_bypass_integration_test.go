@@ -178,6 +178,7 @@ func TestSessionBindingFollowsWinnerAfterProviderErrorCooldownAcrossLayers(t *te
 
 	bound := crossLayerProvider(boundID)
 	backup := crossLayerProvider(backupID)
+	*backup.Priority = 10
 	selector := route.NewSelector(route.Options{
 		Source: crossLayerSource{
 			providers: []route.Provider{bound, backup},
@@ -245,5 +246,12 @@ func TestSessionBindingFollowsWinnerAfterProviderErrorCooldownAcrossLayers(t *te
 	}
 	if recovered.Method != route.MethodSessionReuse {
 		t.Errorf("冷却到期后应走会话复用，实际 %q", recovered.Method)
+	}
+
+	// 新请求先复用末档；它失败后只排除本次已试的渠道，原首选已恢复，应从头选回。
+	request.ExcludeIDs = []int64{backupID}
+	retry, err := selector.SelectFailover(ctx, request)
+	if err != nil || retry.Provider == nil || retry.Provider.ID != boundID {
+		t.Fatalf("末档失败应选回已恢复的首档，实际 %+v / %v", retry.Provider, err)
 	}
 }

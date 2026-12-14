@@ -22,7 +22,7 @@ func TestHedgeClientAbortKeepsAttemptOutcomes(t *testing.T) {
 	failing := fakeServer(t, http.StatusInternalServerError, `{"error":{"message":"boom"}}`)
 
 	harness := newHedgeHarness(t)
-	// 第一家在途失败后，拉备选的 Select 停在这里：竞速既不耗尽（noMoreProviders 未置位）
+	// 第一家在途失败后，拉备选的 Select 停在这里：竞速既不耗尽（选路未返回）
 	// 也不胜出，故 ctx 取消时 resultCh 必为空——中断分支一定被走到，且此时第一家已留痕
 	// （runAttempt 先落结局、后拉备选，见 finishAttemptFailed 末尾的 launchAlternative）。
 	selection := make(chan struct{})
