@@ -559,6 +559,11 @@ func (e *chatStreamEncoder) Push(chunk Chunk) [][]byte {
 	var out [][]byte
 	switch chunk.Kind {
 	case ChunkStart:
+		// Anthropic 上游把输入与缓存读取放在 message_start（ChunkStart.Usage）：
+		// 不在这里合并，本线终态只剩输出量，跨线后客户端看到 0。
+		if chunk.Usage != nil {
+			e.usage = mergeUsage(e.usage, chunk.Usage)
+		}
 		out = append(out, e.ensureStart()...)
 
 	case ChunkBlockStart:

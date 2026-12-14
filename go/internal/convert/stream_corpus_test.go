@@ -2,6 +2,7 @@ package convert
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -16,6 +17,22 @@ var syntheticIDPattern = regexp.MustCompile(`(msg_cch_|resp_cch_|chatcmpl-cch-)[
 
 func normalizeSyntheticIDs(text string) string {
 	return syntheticIDPattern.ReplaceAllString(text, "${1}<generated>")
+}
+
+// corpusUsageCorrections 是语料里仅有的两处过时期望：Node 时代 chat / responses 编码器
+// 不合并起始帧 usage，语料把输入量固化为 0。语料已冻结、**不可手改**（见 corpus/README.md），
+// 故在这里做精确、定点的期望修正（见 TestCrossLineStreamAnthropicStartUsageReachesForeignClients）。
+//
+// 旧值必须仍然存在：语料若被重新生成，本表就不再适用，测试应转红而不是静默覆盖。
+var corpusUsageCorrections = map[string]struct{ old, want string }{
+	"stream.anthropic-messages.text-turn.to.openai-chat": {
+		old:  `"prompt_tokens":0,"completion_tokens":7,"total_tokens":7`,
+		want: `"prompt_tokens":5,"completion_tokens":7,"total_tokens":12`,
+	},
+	"stream.anthropic-messages.text-turn.to.openai-responses": {
+		old:  `"input_tokens":0,"output_tokens":7,"total_tokens":7`,
+		want: `"input_tokens":5,"output_tokens":7,"total_tokens":12`,
+	},
 }
 
 func TestCorpusStreams(t *testing.T) {
@@ -65,8 +82,15 @@ func TestCorpusStreams(t *testing.T) {
 			if testCase.Expected == nil {
 				t.Fatalf("用例缺少 expected")
 			}
-			if got != *testCase.Expected {
-				t.Fatal(byteDiff(got, *testCase.Expected))
+			want := *testCase.Expected
+			if correction, ok := corpusUsageCorrections[testCase.ID]; ok {
+				if strings.Count(want, correction.old) != 1 {
+					t.Fatalf("语料 %s 的旧期望已变（应恰有一处 %q），请复核修正表", testCase.ID, correction.old)
+				}
+				want = strings.Replace(want, correction.old, correction.want, 1)
+			}
+			if got != want {
+				t.Fatal(byteDiff(got, want))
 			}
 		})
 		converted++

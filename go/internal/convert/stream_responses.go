@@ -1135,6 +1135,9 @@ func (e *responsesStreamEncoder) Push(chunk Chunk) [][]byte {
 	}
 	switch chunk.Kind {
 	case ChunkStart:
+		// 与 ChunkDelta 同一合并口径：Anthropic 上游的输入与缓存读取只出现在起始帧，
+		// 漏掉它，本线终态 usage 的 input 就只剩 0。
+		e.usage = mergeUsage(e.usage, chunk.Usage)
 		e.ensureCreated(&out)
 	case ChunkBlockStart:
 		e.openBlock(&out, chunk)

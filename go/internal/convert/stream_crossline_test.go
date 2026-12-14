@@ -742,16 +742,6 @@ func TestCrossLineStreamSceneMatrix(t *testing.T) {
 				if outputTokens != streamSceneOutput {
 					t.Fatalf("输出 token 不符：%v（期望 %d）", outputTokens, streamSceneOutput)
 				}
-				if pair.upstream == ProtocolAnthropicMessages {
-					// 已知缺陷（语料已钉住，见 assertAnthropicStartUsageDroppedOnForeignClients）：
-					// Anthropic 上游把输入与缓存读放在 message_start，而 chat/responses 编码器
-					// 只在终态合并 usage，忽略 ChunkStart.Usage，客户端因此看到 0。此处如实记录。
-					if inputTokens != 0 || cachedTokens != 0 {
-						t.Fatalf("Anthropic 上游的起始帧 usage 归一行为已变（总输入=%v 缓存读=%v）；"+
-							"若这是修复所致，请同步更新 assertAnthropicStartUsageDroppedOnForeignClients 与语料说明", inputTokens, cachedTokens)
-					}
-					return
-				}
 				if inputTokens != streamSceneTotal || cachedTokens != streamSceneCached {
 					t.Fatalf("usage 归一后不符：总输入=%v（期望 %d）缓存读=%v（期望 %d）",
 						inputTokens, streamSceneTotal, cachedTokens, streamSceneCached)
@@ -899,48 +889,29 @@ func truncateUpstreamTerminal(upstream WireProtocol, input string) string {
 }
 
 // ---------------------------------------------------------------------------
-// 已存在的缺陷：钉住事实，避免静默漂移
+// 起始帧 usage 的跨线回归
 // ---------------------------------------------------------------------------
 
-// TestCrossLineStreamAnthropicStartUsageIsDroppedOnForeignClients 钉住一条**已存在的缺陷**——
-// 记录事实，不是认可该行为。
+// TestCrossLineStreamAnthropicStartUsageReachesForeignClients 钉住 Anthropic 起始帧 usage 的跨线传递。
 //
 // 事实：Anthropic 上游把「输入 token 与缓存读取」放在 message_start（枢纽里是 ChunkStart.Usage），
-// 而 openai-chat / openai-responses 两个客户端编码器**只在终态块合并 usage**（ChunkDelta），
-// ChunkStart 携带的 usage 被直接丢弃 → 跨线之后客户端看到 prompt_tokens / input_tokens = 0。
-// 对照：Anthropic 客户端（编码器在 ChunkStart 分支里合并 usage）能拿到 120 / 1000。
+// 尾帧 message_delta 只带输出量。chat / responses 两个客户端编码器必须同样在 ChunkStart 合并，
+// 否则跨线之后客户端看到 prompt_tokens / input_tokens = 0。
 //
-// 为什么不顺手修：语料 streams.json 的 `stream.anthropic-messages.text-turn.to.openai-chat` 与
-// `...to.openai-responses` 已把 `prompt_tokens: 0` / `input_tokens: 0` 固化为金标，而语料是
-// Node 退役前冻结、**不可手工编辑**（见 corpus/README.md）。即 Node 实现同病：修它等于有意
-// 偏离语料，属需要决策的语义变更，不在本 worktree 的行为边界内。
-//
-// 本测试的价值：① 让缺陷可见且带上下文；② 一旦有人修复，这里立即转红，强制同步语料说明与决策。
-func TestCrossLineStreamAnthropicStartUsageIsDroppedOnForeignClients(t *testing.T) {
+// 回归：120 新鲜输入 + 1000 缓存读取 → 两个客户端都应看到总输入 1120（含缓存 1000）、输出 42，
+// total = 1162；首尾两帧都带 usage 也不得重复累加。
+func TestCrossLineStreamAnthropicStartUsageReachesForeignClients(t *testing.T) {
 	scene := streamScene{name: "text+tool", text: true, tool: true}
 	input := anthropicSceneStream(scene)
 
-	// 对照：Anthropic 编码器在 ChunkStart 分支里合并 usage，故从 chat 上游转过去不减损。
-	t.Run("anthropic客户端保留usage", func(t *testing.T) {
-		out := runCrossScene(t, ProtocolOpenAIChat, ProtocolAnthropicMessages, chatSceneStream(scene), 0, true)
-		frames := parseOutFrames(t, out)
-		total, cached, output := assertUsageSane(t, ProtocolAnthropicMessages, frames)
-		if total != streamSceneTotal || cached != streamSceneCached || output != streamSceneOutput {
-			t.Fatalf("anthropic 客户端 usage 不符：总输入=%v 缓存读=%v 输出=%v", total, cached, output)
-		}
-	})
-
-	// 缺陷复现：同一条 Anthropic 上游，换成 chat / responses 客户端，输入与缓存读整段归零。
 	for _, client := range []WireProtocol{ProtocolOpenAIChat, ProtocolOpenAIResponses} {
-		t.Run("缺陷复现_"+string(client), func(t *testing.T) {
+		t.Run(string(client), func(t *testing.T) {
 			out := runCrossScene(t, ProtocolAnthropicMessages, client, input, 0, true)
 			frames := parseOutFrames(t, out)
 			total, cached, output := assertUsageSane(t, client, frames)
-			if total != 0 || cached != 0 {
-				t.Fatalf("缺陷已消失（总输入=%v 缓存读=%v）：请同步更新语料说明与本次决策，勿只改断言", total, cached)
-			}
-			if output != streamSceneOutput {
-				t.Fatalf("输出 token 应被保留：%v", output)
+			if total != streamSceneTotal || cached != streamSceneCached || output != streamSceneOutput {
+				t.Fatalf("Anthropic 起始帧 usage 未完整传递：总输入=%v 缓存读=%v 输出=%v（期望 %d/%d/%d）",
+					total, cached, output, streamSceneTotal, streamSceneCached, streamSceneOutput)
 			}
 		})
 	}

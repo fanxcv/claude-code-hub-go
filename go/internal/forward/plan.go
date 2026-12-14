@@ -435,7 +435,7 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 	// **重新序列化**正文时才需先落地——那两个步骤会按自己的转义形态重写 model 值（见 body_parts.go）。
 	pendingModel := redirect != nil && plan.Conversion == nil && body != nil
 	if pendingModel && (overridesMayRewriteBody(in.Overrides, provider, plan.Protocol) ||
-		chatUsageOptionApplies(provider.Type, in.Client.Path)) {
+		chatUsageOptionApplies(provider.Type, pathname)) {
 		rewritten, err := rewriteModelField(body, redirect.Target)
 		if err != nil {
 			return nil, err
@@ -466,8 +466,9 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 	}
 	// include_usage 补齐：Node 把它放在供应商覆写与 final-phase 过滤器之后（forwarder.ts:3743），
 	// 是 chat 线出站正文的一处改写（见 openai_chat_usage_options.go；其后还有空参数归一）。
+	// 判据用**最终出站路径**：native 路即客户端路径，跨协议转换到 chat 时是解析后的目标路径。
 	if body != nil {
-		completed, _ := applyOpenAIChatStreamUsageOption(body, provider.Type, in.Client.Path)
+		completed, _ := applyOpenAIChatStreamUsageOption(body, provider.Type, pathname)
 		body = completed
 	}
 	// 空参数归一：native 路（无转换）时，把该线正文里 tool 调用的空参数 `"arguments":""` 改成规范

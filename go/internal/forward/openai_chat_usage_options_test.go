@@ -170,6 +170,88 @@ func TestBuildPlanLeavesClaudeBodyUntouchedByUsageOption(t *testing.T) {
 	}
 }
 
+// TestBuildPlanAddsIncludeUsageForConvertedChatTarget 钉住跨协议转换到 OpenAI 兼容 chat 时
+// 按**最终出站路径**补 include_usage：Anthropic / Responses 客户端的入站路径都不是 chat，
+// 但转换后的出站正文是 chat 形态，不补就拿不到上游口径用量。
+func TestBuildPlanAddsIncludeUsageForConvertedChatTarget(t *testing.T) {
+	const claudeBody = `{"model":"claude-sonnet-4-5-20250929","max_tokens":1024,"stream":true,"messages":[{"role":"user","content":"ping"}]}`
+	const responsesBody = `{"model":"claude-sonnet-4-5-20250929","max_output_tokens":1024,"stream":true,"input":"ping"}`
+
+	cases := []struct {
+		name   string
+		client ClientRequest
+	}{
+		{"claude→chat", newClaudeRequest(claudeBody)},
+		{"responses→chat", responsesClient(responsesBody)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := openAICompatibleProvider("https://upstream.example.com")
+			plan, err := BuildPlan(PlanInput{
+				Client:            tc.client,
+				Target:            Target{Provider: provider},
+				ConversionEnabled: true,
+			})
+			if err != nil {
+				t.Fatalf("BuildPlan 失败: %v", err)
+			}
+			if plan.Conversion == nil || plan.Conversion.TargetProtocol != convert.ProtocolOpenAIChat {
+				t.Fatalf("前置不成立：本用例需转换到 chat，实际 %+v", plan.Conversion)
+			}
+			if plan.Protocol != convert.ProtocolOpenAIChat {
+				t.Fatalf("出站协议线 = %q", plan.Protocol)
+			}
+			options, ok := decodeUsageBody(t, plan.Body)["stream_options"].(map[string]any)
+			if !ok {
+				t.Fatalf("计划正文缺 stream_options: %s", plan.Body)
+			}
+			if options["include_usage"] != true {
+				t.Fatalf("include_usage 未置真: %v", options)
+			}
+		})
+	}
+}
+
+// TestBuildPlanSkipsIncludeUsageForNonStreamingConvertedChatTarget 钉住「非流不动」：
+// 同一条跨协议 chat 目标，客户端没请求流式时不得补 stream_options。
+func TestBuildPlanSkipsIncludeUsageForNonStreamingConvertedChatTarget(t *testing.T) {
+	const body = `{"model":"claude-sonnet-4-5-20250929","max_tokens":1024,"messages":[{"role":"user","content":"ping"}]}`
+	provider := openAICompatibleProvider("https://upstream.example.com")
+
+	plan, err := BuildPlan(PlanInput{
+		Client:            newClaudeRequest(body),
+		Target:            Target{Provider: provider},
+		ConversionEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildPlan 失败: %v", err)
+	}
+	if _, ok := decodeUsageBody(t, plan.Body)["stream_options"]; ok {
+		t.Fatalf("非流请求不得补 stream_options: %s", plan.Body)
+	}
+}
+
+// TestBuildPlanSkipsIncludeUsageForConvertedNonChatTarget 钉住「非 chat 目标不动」：
+// 转换到 anthropic 线时即便客户端请求了流式，也不补 chat 的 stream_options。
+func TestBuildPlanSkipsIncludeUsageForConvertedNonChatTarget(t *testing.T) {
+	const body = `{"model":"gpt-5","messages":[{"role":"user","content":"ping"}],"stream":true}`
+
+	plan, err := BuildPlan(PlanInput{
+		Client:            chatClient(body),
+		Target:            Target{Provider: claudeProvider("https://upstream.example.com")},
+		ConversionEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildPlan 失败: %v", err)
+	}
+	if plan.Protocol != convert.ProtocolAnthropicMessages {
+		t.Fatalf("出站协议线 = %q", plan.Protocol)
+	}
+	if strings.Contains(string(plan.Body), "stream_options") {
+		t.Fatalf("非 chat 目标不得出现 stream_options: %s", plan.Body)
+	}
+}
+
 // TestApplyOpenAIChatStreamUsageOptionKeepsNumberLiterals 钉住数字字面量不经 float64 往返：
 // 顶层与嵌套层各放一个会被 map[string]any 往返改写的字面量（超 2^53 的整数与 1e21）。
 func TestApplyOpenAIChatStreamUsageOptionKeepsNumberLiterals(t *testing.T) {

@@ -15,8 +15,10 @@ import (
 
 // includeUsageChatPath 是这条规则的适用路径。
 //
-// 判据用**客户端**请求路径（Node 的 `session.requestUrl.pathname`），不是解析后的上游路径：
-// 客户端没走 chat 线时，其正文里也没有 chat 形态的 `stream`/`stream_options` 可言。
+// 判据用**最终出站路径**：native 路就是客户端路径；跨协议转换路是解析后的目标路径。
+// Node 只看客户端路径（`session.requestUrl.pathname`），于是「Anthropic / Responses 客户端 →
+// OpenAI 兼容 chat 供应商」的转换请求从不补这一句，网关拿不到上游口径的 token 用量。
+// 出站正文已经是 chat 形态，规则就应按它判。
 const includeUsageChatPath = "/v1/chat/completions"
 
 // applyOpenAIChatStreamUsageOption 按 Node 的同名函数补齐 `include_usage`，
@@ -24,7 +26,7 @@ const includeUsageChatPath = "/v1/chat/completions"
 //
 // 与 Node 逐分支对齐：
 //   - 供应商类型必须是 openai-compatible（claude / codex / gemini 系不走这条）；
-//   - 请求路径必须是 `/v1/chat/completions`；
+//   - 最终出站路径必须是 `/v1/chat/completions`（native 与跨协议转换到 chat 都算）；
 //   - 顶层 `stream` 必须严格为布尔真（缺省与非 true 一律不动）；
 //   - `stream_options` 缺省或为 null 时新建成 `{include_usage:true}`；
 //   - 已是对象时**保留其它键**、强制 `include_usage` 为 true；已是 true 则原样返回；
@@ -38,16 +40,16 @@ const includeUsageChatPath = "/v1/chat/completions"
 // Value 保序、保数字字面量，输出为紧凑形态（空白与转义形态会归一，语义不变）。
 // chatUsageOptionApplies 报告本请求是否落在 include_usage 补齐的适用面上（不看正文）。
 // 计划编译也用它判断「要不要为这一步把分段正文落地」。
-func chatUsageOptionApplies(providerType convert.ProviderType, requestPath string) bool {
-	return providerType == convert.ProviderOpenAICompatible && requestPath == includeUsageChatPath
+func chatUsageOptionApplies(providerType convert.ProviderType, outboundPath string) bool {
+	return providerType == convert.ProviderOpenAICompatible && outboundPath == includeUsageChatPath
 }
 
 func applyOpenAIChatStreamUsageOption(
 	body []byte,
 	providerType convert.ProviderType,
-	requestPath string,
+	outboundPath string,
 ) ([]byte, bool) {
-	if len(body) == 0 || !chatUsageOptionApplies(providerType, requestPath) {
+	if len(body) == 0 || !chatUsageOptionApplies(providerType, outboundPath) {
 		return body, false
 	}
 	decoded, err := convert.ParseJSON(body)
