@@ -228,6 +228,12 @@ func encodeConvertedBody(
 			"%w: 目标协议 %s 无编码器", ErrUnsupportedProviderType, conversion.TargetProtocol,
 		)}
 	}
+	// 转到 Chat 时在共享树上补齐用量，避免每个竞速候选再解析和复制整份正文。
+	if conversion.TargetProtocol == convert.ProtocolOpenAIChat {
+		if path, ok := convert.ResolveUpstreamPath(conversion.TargetProtocol, client.Path); ok && path == includeUsageChatPath {
+			ensureChatStreamUsage(encoded.Body)
+		}
+	}
 	// 出站正文直接追加进 []byte：经 MarshalCompact 中转会多造一份全量 string，
 	// 再为 []byte(...) 拷一次——同一份正文瞬时三份（见 convert.AppendCompact 的注释）。
 	return conversionProduct{

@@ -93,6 +93,9 @@ func TestPlanSharedGivesEachTargetProtocolItsOwnBody(t *testing.T) {
 		t.Fatalf("chat 候选协议线 = %q", chatA.Protocol)
 	}
 	chatValue := planBody(t, chatA)
+	if options := chatValue.ObjectField("stream_options"); options == nil || !includeUsageIsTrue(options) {
+		t.Fatal("共享的 Chat 流式正文必须请求上游回传用量")
+	}
 	messages, ok := chatValue.Get("messages")
 	if !ok || !messages.IsArray() || len(messages.Items()) == 0 {
 		t.Fatalf("chat 正文缺 messages[]: %s", chatA.Body)

@@ -466,8 +466,8 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 	}
 	// include_usage 补齐：Node 把它放在供应商覆写与 final-phase 过滤器之后（forwarder.ts:3743），
 	// 是 chat 线出站正文的一处改写（见 openai_chat_usage_options.go；其后还有空参数归一）。
-	// 判据用**最终出站路径**：native 路即客户端路径，跨协议转换到 chat 时是解析后的目标路径。
-	if body != nil {
+	// 转换产物已补齐；只有原生、回退或供应商可能覆写正文时才需按最终出站路径检查。
+	if body != nil && (plan.Conversion == nil || overridesMayRewriteBody(in.Overrides, provider, plan.Protocol)) {
 		completed, _ := applyOpenAIChatStreamUsageOption(body, provider.Type, pathname)
 		body = completed
 	}

@@ -21,6 +21,12 @@ import (
 // 出站正文已经是 chat 形态，规则就应按它判。
 const includeUsageChatPath = "/v1/chat/completions"
 
+// chatUsageOptionApplies 报告本请求是否落在 include_usage 补齐的适用面上（不看正文）。
+// 计划编译也用它判断「要不要为这一步把分段正文落地」。
+func chatUsageOptionApplies(providerType convert.ProviderType, outboundPath string) bool {
+	return providerType == convert.ProviderOpenAICompatible && outboundPath == includeUsageChatPath
+}
+
 // applyOpenAIChatStreamUsageOption 按 Node 的同名函数补齐 `include_usage`，
 // 返回改写后的正文与是否改写（沿用本包「只保留一份正文」的写法）。
 //
@@ -38,12 +44,6 @@ const includeUsageChatPath = "/v1/chat/completions"
 // 正文模型用 convert.Value 而非 Go map 往返：后者经 encoding/json 序列化会把键序变字典序、
 // 把 `<` 转成 `\u003c`、把数字经 float64 重排（`1e21` → `1e+21`、超 2^53 的整数丢精度）。
 // Value 保序、保数字字面量，输出为紧凑形态（空白与转义形态会归一，语义不变）。
-// chatUsageOptionApplies 报告本请求是否落在 include_usage 补齐的适用面上（不看正文）。
-// 计划编译也用它判断「要不要为这一步把分段正文落地」。
-func chatUsageOptionApplies(providerType convert.ProviderType, outboundPath string) bool {
-	return providerType == convert.ProviderOpenAICompatible && outboundPath == includeUsageChatPath
-}
-
 func applyOpenAIChatStreamUsageOption(
 	body []byte,
 	providerType convert.ProviderType,
@@ -56,13 +56,23 @@ func applyOpenAIChatStreamUsageOption(
 	if err != nil || !decoded.IsObject() {
 		return body, false
 	}
+	if !ensureChatStreamUsage(decoded) {
+		return body, false
+	}
+
+	// 出站正文直接追加进 []byte：经 MarshalCompact 中转会多造一份全量 string，
+	// 再为 []byte(...) 拷一次——同一份正文瞬时三份（见 convert.AppendCompact 的注释）。
+	return decoded.AppendCompact(nil), true
+}
+
+func ensureChatStreamUsage(decoded *convert.Value) bool {
 	// `stream` 严格为 true：Node 判的是 `body.stream !== true`，故 1 / "true" 都不算。
 	stream, ok := decoded.Get("stream")
 	if !ok {
-		return body, false
+		return false
 	}
 	if streaming, isBool := stream.Bool(); !isBool || !streaming {
-		return body, false
+		return false
 	}
 
 	options, present := decoded.Get("stream_options")
@@ -70,18 +80,15 @@ func applyOpenAIChatStreamUsageOption(
 	case !present || options.IsNull():
 		decoded.Set("stream_options", convert.NewObject().Set("include_usage", convert.NewBool(true)))
 	case includeUsageIsTrue(options):
-		return body, false
+		return false
 	default:
 		if !options.IsObject() {
 			// 数组或标量：Node 不动它（这种形态上游本来也不认）。
-			return body, false
+			return false
 		}
 		options.Set("include_usage", convert.NewBool(true))
 	}
-
-	// 出站正文直接追加进 []byte：经 MarshalCompact 中转会多造一份全量 string，
-	// 再为 []byte(...) 拷一次——同一份正文瞬时三份（见 convert.AppendCompact 的注释）。
-	return decoded.AppendCompact(nil), true
+	return true
 }
 
 // includeUsageIsTrue 报告 `stream_options` 已经是「对象且 include_usage 为 true」。
