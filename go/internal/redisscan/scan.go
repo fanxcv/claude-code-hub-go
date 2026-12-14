@@ -1,4 +1,4 @@
-// Package redisscan 为低命中 SCAN 提供有界分页：单轮命令条数与单命令处理量双上限，
+// Package redisscan 为低命中 SCAN 限制单轮命令数，
 // 续扫游标由调用方保存，跨轮继续同一轮遍历。
 package redisscan
 
@@ -11,8 +11,8 @@ type Command func(
 
 // Budget 是一次分页调用的上界。
 //
-// Count 是每条 SCAN 的 COUNT（单命令处理量的提示值）；MaxCommands 是本次最多发出的
-// 命令条数，合计处理量因此不超过 Count*MaxCommands；MaxKeys 达到后停发新命令，
+// Count 是每条 SCAN 的 COUNT（单命令处理量的提示值，并非硬上限）；MaxCommands 是本次最多发出的
+// 命令条数；MaxKeys 达到后停发新命令，
 // 但已返回的键不截断——截断会把这一页剩下的键永久漏掉。
 type Budget struct {
 	Count       int64
