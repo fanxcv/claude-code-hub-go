@@ -1,12 +1,17 @@
 name: Release
 
-# 推 tag（形如 v1.6.0）即发版：出**六个平台目标**的静态二进制（UI 已 embed 进二进制）与校验和。
+# 推 tag（形如 v1.6.0）即发版，且这是**唯一**的 tag 入口：出**六个平台目标**的静态二进制
+# （UI 已 embed 进二进制）与校验和、多架构镜像、GitHub Release，最后由 promote 单独决定 latest。
 #
 # 目标矩阵：linux/darwin/windows × amd64/arm64。Linux 与 macOS 双架构，Windows 出 .exe（zip 包）。
 #
-# 版本真源是 tag：它与 package.json 的 version 必须一致，否则下面的门禁直接失败。
+# 手工补发镜像走 docker.yml（它调用本文件的 workflow_call）：只构建**已存在 tag** 的镜像，
+# 不发二进制、不动 latest；给定版本时按该 tag 解析提交，绝不把当前分支冒充成旧版本。
+#
+# 版本真源是 tag：它的数值核与 package.json 的 version 必须一致，否则门禁直接失败。
 # 为什么用 package.json 当锚点：Go 侧 appversion.Fallback 与它同值，且那份相等关系由
 # internal/appversion 的用例钉住，于是「tag / 二进制自报版本 / 页面页脚」三者不可能分叉。
+# 带 `-` 的预发布 tag（v1.6.0-rc.1）只要求数值核一致，Release 会被标成 prerelease。
 #
 # 注意：本仓约定版本号**不带 v 前缀**（镜像 tag、APP_VERSION、package.json 皆如此），
 # 故下面一律用 `${GITHUB_REF_NAME#v}` 去掉 tag 上的 v。
@@ -14,40 +19,110 @@ on:
   push:
     tags:
       - "v*"
+  workflow_call:
+    inputs:
+      version:
+        description: "已存在 tag 的版本号（不带 v）；留空用当前检出的 package.json 版本，仍按同名 tag 解析提交"
+        required: false
+        type: string
 
 permissions:
   contents: write # 建 Release 并上传产物
+  packages: write # 推 GHCR（版本标签，以及 promote 后的 latest）
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  IMAGE_DOCKERHUB: fanxcv/claude-code-hub-go
+  IMAGE_GHCR: ghcr.io/fanxcv/claude-code-hub-go
+
 jobs:
   # ---------------------------------------------------------------------------
-  # UI 产物：两个平台的内嵌界面完全相同，故只构建一次、用 artifact 分发给矩阵各路，
-  # 避免同一份 next build 跑两遍（也避免两遍都失败时报两处噪音）。
+  # 版本与提交：**所有**下游作业都从这里取固定 SHA，不再各自 checkout 分支或 tag。
+  # 为什么必须固定：门禁跑在哪个提交、产物出自哪个提交必须是同一个；手工补发更可能拿错
+  # 提交（当前分支不等于旧版本 tag），所以解析不出 tag 就直接失败，绝不 fallback。
   # ---------------------------------------------------------------------------
-  ui:
-    name: UI 产物（导出 + 压缩嵌入）
+  resolve:
+    name: 解析版本与提交（固定 SHA）
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      publish: ${{ steps.resolve.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 手工补发旧版本要解析任意历史 tag，浅克隆拿不到。
+          fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: 版本一致性门禁（tag ↔ package.json）
-        id: ver
+      - name: 解析版本与提交
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          pkg="$(node -p "require('./package.json').version")"
-          echo "tag=v${version}  package.json=${pkg}"
-          if [ "$version" != "$pkg" ]; then
-            echo "::error::版本不一致：tag v${version} ≠ package.json ${pkg}。版本号只有一个真源，请先把 package.json（以及 appversion.Fallback）同步到 ${version} 再打 tag。"
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            ref="refs/tags/${GITHUB_REF_NAME}"
+            version="${GITHUB_REF_NAME#v}"
+            publish="true"
+          else
+            version="${INPUT_VERSION#v}"
+            if [ -z "$version" ]; then
+              version="$(node -p "require('./package.json').version")"
+              echo "::notice::未指定版本号，按当前检出的 package.json 版本 ${version} 解析 tag v${version}"
+            fi
+            ref="refs/tags/v${version}"
+            publish="false"
+          fi
+
+          # 提交只能来自真实 tag：解析不出来就停（绝不把当前分支当成该版本）。
+          if ! sha="$(git rev-parse --verify --quiet "${ref}^{commit}")"; then
+            echo "::error::找不到 tag ${ref}：手工补发只能针对已存在的 tag"
             exit 1
           fi
+          echo "ref=${ref}  sha=${sha}"
+
+          # 版本一致性：比的是**该提交**的 package.json，而不是当前分支。
+          git show "${sha}:package.json" > package.under-gate.json
+          pkg="$(node -p "require('./package.under-gate.json').version")"
+          core="${version%%-*}"
+          echo "版本=${version}  数值核=${core}  package.json@${sha:0:12}=${pkg}"
+          if [ "$core" != "$pkg" ]; then
+            echo "::error::版本不一致：tag ${ref} 的数值核 ${core} ≠ 该提交的 package.json ${pkg}。版本号只有 package.json 一个真源，请先同步（含 appversion.Fallback）再打 tag。"
+            exit 1
+          fi
+          if [ "$core" = "$version" ]; then prerelease="false"; else prerelease="true"; fi
+
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # UI 产物：两个平台的内嵌界面完全相同，故只构建一次、用 artifact 分发给矩阵各路，
+  # 避免同一份 next build 跑两遍（也避免两遍都失败时报两处噪音）。
+  # 二进制与镜像消费的是**同一份**产物，故镜像不另跑一次导出。
+  # ---------------------------------------------------------------------------
+  ui:
+    name: UI 产物（导出 + 压缩嵌入）
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -59,7 +134,7 @@ jobs:
       - name: UI 导出（next build）+ 压缩嵌入
         env:
           # 页脚版本随产物落盘：注入 tag 版本，使界面与二进制自报值一致。
-          APP_VERSION: ${{ steps.ver.outputs.version }}
+          APP_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           bun scripts/build-ui-export.mjs
           bun scripts/build-ui-embed.mjs
@@ -83,10 +158,12 @@ jobs:
   # ---------------------------------------------------------------------------
   test:
     name: 发布门禁（前端 + Go 测试）
-    needs: ui
+    needs: [resolve, ui]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -130,11 +207,94 @@ jobs:
         run: go test -timeout 300s ./...
 
   # ---------------------------------------------------------------------------
+  # 多架构镜像：与二进制共用同一份 UI 产物，且必须先过 ui/test 门禁（不再是独立流程）。
+  # 这里**只推版本标签**；latest 由末尾的 promote 在跨版本锁内决定，于是手工补发永远动不到它。
+  # ---------------------------------------------------------------------------
+  image:
+    name: 多架构镜像（amd64 + arm64）
+    needs: [resolve, ui, test]
+    runs-on: ubuntu-latest
+    env:
+      # secrets 不能直接出现在 `if:` 里（该位置的可用上下文不含 secrets），
+      # 故先在这一层折算成布尔串，供下面各步的 `if:` 使用。
+      HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      dockerhub: ${{ steps.tags.outputs.dockerhub }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: uiapp-assets
+          path: go/internal/uiapp/assets
+
+      - name: 断言 UI 产物已收编（否则镜像会没有界面）
+        run: bash scripts/assert-uiapp-assets.sh
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 登录 Docker Hub
+        if: env.HAS_DOCKERHUB == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 组装镜像标签（只有版本标签）
+        id: tags
+        run: |
+          set -euo pipefail
+          version="${{ needs.resolve.outputs.version }}"
+          tags="${IMAGE_GHCR}:${version}"
+          if [ "${HAS_DOCKERHUB}" = "true" ]; then
+            tags="${tags},${IMAGE_DOCKERHUB}:${version}"
+            dockerhub="true"
+            echo "Docker Hub：已配置凭据，将同时推送"
+          else
+            dockerhub="false"
+            echo "::notice::未配置 DOCKERHUB_USERNAME / DOCKERHUB_TOKEN，本次只推 GHCR（ghcr.io）"
+          fi
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+          echo "dockerhub=${dockerhub}" >> "$GITHUB_OUTPUT"
+
+      - name: 构建并推送（多架构，只推版本标签）
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: go/deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          # GO_IMAGE/RUNTIME_IMAGE 必须显式覆盖：Dockerfile 的默认值是国内镜像（本地/国内
+          # 构建用），GitHub runner 上要用官方镜像。
+          build-args: |
+            APP_VERSION=${{ needs.resolve.outputs.version }}
+            GO_IMAGE=golang:1.25-alpine
+            RUNTIME_IMAGE=alpine:3.20
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ---------------------------------------------------------------------------
   # 二进制：原生交叉编译（runner 是 amd64，其余靠 GOOS/GOARCH 交叉编译，不走模拟）。
   # ---------------------------------------------------------------------------
   build:
     name: 二进制 ${{ matrix.os }}/${{ matrix.arch }}
-    needs: [ui, test]
+    needs: [resolve, ui, test]
+    # 手工补发只出镜像：不发二进制、不建 Release。
+    if: needs.resolve.outputs.publish == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -148,6 +308,8 @@ jobs:
           - { os: windows, arch: arm64, ext: ".exe", kind: zip }
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
 
       - uses: actions/setup-go@v5
         with:
@@ -244,13 +406,10 @@ jobs:
   # ---------------------------------------------------------------------------
   release:
     name: 发布 Release
-    needs: build
+    needs: [resolve, build]
+    if: needs.resolve.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: 取版本号（去 v 前缀）
-        id: ver
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -274,10 +433,14 @@ jobs:
             artifacts/*.tar.gz
             artifacts/*.zip
             artifacts/SHA256SUMS
+          # 记录本次门禁固定的提交 SHA：promote 只认有这个证据的 Release（历史 Release 没有，
+          # 一律不参与 latest 比较）。
+          target_commitish: ${{ needs.resolve.outputs.sha }}
           draft: false
-          prerelease: false
+          # 预发布 tag（v1.6.0-rc.1 / -beta.2）必须标成 prerelease：既不进 latest，也不冒充正式版。
+          prerelease: ${{ needs.resolve.outputs.prerelease == 'true' }}
           body: |
-            ## CC Hub Go v${{ steps.ver.outputs.version }}
+            ## CC Hub Go v${{ needs.resolve.outputs.version }}
 
             **CC Hub Go** 是 [claude-code-hub](https://github.com/ding113/claude-code-hub) 的二开：
             后端由 Node 重写为 Go 的**单一静态二进制** `cchd`（数据面 + 管理面 + 内嵌 UI），
@@ -300,8 +463,8 @@ jobs:
 
             ### 容器镜像（仅 Linux）
 
-            - Docker Hub：`fanxcv/claude-code-hub-go:${{ steps.ver.outputs.version }}`
-            - GHCR：`ghcr.io/fanxcv/claude-code-hub-go:${{ steps.ver.outputs.version }}`
+            - Docker Hub：`fanxcv/claude-code-hub-go:${{ needs.resolve.outputs.version }}`
+            - GHCR：`ghcr.io/fanxcv/claude-code-hub-go:${{ needs.resolve.outputs.version }}`
 
             ### 快速开始
 
@@ -332,4 +495,77 @@ jobs:
 
             二进制不注入任何变量时，自报版本号即本次 tag（内部的兜底常量与 `package.json` 同值,
             该相等关系由 `internal/appversion` 的用例钉住）；部署时也可用
-            `APP_VERSION=${{ steps.ver.outputs.version }}` 显式覆盖。
+            `APP_VERSION=${{ needs.resolve.outputs.version }}` 显式覆盖。
+
+  # ---------------------------------------------------------------------------
+  # latest 提升：官方 Release 与镜像都成功之后才可能发生，且只对稳定版 tag。
+  #
+  # 三条口径（缺一条就会把 latest 指回旧版本）：
+  # 1. 只看「已正式发布 + 记录本次门禁固定 SHA + 数值稳定版」的 Release，历史无此证据的不参与；
+  # 2. 锁内重新比较，最高版不是本次版本就跳过——逆序完成（旧版晚发）不会回退 latest；
+  # 3. 查询或比较失败一律中止（脚本 exit≠0 / 不打印 promote），latest 保持原样。
+  # ---------------------------------------------------------------------------
+  promote:
+    name: 提升 latest（仅最高已发布稳定版）
+    needs: [resolve, image, release]
+    if: needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    # 跨版本串行：并发完成时，后到的作业在锁内看到先到者的 Release，从而不回退。
+    concurrency:
+      group: release-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 锁内重新比较已正式发布的稳定版
+        id: policy
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 写文件而不是直接管道：查询失败要立刻中止（set -e），不能拿半截数据做判断。
+          # --slurp：分页结果是「一页一个数组」，脚本会展开；只取首页会把最高版漏在外面。
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > releases.json
+          out="$(node scripts/release-latest-policy.js --current "${{ needs.resolve.outputs.version }}" --releases-file releases.json)"
+          echo "$out"
+          if printf '%s\n' "$out" | grep -qx 'decision=promote'; then
+            echo "promote=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "promote=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::latest 保持不动"
+          fi
+
+      - name: 登录 GHCR
+        if: steps.policy.outputs.promote == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 登录 Docker Hub
+        if: steps.policy.outputs.promote == 'true' && needs.image.outputs.dockerhub == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: 按已构建 digest 推进 latest（双仓同规则）
+        if: steps.policy.outputs.promote == 'true'
+        run: |
+          set -euo pipefail
+          digest="${{ needs.image.outputs.digest }}"
+          # digest 是内容寻址的多架构索引摘要：同一份构建推到两个 registry 时摘要相同，故两仓共用
+          # 同一个 digest；哪天真不同，imagetools 会直接报错，而不是悄悄把标签打到错的内容上。
+          docker buildx imagetools create -t "${IMAGE_GHCR}:latest" "${IMAGE_GHCR}@${digest}"
+          if [ "${{ needs.image.outputs.dockerhub }}" = "true" ]; then
+            docker buildx imagetools create -t "${IMAGE_DOCKERHUB}:latest" "${IMAGE_DOCKERHUB}@${digest}"
+          fi

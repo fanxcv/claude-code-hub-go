@@ -126,7 +126,7 @@ app/api、actions、repository、app/v1 等目录都已不存在。现存 Go 代
 | Go 格式化检查 / vet / 测试 / 构建 | `cd go && gofmt -l . && go vet ./... && go test -timeout 300s ./... && go build ./cmd/cchd` |
 | Go 真库集成用例（PG + Redis） | `cd go && CCH_TEST_DSN=... CCH_TEST_REDIS_URL=... go test -timeout 600s ./...` |
 | 本地依赖（PG + Redis 容器） | `make db`（根 Makefile 转发到 `dev/Makefile`；`make dev-help` 看全部目标） |
-| 发布 | 打 `vX.Y.Z` tag 并推送：`release.yml` 出六目标归档，`docker.yml` 出多架构镜像 |
+| 发布 | 打 `vX.Y.Z` tag 并推送：只有 `release.yml` 一个入口（六目标归档 + 多架构镜像 + GitHub Release）；`latest` 只提升到最高已发布稳定版。`docker.yml` 仅手工补发已有 tag 的镜像 |
 
 要点：
 
@@ -205,8 +205,8 @@ app/api、actions、repository、app/v1 等目录都已不存在。现存 Go 代
 | `scripts` | 构建链（UI 导出/嵌入）、环境变量矩阵、发布与运维工具 |
 | `tests/unit`、`tests/load`、`tests/helpers`、`tests/setup.ts` | 前端单测、负载与验收夹具、测试助手与全局 setup |
 | `.github/workflows/ci.yml` | CI：UI（typecheck/lint/test）与 Go（gofmt/vet/test） |
-| `.github/workflows/release.yml` | tag `v*` 触发：UI 产物 → 六目标静态二进制 → GitHub Release |
-| `.github/workflows/docker.yml` | tag `v*` 或手动触发：多架构镜像（amd64 + arm64） |
+| `.github/workflows/release.yml` | tag `v*` 唯一入口：固定 SHA → UI 产物 → 门禁测试 → 六目标二进制 → GitHub Release → 多架构镜像 → `latest` 提升 |
+| `.github/workflows/docker.yml` | 仅手动触发：按已存在的 tag 复用 `release.yml` 补发镜像（不发二进制、不动 `latest`） |
 | `dev/Makefile`、`dev/docker-compose.yaml` | 本地开发依赖（PG/Redis）与常用目标 |
 | `data` | 本地 compose 的持久化目录 |
 | `docker-compose.yaml`、`.env.example`、`Makefile`、`package.json` | 部署编排、环境变量真源、快捷命令、前端脚本 |
