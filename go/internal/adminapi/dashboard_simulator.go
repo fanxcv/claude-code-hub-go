@@ -108,6 +108,10 @@ func (api *dashboardAPI) wireSimulatorDataSources(
 	options *route.SimulateOptions,
 	rows []store.SimulatorProviderRow,
 ) {
+	// 同协议倍率：与数据面选路同一个配置值，不接的话预览按原始权重展示占比，
+	// 而实选按有效权重（同协议乘 K）取样——同一组候选两个答案。
+	options.SameProtocolWeightK = api.deps.SameProtocolWeightK
+
 	if api.deps.ProviderCost != nil {
 		options.ProviderCostAllowed = func(ctx context.Context, p route.SimulateProvider) (bool, string) {
 			row, ok := simulatorRowFor(rows, p.ID)

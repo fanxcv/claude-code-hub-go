@@ -495,34 +495,16 @@ func (s *Selector) resolve(ctx context.Context, req Request, withAffinity bool) 
 	// 「选中了 0 档」记成「选中了配置档位」，使用者据此误判成「低优先级被选中」。
 	dc.SelectedPriority = resolveEffectivePriority(top[0], req.Group, penalties)
 
-	pref := newSameProtocolPreference(req.Format, s.opts.SameProtocolWeightK)
-	weights := make([]int64, len(top))
-	sameFlags := make([]bool, len(top))
-	var totalWeight int64
-	sameCount := 0
-	for index, p := range top {
-		weight := int64(p.Weight)
-		same := pref.isSame(req.Format, p)
-		sameFlags[index] = same
-		if same {
-			weight *= int64(pref.k)
-			sameCount++
-		}
-		weights[index] = weight
-		totalWeight += weight
-	}
-	// 权重全为 0 时加权随机退化为等概率（Node 语义）；若此时启用了同协议偏好，
-	// 「等概率」也应当体现偏好：只在同协议候选里取（无同协议候选时仍是全体等概率）。
-	preferSameOnly := pref.enabled && totalWeight == 0 && sameCount > 0
+	weighting := resolveTierWeights(top, req.Format, s.opts.SameProtocolWeightK)
 
 	dc.CandidatesAtPriority = make([]Candidate, 0, len(top))
 	for index, p := range top {
 		probability := 0.0
 		switch {
-		case totalWeight > 0:
-			probability = float64(weights[index]) / float64(totalWeight)
-		case preferSameOnly && sameFlags[index]:
-			probability = 1 / float64(sameCount)
+		case weighting.total > 0:
+			probability = float64(weighting.weights[index]) / float64(weighting.total)
+		case weighting.preferSameOnly && weighting.same[index]:
+			probability = 1 / float64(weighting.sameCount)
 		}
 		candidate := Candidate{
 			ID:             p.ID,
@@ -531,16 +513,16 @@ func (s *Selector) resolve(ctx context.Context, req Request, withAffinity bool) 
 			CostMultiplier: p.CostMultiplier,
 			Probability:    probability,
 		}
-		if pref.enabled {
-			same := sameFlags[index]
-			effective := float64(weights[index])
+		if weighting.enabled {
+			same := weighting.same[index]
+			effective := float64(weighting.weights[index])
 			candidate.SameProtocol = &same
 			candidate.EffectiveWeight = &effective
 		}
 		dc.CandidatesAtPriority = append(dc.CandidatesAtPriority, candidate)
 	}
 
-	selected := s.selectOptimal(top, weights, preferSameOnly, sameFlags)
+	selected := s.selectOptimal(top, weighting)
 	dc.ConsideredCandidates = consideredCandidates(filtered.healthy, selected.ID, req.Group, penalties)
 	method := MethodWeightedRandom
 	if dc.GroupFilterApplied {
@@ -643,17 +625,53 @@ func priorityLevels(providers []Provider, userGroup string, penalties penaltyTab
 	return slices.Compact(out)
 }
 
-// selectOptimal 复刻 selectOptimal：先按成本倍率升序稳定排序，再按权重加权随机。
+// tierWeights 是「同一最高有效优先档内」的加权取样参数。
 //
-// weights 是本轮加权选择实际使用的权重（同协议候选已乘 K；未启用偏好时等于 provider.Weight）。
-// preferSameOnly 为真时只在同协议候选里等概率取——这是「权重全为 0 且启用偏好」这一退化的
-// 兜底路径；此时候选仍不被排除，只是不参与本次取值。
-func (s *Selector) selectOptimal(
-	providers []Provider,
-	weights []int64,
-	preferSameOnly bool,
-	sameFlags []bool,
-) Provider {
+// 抽出来是为了让**真实选路与调度模拟共用同一份算法**：模拟器原先按原始权重展示占比，
+// 而实选按有效权重（同协议候选乘 K）取样，同一组候选在预览与实际里给出两个份额。
+// 留痕口径不变：weights 仍记在候选的 effectiveWeight 上，全零时的抽样兜底也不改留痕。
+type tierWeights struct {
+	// enabled 表示同协议偏好是否生效（决定留痕要不要带 sameProtocol/effectiveWeight）。
+	enabled bool
+	// weights 是实际抽样权重（启用偏好时同协议候选已乘 K），int64 避免大权重相加溢出。
+	weights []int64
+	// same 标记各候选是否同协议（与 weights 同序）。
+	same []bool
+	// total 是 weights 之和。
+	total int64
+	// sameCount 是同协议候选数。
+	sameCount int
+	// preferSameOnly 是「权重全为 0 且存在同协议候选」的退化兜底：只在同协议候选里等概率取
+	// （Node 语义：全零时等概率；启用偏好时等概率也该体现偏好）。跨协议候选不被排除，
+	// 只是不参与本次取值，留痕里的 effectiveWeight 仍为 0。
+	preferSameOnly bool
+}
+
+// resolveTierWeights 计算档内加权取样参数。
+func resolveTierWeights(providers []Provider, format convert.ClientFormat, k int) tierWeights {
+	pref := newSameProtocolPreference(format, k)
+	out := tierWeights{
+		enabled: pref.enabled,
+		weights: make([]int64, len(providers)),
+		same:    make([]bool, len(providers)),
+	}
+	for index, p := range providers {
+		weight := int64(p.Weight)
+		same := pref.isSame(format, p)
+		out.same[index] = same
+		if same {
+			weight *= int64(pref.k)
+			out.sameCount++
+		}
+		out.weights[index] = weight
+		out.total += weight
+	}
+	out.preferSameOnly = pref.enabled && out.total == 0 && out.sameCount > 0
+	return out
+}
+
+// selectOptimal 复刻 selectOptimal：先按成本倍率升序稳定排序，再按权重加权随机。
+func (s *Selector) selectOptimal(providers []Provider, weighting tierWeights) Provider {
 	if len(providers) == 1 {
 		return providers[0]
 	}
@@ -664,18 +682,18 @@ func (s *Selector) selectOptimal(
 	sort.SliceStable(order, func(a, b int) bool {
 		return providers[order[a]].CostMultiplierFloat() < providers[order[b]].CostMultiplierFloat()
 	})
-	if preferSameOnly {
+	if weighting.preferSameOnly {
 		subset := make([]int, 0, len(order))
 		for _, index := range order {
-			if sameFlags[index] {
+			if weighting.same[index] {
 				subset = append(subset, index)
 			}
 		}
 		if len(subset) > 0 {
-			return s.weightedRandom(providers, weights, subset)
+			return s.weightedRandom(providers, weighting.weights, subset)
 		}
 	}
-	return s.weightedRandom(providers, weights, order)
+	return s.weightedRandom(providers, weighting.weights, order)
 }
 
 // weightedRandom 复刻 weightedRandom：按 order 给定的顺序对候选加权随机；

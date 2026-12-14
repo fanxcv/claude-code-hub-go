@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand"
 	"testing"
+	"time"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
 )
@@ -334,6 +335,161 @@ func TestSameProtocolJudgementReusesConvertPairing(t *testing.T) {
 	// 未启用时恒为假（防「忘判 enabled 就拿到 true」）。
 	if (sameProtocolPreference{}).isSame(convert.FormatClaude, baseProvider(1, convert.ProviderClaude)) {
 		t.Fatalf("未启用偏好时 isSame 必须为假")
+	}
+}
+
+// TestSimulateEffectiveWeights 钉住「预览的档内份额 = 实选的有效权重份额」。
+//
+// 缺陷背景（2026-09-23）：模拟器按原始 Weight 算 weightPercent，而实选按同协议倍率后的
+// 有效权重取样。同档等权的 Claude 原生与「开启转换的 openai-compatible」在 K=2 下实选 2:1、
+// 预览 1:1——排障时被信的预览给出的正是错误答案。
+func TestSimulateEffectiveWeights(t *testing.T) {
+	native := func(id int64, weight int, mutate func(*Provider)) SimulateProvider {
+		provider := simulateTestProvider(id, "native", func(p *SimulateProvider) {
+			p.ProviderType = convert.ProviderClaude
+			p.Weight = weight
+		})
+		if mutate != nil {
+			mutate(&provider.Provider)
+		}
+		return provider
+	}
+	cross := func(id int64, weight int, conversionEnabled bool, mutate func(*Provider)) SimulateProvider {
+		provider := simulateTestProvider(id, "cross", func(p *SimulateProvider) {
+			p.ProviderType = convert.ProviderOpenAICompatible
+			p.Weight = weight
+		})
+		provider.ProtocolConversionEnabled = boolPtr(conversionEnabled)
+		if mutate != nil {
+			mutate(&provider.Provider)
+		}
+		return provider
+	}
+
+	cases := []struct {
+		name       string
+		providers  []SimulateProvider
+		format     convert.ClientFormat
+		k          int
+		groupTags  []string
+		penalties  map[int64]int
+		wantShares map[int64]float64
+	}{
+		{
+			name:      "K=2 时同协议候选拿到双倍份额",
+			providers: []SimulateProvider{native(1, 1, nil), cross(2, 1, true, nil)},
+			format:    convert.FormatClaude,
+			k:         2,
+			// 同协议 1×2=2、跨协议 1 → 2/3 与 1/3。
+			wantShares: map[int64]float64{1: 200.0 / 3.0, 2: 100.0 / 3.0},
+		},
+		{
+			name:       "K=1 关闭偏好时回到原始权重",
+			providers:  []SimulateProvider{native(1, 3, nil), cross(2, 1, true, nil)},
+			format:     convert.FormatClaude,
+			k:          1,
+			wantShares: map[int64]float64{1: 75, 2: 25},
+		},
+		{
+			name:       "权重全零且有同协议候选时只在同协议内取",
+			providers:  []SimulateProvider{native(1, 0, nil), cross(2, 0, true, nil)},
+			format:     convert.FormatClaude,
+			k:          2,
+			wantShares: map[int64]float64{1: 100, 2: 0},
+		},
+		{
+			name:       "权重全零且全是跨协议时仍全体等概率",
+			providers:  []SimulateProvider{cross(1, 0, true, nil), cross(2, 0, true, nil)},
+			format:     convert.FormatClaude,
+			k:          2,
+			wantShares: map[int64]float64{1: 50, 2: 50},
+		},
+		{
+			name:       "客户端格式未知时不做同协议判定",
+			providers:  []SimulateProvider{native(1, 1, nil), cross(2, 1, true, nil)},
+			format:     "",
+			k:          2,
+			wantShares: map[int64]float64{1: 50, 2: 50},
+		},
+		{
+			name:       "转换关闭的跨协议候选进不了候选池",
+			providers:  []SimulateProvider{native(1, 1, nil), cross(2, 1, false, nil)},
+			format:     convert.FormatClaude,
+			k:          2,
+			wantShares: map[int64]float64{1: 100},
+		},
+		{
+			name:      "分组覆盖叠加降权后同档仍按有效权重取样",
+			groupTags: []string{"vip"},
+			penalties: map[int64]int{1: 3},
+			providers: []SimulateProvider{
+				// 覆盖到 1 档 + 降权 3 = 4；若覆盖或降权任一丢失，两家就分不到同一档。
+				native(1, 1, func(p *Provider) {
+					p.GroupTag = stringPtr("vip")
+					p.GroupPriorities = map[string]int{"vip": 1}
+				}),
+				cross(2, 1, true, func(p *Provider) {
+					p.GroupTag = stringPtr("vip")
+					p.Priority = intPtr(4)
+				}),
+			},
+			format:     convert.FormatClaude,
+			k:          2,
+			wantShares: map[int64]float64{1: 200.0 / 3.0, 2: 100.0 / 3.0},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			options := SimulateOptions{
+				Format:              testCase.format,
+				GroupTags:           testCase.groupTags,
+				Now:                 time.Date(2026, 9, 13, 12, 0, 0, 0, time.UTC),
+				Providers:           testCase.providers,
+				SlowRatePenalties:   testCase.penalties,
+				SameProtocolWeightK: testCase.k,
+			}
+			result, err := Simulate(context.Background(), options)
+			if err != nil {
+				t.Fatalf("Simulate 失败: %v", err)
+			}
+
+			shares := map[int64]float64{}
+			for _, tier := range result.PriorityTiers {
+				for _, provider := range tier.Providers {
+					shares[provider.ID] = provider.WeightPercent
+				}
+			}
+			if len(shares) != len(testCase.wantShares) {
+				t.Fatalf("梯队里的候选 = %v，期望 %v（被淘汰或分到别档的候选都算不符）", shares, testCase.wantShares)
+			}
+			for id, want := range testCase.wantShares {
+				value, ok := shares[id]
+				if !ok {
+					t.Fatalf("供应商 %d 不在梯队里：%v", id, shares)
+				}
+				if math.Abs(value-want) > 1e-9 {
+					t.Fatalf("供应商 %d 份额 = %v，期望 %v（份额必须按有效权重）", id, value, want)
+				}
+			}
+
+			// 模拟无副作用：同一输入再跑一遍，结果逐字节相同（输入切片被改写会在这里红）。
+			again, err := Simulate(context.Background(), options)
+			if err != nil {
+				t.Fatalf("第二次 Simulate 失败: %v", err)
+			}
+			first, err := json.Marshal(result)
+			if err != nil {
+				t.Fatalf("序列化失败: %v", err)
+			}
+			second, err := json.Marshal(again)
+			if err != nil {
+				t.Fatalf("序列化失败: %v", err)
+			}
+			if string(first) != string(second) {
+				t.Fatalf("同一输入的两次模拟结果不同：\n第一次 %s\n第二次 %s", first, second)
+			}
+		})
 	}
 }
 

@@ -298,6 +298,10 @@ type Deps struct {
 	// nil 表示未装配：调度模拟器的该维不降权——与「全渠道未开启低速监控」同义。
 	// 它不阻断任何路由注册（只是预览与真实选路在降权维不一致，属可见的偏离）。
 	SlowRatePenalties SlowRatePenaltyReader
+	// SameProtocolWeightK 是同协议候选的权重倍率（CCH_SAME_PROTOCOL_WEIGHT_K，默认 2；1 及以下即关闭），
+	// 与数据面选路同一个配置值：模拟器按它展示档内实际抽样份额。
+	// 零值即关闭（行为与接线前一致）。
+	SameProtocolWeightK int
 	// SlowLogs 读某渠道的近期低速事件（`/providers/{id}/slow-logs` 的数据源）。
 	// nil 表示未装配：该路由不注册，原样回退 Node。
 	SlowLogs SlowLogsReader

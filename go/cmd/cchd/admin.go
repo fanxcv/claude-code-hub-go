@@ -115,6 +115,9 @@ func openAdminPlane(options adminOptions) (http.Handler, func(), error) {
 	// 分开装配：那条只判 key/user 两维，且读档路径不该与请求路径共享可变的会话/节流状态
 	// （与 openStickySessions 里「读写各自持一个脚本调用层」同一条理由）。
 	deps.ProviderCost = openProviderCost(options.Cfg, options.Pools, redisClient, logger)
+	// 同协议优先的倍率（调度模拟器与数据面选路同源）：不接的话预览按原始权重展示占比，
+	// 而实选按有效权重（同协议乘 K）取样——同一组候选两个答案。
+	deps.SameProtocolWeightK = options.Cfg.SameProtocolWeightK
 	// 端点级/厂级熔断的开关（Node 的 ENABLE_ENDPOINT_CIRCUIT_BREAKER，默认 false）。
 	// 关闭时两族熔断都不参与判定：模拟器的端点统计给 circuitOpen=0、厂级熔断不排除供应商。
 	deps.EndpointCircuitBreaker = options.Cfg.Env.EnableEndpointCircuitBreaker

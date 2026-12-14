@@ -126,6 +126,12 @@ type SimulateOptions struct {
 	// 与真实选路同表：它必须由同一份渠道配置与同一批 `cch:slow:*:state` 键算出，
 	// 否则预览与真实选路会在「这家为何排在后面」上给出两个答案。
 	SlowRatePenalties map[int64]int
+	// SameProtocolWeightK 是同协议候选的权重倍率（1 及以下即关闭），与数据面选路同一个配置值。
+	//
+	// 必须接：真实选路按**有效权重**（同协议候选乘 K）取样，模拟器若按原始权重展示占比，
+	// 同一组候选会在预览与实际里给出两个份额——而预览正是排障时被信的那个。零值即关闭，
+	// 未装配的调用方行为不变。
+	SameProtocolWeightK int
 }
 
 // Simulate 跑一遍调度模拟，返回与前端契约同形的结果。
@@ -256,7 +262,7 @@ func Simulate(ctx context.Context, opts SimulateOptions) (SimulateResult, error)
 	current = healthy
 
 	// 第 7 步：优先级梯队（只保留最小有效优先级那一档）。
-	tiers := buildSimulatePriorityTiers(current, groupFilter, modelName, penalties, opts.EndpointStats == nil)
+	tiers := buildSimulatePriorityTiers(current, groupFilter, modelName, penalties, opts.Format, opts.SameProtocolWeightK)
 	selectedTier := -1
 	for i := range tiers {
 		if tiers[i].IsSelected {
@@ -378,13 +384,18 @@ func simulateFormatCompatible(format convert.ClientFormat, p Provider) bool {
 	return convert.ResolveProtocolCompat(format, p.ProviderType, p.ConversionEnabled()) != convert.CompatIncompatible
 }
 
-// buildSimulatePriorityTiers 复刻 Node 的 buildPriorityTiers。
+// buildSimulatePriorityTiers 复刻 Node 的 buildPriorityTiers，但占比按**有效权重**算。
+//
+// 与 Node 的唯一差异：Node 没有同协议偏好，占比直接取原始 Weight；本仓实选按同协议倍率
+// 后的有效权重取样，故这里复用同一个 resolveTierWeights——否则预览与实际选路会在同一组
+// 候选上给出两个份额（预览页正是排障时被信的那个）。倍率关闭时退化为原始权重，与 Node 逐字相同。
 func buildSimulatePriorityTiers(
 	providers []SimulateProvider,
 	groupFilter string,
 	modelName string,
 	penalties penaltyTable,
-	_ bool,
+	format convert.ClientFormat,
+	sameProtocolWeightK int,
 ) []SimulatePriorityTier {
 	if len(providers) == 0 {
 		return make([]SimulatePriorityTier, 0)
@@ -400,20 +411,25 @@ func buildSimulatePriorityTiers(
 	tiers := make([]SimulatePriorityTier, 0, len(priorities))
 	for _, priority := range priorities {
 		at := make([]SimulateProvider, 0)
-		totalWeight := 0
 		for _, p := range providers {
 			if resolveEffectivePriority(p.Provider, groupFilter, penalties) != priority {
 				continue
 			}
 			at = append(at, p)
-			totalWeight += p.Weight
 		}
+		weighting := resolveTierWeights(tierProviderViews(at), format, sameProtocolWeightK)
 		mapped := make([]SimulatePriorityProvider, 0, len(at))
-		for _, p := range at {
+		for index, p := range at {
 			percent := 0.0
-			if totalWeight > 0 {
-				percent = float64(p.Weight) / float64(totalWeight) * 100
-			} else if len(at) > 0 {
+			switch {
+			case weighting.total > 0:
+				percent = float64(weighting.weights[index]) / float64(weighting.total) * 100
+			case weighting.preferSameOnly:
+				// 与实选同口径：只在同协议候选内均分，跨协议候选本次不参与取值。
+				if weighting.same[index] {
+					percent = 100 / float64(weighting.sameCount)
+				}
+			default:
 				percent = 100 / float64(len(at))
 			}
 			mapped = append(mapped, SimulatePriorityProvider{
@@ -426,6 +442,15 @@ func buildSimulatePriorityTiers(
 		})
 	}
 	return tiers
+}
+
+// tierProviderViews 取档内候选的选路视角：加权与同协议判据的输入只有 Weight 与 ProviderType。
+func tierProviderViews(providers []SimulateProvider) []Provider {
+	out := make([]Provider, len(providers))
+	for index, p := range providers {
+		out[index] = p.Provider
+	}
+	return out
 }
 
 func filterProviders(in []SimulateProvider, keep func(SimulateProvider) bool) []SimulateProvider {
