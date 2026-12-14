@@ -1023,7 +1023,7 @@ func (r *hedgeRace) billLoser(
 	if r.pc != nil {
 		requestID, _ = r.pc.MessageRequestID()
 	}
-	evidence, drained := r.drainLoser(content, drainTimeout, maxDrainBytes)
+	evidence, drained := r.drainLoser(attempt.plan, content, drainTimeout, maxDrainBytes)
 
 	r.appendLoserOutcome(attempt, "hedge_loser_billed")
 
@@ -1054,9 +1054,14 @@ func (r *hedgeRace) billLoser(
 
 // drainLoser 有界地读光输家正文并产出用量证据。
 //
+// plan 是**该输家自己的**尝试计划：转换生效时它的上游说的是目标线方言，故观测方言必须由
+// 它自己的计划决定（见 observeFormatFor），不能借用胜者的计划或统一客户端方言——那会把
+// 目标线的用量字段读成空（Claude 客户端 + Chat 上游就是这种形状）。
+//
 // 内存不变量：正文只喂进 O(1) 观测器后即丢弃；前缀块（门控缓冲）是唯一的正文驻留，
 // 且已被 prebuffer 租约约束。
 func (r *hedgeRace) drainLoser(
+	plan *Plan,
 	content *streamAttempt,
 	drainTimeout time.Duration,
 	maxDrainBytes int64,
@@ -1066,7 +1071,7 @@ func (r *hedgeRace) drainLoser(
 		UpstreamFirstByteAt: content.UpstreamFirstByteAt,
 		CommitAt:            content.CommitAt,
 		Family:              content.Family,
-		Format:              r.options.Format,
+		Format:              observeFormatFor(plan, r.options.Format),
 		HeadBytes:           r.options.HeadBytes,
 		TailBytes:           r.options.TailBytes,
 		Now:                 r.options.Now,
@@ -1077,20 +1082,19 @@ func (r *hedgeRace) drainLoser(
 
 	drained := false
 	if content.Source != nil {
-		defer func() { _ = content.Source.Close() }()
-		deadline := time.After(drainTimeout)
+		source := content.Source
+		// 关源是收尾与超时共用的手段：sync.Once 保证只关一次，两条路都不漏。
+		var closeOnce sync.Once
+		closeSource := func() { closeOnce.Do(func() { _ = source.Close() }) }
+		defer closeSource()
+		// 绝对上限必须能打断**已阻塞**的 Read：到点直接关源，阻塞中的 Read 立刻返回错误。
+		// 只在每次读前查表不够——上游静默不吐字节时，那一步永远等不到。
+		timer := time.AfterFunc(drainTimeout, closeSource)
+		defer timer.Stop()
 		buffer := make([]byte, DefaultPumpChunkBytes)
 		var total int64
-		for {
-			select {
-			case <-deadline:
-				goto done
-			default:
-			}
-			if total >= maxDrainBytes {
-				break
-			}
-			n, err := content.Source.Read(buffer)
+		for total < maxDrainBytes {
+			n, err := source.Read(buffer)
 			if n > 0 {
 				observer.Push(buffer[:n])
 				total += int64(n)
@@ -1100,7 +1104,6 @@ func (r *hedgeRace) drainLoser(
 				break
 			}
 		}
-	done:
 	} else {
 		// 无 Source（ReaderDone 的 JSON 路径）：前缀即全部，视为自然结束。
 		drained = true
