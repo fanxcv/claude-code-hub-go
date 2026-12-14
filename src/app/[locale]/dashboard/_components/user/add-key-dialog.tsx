@@ -14,7 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import type { KeyDialogUserContext } from "@/types/user";
+import type { KeyDialogUserContext, UserDisplay } from "@/types/user";
 import { AddKeyForm } from "./forms/add-key-form";
 
 export interface AddKeyDialogProps {
@@ -29,6 +29,22 @@ export interface AddKeyDialogProps {
 interface GeneratedKeyInfo {
   generatedKey: string;
   name: string;
+}
+
+/**
+ * 从用户行取建 key 要用的继承上下文（表单里的「继承用户限额」提示读它）。
+ * 这六个限额字段的取舍只此一处，避开各入口各写一份。
+ */
+export function toKeyDialogUser(user: UserDisplay): KeyDialogUserContext {
+  return {
+    id: user.id,
+    providerGroup: user.providerGroup ?? null,
+    limit5hUsd: user.limit5hUsd ?? undefined,
+    limitWeeklyUsd: user.limitWeeklyUsd ?? undefined,
+    limitMonthlyUsd: user.limitMonthlyUsd ?? undefined,
+    limitTotalUsd: user.limitTotalUsd ?? undefined,
+    limitConcurrentSessions: user.limitConcurrentSessions ?? undefined,
+  };
 }
 
 export function AddKeyDialog({

@@ -29,7 +29,7 @@ import { loadUserUsagePagesSequentially } from "@/lib/dashboard/user-usage-loade
 import { useDebounce } from "@/lib/hooks/use-debounce";
 import { parseProviderGroups } from "@/lib/utils/provider-group";
 import type { User, UserDisplay } from "@/types/user";
-import { AddKeyDialog } from "../_components/user/add-key-dialog";
+import { AddKeyDialog, toKeyDialogUser } from "../_components/user/add-key-dialog";
 import { BatchEditDialog } from "../_components/user/batch-edit/batch-edit-dialog";
 import { CreateUserDialog } from "../_components/user/create-user-dialog";
 import { UserManagementTable } from "../_components/user/user-management-table";
@@ -63,6 +63,33 @@ export type UsersPageCurrentUser = {
   role?: "admin" | "user";
 };
 
+type UsersStatusFilter = "all" | "active" | "expired" | "expiringSoon" | "enabled" | "disabled";
+type UsersSortField =
+  | "name"
+  | "tags"
+  | "expiresAt"
+  | "rpm"
+  | "limit5hUsd"
+  | "limitDailyUsd"
+  | "limitWeeklyUsd"
+  | "limitMonthlyUsd"
+  | "createdAt";
+
+/**
+ * 从某条 key 的使用记录 / 详情返回时本页会重挂（静态导出下没有服务端回填）。
+ * 查询条件留在模块层：重挂后恢复同一 queryKey，已取页（分页）与行展开态一并回来，
+ * 不用重新搜一遍人。
+ * ponytail: 整页刷新即清空；将来若要跨标签页保留，改 sessionStorage。
+ */
+const persistedUsersQuery = {
+  searchTerm: "",
+  tagFilters: [] as string[],
+  keyGroupFilters: [] as string[],
+  statusFilter: "all" as UsersStatusFilter,
+  sortBy: "createdAt" as UsersSortField,
+  sortOrder: "asc" as "asc" | "desc",
+};
+
 export function UsersPageClient(props: UsersPageClientProps) {
   return <UsersPageContent {...props} />;
 }
@@ -76,27 +103,32 @@ function UsersPageContent({ currentUser }: UsersPageClientProps) {
   const tRestrictions = useTranslations("myUsage.accessRestrictions");
   const queryClient = useQueryClient();
   const isAdmin = currentUser.role === "admin";
-  const [searchTerm, setSearchTerm] = useState("");
-  const [tagFilters, setTagFilters] = useState<string[]>([]);
-  const [pendingTagFilters, setPendingTagFilters] = useState<string[]>([]);
-  const [keyGroupFilters, setKeyGroupFilters] = useState<string[]>([]);
-  const [pendingKeyGroupFilters, setPendingKeyGroupFilters] = useState<string[]>([]);
-  const [statusFilter, setStatusFilter] = useState<
-    "all" | "active" | "expired" | "expiringSoon" | "enabled" | "disabled"
-  >("all");
-  const [sortBy, setSortBy] = useState<
-    | "name"
-    | "tags"
-    | "expiresAt"
-    | "rpm"
-    | "limit5hUsd"
-    | "limitDailyUsd"
-    | "limitWeeklyUsd"
-    | "limitMonthlyUsd"
-    | "createdAt"
-  >("createdAt");
-  const [sortOrder, setSortOrder] = useState<"asc" | "desc">("asc");
+  const [searchTerm, setSearchTerm] = useState(persistedUsersQuery.searchTerm);
+  const [tagFilters, setTagFilters] = useState<string[]>(persistedUsersQuery.tagFilters);
+  const [pendingTagFilters, setPendingTagFilters] = useState<string[]>(
+    persistedUsersQuery.tagFilters
+  );
+  const [keyGroupFilters, setKeyGroupFilters] = useState<string[]>(
+    persistedUsersQuery.keyGroupFilters
+  );
+  const [pendingKeyGroupFilters, setPendingKeyGroupFilters] = useState<string[]>(
+    persistedUsersQuery.keyGroupFilters
+  );
+  const [statusFilter, setStatusFilter] = useState<UsersStatusFilter>(
+    persistedUsersQuery.statusFilter
+  );
+  const [sortBy, setSortBy] = useState<UsersSortField>(persistedUsersQuery.sortBy);
+  const [sortOrder, setSortOrder] = useState<"asc" | "desc">(persistedUsersQuery.sortOrder);
   const [usageByKeyId, setUsageByKeyId] = useState<Record<number, KeyUsageData>>({});
+
+  useEffect(() => {
+    persistedUsersQuery.searchTerm = searchTerm;
+    persistedUsersQuery.tagFilters = tagFilters;
+    persistedUsersQuery.keyGroupFilters = keyGroupFilters;
+    persistedUsersQuery.statusFilter = statusFilter;
+    persistedUsersQuery.sortBy = sortBy;
+    persistedUsersQuery.sortOrder = sortOrder;
+  }, [searchTerm, tagFilters, keyGroupFilters, statusFilter, sortBy, sortOrder]);
 
   // Debounce search term to avoid frequent API requests
   const debouncedSearchTerm = useDebounce(searchTerm, 300);
@@ -713,7 +745,7 @@ function UsersPageContent({ currentUser }: UsersPageClientProps) {
             )}
 
             {/* Sort by field */}
-            <Select value={sortBy} onValueChange={(value) => setSortBy(value as typeof sortBy)}>
+            <Select value={sortBy} onValueChange={(value) => setSortBy(value as UsersSortField)}>
               <SelectTrigger className="w-[160px]">
                 <SelectValue placeholder={t("toolbar.sortBy")} />
               </SelectTrigger>
@@ -747,7 +779,7 @@ function UsersPageContent({ currentUser }: UsersPageClientProps) {
             {/* Status filter */}
             <Select
               value={statusFilter}
-              onValueChange={(value) => setStatusFilter(value as typeof statusFilter)}
+              onValueChange={(value) => setStatusFilter(value as UsersStatusFilter)}
             >
               <SelectTrigger className="w-[160px]">
                 <SelectValue placeholder={t("toolbar.statusFilter")} />
@@ -826,15 +858,7 @@ function UsersPageContent({ currentUser }: UsersPageClientProps) {
           open={showCreateDialog}
           onOpenChange={handleCreateDialogClose}
           userId={selfUser.id}
-          user={{
-            id: selfUser.id,
-            providerGroup: selfUser.providerGroup ?? null,
-            limit5hUsd: selfUser.limit5hUsd ?? undefined,
-            limitWeeklyUsd: selfUser.limitWeeklyUsd ?? undefined,
-            limitMonthlyUsd: selfUser.limitMonthlyUsd ?? undefined,
-            limitTotalUsd: selfUser.limitTotalUsd ?? undefined,
-            limitConcurrentSessions: selfUser.limitConcurrentSessions ?? undefined,
-          }}
+          user={toKeyDialogUser(selfUser)}
           isAdmin={false}
           onSuccess={handleKeyCreated}
         />
@@ -846,15 +870,7 @@ function UsersPageContent({ currentUser }: UsersPageClientProps) {
           open={showAddKeyDialog}
           onOpenChange={handleAddKeyDialogClose}
           userId={addKeyUser.id}
-          user={{
-            id: addKeyUser.id,
-            providerGroup: addKeyUser.providerGroup ?? null,
-            limit5hUsd: addKeyUser.limit5hUsd ?? undefined,
-            limitWeeklyUsd: addKeyUser.limitWeeklyUsd ?? undefined,
-            limitMonthlyUsd: addKeyUser.limitMonthlyUsd ?? undefined,
-            limitTotalUsd: addKeyUser.limitTotalUsd ?? undefined,
-            limitConcurrentSessions: addKeyUser.limitConcurrentSessions ?? undefined,
-          }}
+          user={toKeyDialogUser(addKeyUser)}
           isAdmin={isAdmin}
           onSuccess={handleKeyCreated}
         />

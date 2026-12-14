@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
+import { getTranslation } from "./get-translation";
 
 export interface LimitRuleDisplayItem {
   type: string;
@@ -25,16 +26,6 @@ export interface LimitRulesDisplayProps {
    * - actions.remove
    */
   translations: Record<string, unknown>;
-}
-
-function getTranslation(translations: Record<string, unknown>, path: string, fallback: string) {
-  const value = path.split(".").reduce<unknown>((acc, key) => {
-    if (acc && typeof acc === "object" && key in (acc as Record<string, unknown>)) {
-      return (acc as Record<string, unknown>)[key];
-    }
-    return undefined;
-  }, translations);
-  return typeof value === "string" && value.trim() ? value : fallback;
 }
 
 function formatValue(raw: number): string {

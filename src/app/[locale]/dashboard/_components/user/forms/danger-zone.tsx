@@ -17,6 +17,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
+import { getTranslation } from "./get-translation";
 
 export interface DangerZoneProps {
   userId: number;
@@ -32,16 +33,6 @@ export interface DangerZoneProps {
    * - errors.deleteFailed
    */
   translations: Record<string, unknown>;
-}
-
-function getTranslation(translations: Record<string, unknown>, path: string, fallback: string) {
-  const value = path.split(".").reduce<unknown>((acc, key) => {
-    if (acc && typeof acc === "object" && key in (acc as Record<string, unknown>)) {
-      return (acc as Record<string, unknown>)[key];
-    }
-    return undefined;
-  }, translations);
-  return typeof value === "string" && value.trim() ? value : fallback;
 }
 
 export function DangerZone({ userId, userName, onDelete, translations }: DangerZoneProps) {

@@ -7,6 +7,7 @@ import type { TagInputSuggestion } from "@/components/ui/tag-input";
 import { getProviderGroupsWithCount } from "@/lib/api-client/v1/actions/providers";
 import { PROVIDER_GROUP } from "@/lib/constants/provider.constants";
 import { parseProviderGroups } from "@/lib/utils/provider-group";
+import { getTranslation } from "./get-translation";
 
 export interface ProviderGroupSelectProps {
   /** Comma-separated group tags. */
@@ -24,16 +25,6 @@ export interface ProviderGroupSelectProps {
    * - errors.loadFailed
    */
   translations: Record<string, unknown>;
-}
-
-function getTranslation(translations: Record<string, unknown>, path: string, fallback: string) {
-  const value = path.split(".").reduce<unknown>((acc, key) => {
-    if (acc && typeof acc === "object" && key in (acc as Record<string, unknown>)) {
-      return (acc as Record<string, unknown>)[key];
-    }
-    return undefined;
-  }, translations);
-  return typeof value === "string" && value.trim() ? value : fallback;
 }
 
 export function ProviderGroupSelect({

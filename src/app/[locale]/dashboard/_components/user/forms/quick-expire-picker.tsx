@@ -1,6 +1,7 @@
 "use client";
 
 import { Button } from "@/components/ui/button";
+import { getTranslation } from "./get-translation";
 
 export interface QuickExpirePickerProps {
   onSelect: (date: Date) => void;
@@ -10,11 +11,6 @@ export interface QuickExpirePickerProps {
    * - week, month, threeMonths, year
    */
   translations: Record<string, unknown>;
-}
-
-function getTranslation(translations: Record<string, unknown>, key: string, fallback: string) {
-  const value = translations?.[key];
-  return typeof value === "string" && value.trim() ? value : fallback;
 }
 
 function addDays(date: Date, days: number) {

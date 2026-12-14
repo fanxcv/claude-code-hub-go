@@ -21,6 +21,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
+import { getTranslation } from "./get-translation";
 
 export type LimitType =
   | "limitRpm"
@@ -71,16 +72,6 @@ const LIMIT_TYPE_OPTIONS: Array<{ type: LimitType; fallbackLabel: string }> = [
 const QUICK_VALUES = [10, 50, 100, 500] as const;
 const SESSION_QUICK_VALUES = [0, 5, 10, 15, 20] as const;
 const RPM_QUICK_VALUES = [0, 30, 60, 120, 300] as const;
-
-function getTranslation(translations: Record<string, unknown>, path: string, fallback: string) {
-  const value = path.split(".").reduce<unknown>((acc, key) => {
-    if (acc && typeof acc === "object" && key in (acc as Record<string, unknown>)) {
-      return (acc as Record<string, unknown>)[key];
-    }
-    return undefined;
-  }, translations);
-  return typeof value === "string" && value.trim() ? value : fallback;
-}
 
 function isValidTime(value: string) {
   return /^\d{2}:\d{2}$/.test(value);
