@@ -70,6 +70,9 @@ type chatStreamDecoder struct {
 
 	usage      *Usage
 	stopReason *StopReason
+	// sawFrame 记录是否已消费过至少一个可解析、非错误、非终止哨兵的帧：零有效帧的上游
+	// （空正文、裸错误体、超限未转换、仅 [DONE]）不得在 Flush 补正常终止帧。
+	sawFrame bool
 }
 
 type chatOpenBlock struct {
@@ -111,6 +114,10 @@ func (d *chatStreamDecoder) Flush() []Chunk {
 		return nil
 	}
 	d.finished = true
+	if !d.sawFrame {
+		// 零有效帧：没有可交付内容，不得补正常尾（那会把空正文/裸错误伪装成完整回复）。
+		return []Chunk{{Kind: ChunkEnd, Failed: true}}
+	}
 	var out []Chunk
 	d.ensureStart(&out)
 	d.closeBlock(&out)
@@ -142,6 +149,7 @@ func (d *chatStreamDecoder) consumeFrame(frame SSEFrame, out *[]Chunk) {
 		*out = append(*out, Chunk{Kind: ChunkEnd, Failed: true})
 		return
 	}
+	d.sawFrame = true
 	d.ensureStart(out)
 
 	choices, hasChoices := payload.Get("choices")

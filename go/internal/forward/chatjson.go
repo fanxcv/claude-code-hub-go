@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
@@ -30,7 +31,9 @@ const chatJSONProbeChunk = 32 << 10
 //
 // 只认**真实完整的 Chat JSON**：错误体（无 choices[].message）、增量形状（choices[].delta）、
 // 非 JSON，以及被误标成 JSON 的 SSE 一律原样交回——已读字节会重新拼回去，一个字节都不丢。
-// 同线透传（plan.Conversion 为 nil）直接返回，既有 SSE 与同协议流量不会被缓冲。
+// **Content-Type 不可信**：错标成 text/event-stream 的完整 JSON 同样进入本路径（首读发现
+// 首个非空白字节不是 '{' 就原样交回，正常 SSE 不缓冲、不额外分配）。同线透传
+// （plan.Conversion 为 nil）直接返回。
 //
 // prebufferByteCap 是门控前缀字节上限（0 由调用方取默认）：分档与补全共用的探查预算取
 // min(正文上限, 它)+1，串行与竞速两条路径必须传同一个值。
@@ -38,7 +41,7 @@ func (d Deps) adaptChatJSONStream(response *dial.Response, plan *Plan, prebuffer
 	if response == nil || plan == nil || !plan.ClientStream || plan.Conversion == nil {
 		return
 	}
-	if plan.Protocol != convert.ProtocolOpenAIChat || isEventStream(response.Header) {
+	if plan.Protocol != convert.ProtocolOpenAIChat {
 		return
 	}
 
@@ -116,7 +119,10 @@ func (r *chatJSONStream) Read(p []byte) (int, error) {
 		}
 		switch state {
 		case chatJSONStreamUndecided:
-			r.decide()
+			// 首片优先读进调用方缓冲：正常 SSE 零拷贝原样返回。
+			if n, err, served := r.decide(p); served {
+				return n, err
+			}
 		case chatJSONStreamPassing:
 			return source.Read(p)
 		}
@@ -156,41 +162,72 @@ func (r *chatJSONStream) serveLocked(p []byte) (int, error, bool) {
 }
 
 // decide 在首次真正 Read 里完成分档；它会随源一起被 Close 立刻唤醒。
-func (r *chatJSONStream) decide() {
+//
+// 首读直接读进调用方缓冲：正常 SSE 的首片原样交回（零拷贝、零额外分配），只有首个非
+// 空白字节是 '{' 时才把已读字节交给有界探查继续确认。served 为 true 表示已交回首片。
+func (r *chatJSONStream) decide(p []byte) (int, error, bool) {
 	r.mu.Lock()
 	source, closed := r.source, r.closed
 	r.mu.Unlock()
 	if closed {
-		return
+		return 0, errChatJSONStreamClosed, true
 	}
 
-	payload, readErr, over := r.probe(source)
-	object, seen := hasJSONObjectPrefix(payload)
+	// 探查预算同样约束首读：调用方缓冲再大，从源读走的字节也不超过 min(正文上限, 前缀上限)+1。
+	want := p
+	if limit := r.probeBytes + 1; int64(len(want)) > limit {
+		want = want[:limit]
+	}
+	n, readErr := source.Read(want)
+	if n == 0 {
+		if readErr == nil {
+			// 无进展且无错误：状态不变，下一次 Read 再试。
+			return 0, nil, false
+		}
+		// 无字节的读错误：记住并交回一次，此后只回 EOF（不重读已终止的源）。
+		r.install(chatJSONStreamPassing, nil, readErr)
+		return 0, nil, false
+	}
+
+	object, seen := hasJSONObjectPrefix(want[:n])
+	if seen && !object {
+		// 首个非空白字节不是 '{'：不是完整 Chat JSON（正常 SSE / 非 JSON 正文）。
+		// 首片已在调用方缓冲里，原样交回，不拷贝、不缓冲。
+		r.install(chatJSONStreamPassing, nil, readErr)
+		return n, nil, true
+	}
+
+	// 首个非空白字节是 '{'（或首片只有空白）：把已读字节交给有界探查继续分档。
+	payload := append([]byte(nil), want[:n]...)
+	payload, readErr, over := r.probe(source, payload, readErr)
+	object, seen = hasJSONObjectPrefix(payload)
 	if !seen || !object || over {
 		// 非对象首字节（含误标成 JSON 的 SSE）或超过探查预算：不改写，原样交回。
 		r.install(chatJSONStreamPassing, payload, readErr)
-		return
+		return 0, nil, false
 	}
 	if readErr != nil && readErr != io.EOF {
 		// 读失败：已读字节与错误一并交回，不重读源、不把传输失败洗成正常流。
 		r.install(chatJSONStreamFailed, payload, readErr)
-		return
+		return 0, nil, false
 	}
 	if readErr != io.EOF {
 		// 无进展且无错误：剩余字节交给透传，不再探查。
 		r.install(chatJSONStreamPassing, payload, nil)
-		return
+		return 0, nil, false
 	}
 
 	frame, converted := chatCompletionToSSE(payload)
 	if !converted {
 		// EOF 已随末字节到达：必须记住它，回放后不得再读已终止的源。
 		r.install(chatJSONStreamPassing, payload, readErr)
-		return
+		return 0, nil, false
 	}
 	// 确认转换后才改头：未转换的正文保持原 Content-Type 与原字节。
-	// 改头发生在安装合成帧之前，故调用方读到首字节时头部已经是新值。
-	r.header.Set("Content-Type", "text/event-stream")
+	// 已被错标成 SSE 的头已是目标值，不重复改写（不碰共享头的既有值）。
+	if !strings.Contains(strings.ToLower(r.header.Get("Content-Type")), "text/event-stream") {
+		r.header.Set("Content-Type", "text/event-stream")
+	}
 	r.header.Del("Content-Length")
 	// 正文已被完整读走：关闭上游的责任随之转移给合成流；与 Close 共用同一次关源。
 	_ = r.closeSource()
@@ -198,23 +235,30 @@ func (r *chatJSONStream) decide() {
 	r.state = chatJSONStreamConverted
 	r.frame = frame
 	r.mu.Unlock()
+	return 0, nil, false
 }
 
 // probe 惰性读源，直到能分档、读到 EOF、或超出探查预算。
 //
-// 返回的 readErr 是源最后一次 Read 得到的错误（含与末字节同批到达的 EOF）：调用方必须
-// 随字节一起记住它，绝不能在回放后重读已终止的源。over 为真表示已读字节超过探查预算
-// （min(正文上限, 门控前缀上限)+1），此时不得改写。读取不持锁，Close 可随时关源打断。
-func (r *chatJSONStream) probe(source io.Reader) (payload []byte, readErr error, over bool) {
+// payload 是首读已从调用方缓冲取得的字节；返回其后的完整探查结果。readErr 是源最后一次
+// Read 得到的错误（含与末字节同批到达的 EOF）：调用方必须随字节一起记住它，绝不能在回放
+// 后重读已终止的源。over 为真表示已读字节超过探查预算（min(正文上限, 门控前缀上限)+1），
+// 此时不得改写。读取不持锁，Close 可随时关源打断。
+func (r *chatJSONStream) probe(source io.Reader, payload []byte, readErr error) ([]byte, error, bool) {
 	limit := r.probeBytes + 1
+	object, seen := hasJSONObjectPrefix(payload)
 	scratch := make([]byte, chatJSONProbeChunk)
-	object, seen := false, false
-	for int64(len(payload)) < limit {
+	for readErr == nil && int64(len(payload)) < limit {
+		if seen && !object {
+			// 首个非空白字节不是 '{'：误标成 JSON 的 SSE 读到这里就停。
+			return payload, nil, false
+		}
 		want := scratch
 		if remaining := limit - int64(len(payload)); remaining < int64(len(want)) {
 			want = want[:remaining]
 		}
 		n, err := source.Read(want)
+		readErr = err
 		if n > 0 {
 			got := want[:n]
 			payload = append(payload, got...)
@@ -223,20 +267,13 @@ func (r *chatJSONStream) probe(source io.Reader) (payload []byte, readErr error,
 			}
 		}
 		if int64(len(payload)) > r.probeBytes {
-			return payload, err, true
+			return payload, readErr, true
 		}
-		if err != nil {
-			return payload, err, false
-		}
-		if n == 0 {
-			return payload, nil, false
-		}
-		if seen && !object {
-			// 首个非空白字节不是 '{'：误标成 JSON 的 SSE 读到这里就停。
-			return payload, nil, false
+		if readErr != nil || n == 0 {
+			break
 		}
 	}
-	return payload, nil, true
+	return payload, readErr, int64(len(payload)) > r.probeBytes
 }
 
 // install 安装未转换的结局：payload 是尚未交付的原始字节，readErr 随前缀交回一次。
