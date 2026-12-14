@@ -315,9 +315,35 @@ func hasJSONObjectPrefix(prefix []byte) (object bool, seen bool) {
 // chatJSONProbe 只取「这是不是一份完整的 Chat 补全」所需的两个字段。
 type chatJSONProbe struct {
 	Choices []struct {
-		Message json.RawMessage `json:"message"`
-		Delta   json.RawMessage `json:"delta"`
+		Message jsonPresence `json:"message"`
+		Delta   jsonPresence `json:"delta"`
 	} `json:"choices"`
+}
+
+// jsonPresence 只记「字段是哪种 JSON 形状」，不留内容：探针此前用 json.RawMessage，
+// 每个 choice 都会把整条 message（可到整个正文大小）再复制一份。
+type jsonPresence uint8
+
+const (
+	jsonPresenceAbsent jsonPresence = iota
+	jsonPresenceNull
+	jsonPresenceObject
+	jsonPresenceOther
+)
+
+// UnmarshalJSON 只看首字节与 null，不另做解析：与 RawMessage 后 TrimSpace 判首字节同一语义。
+func (p *jsonPresence) UnmarshalJSON(data []byte) error {
+	switch trimmed := bytes.TrimSpace(data); {
+	case len(trimmed) == 0:
+		*p = jsonPresenceAbsent
+	case bytes.Equal(trimmed, []byte("null")):
+		*p = jsonPresenceNull
+	case trimmed[0] == '{':
+		*p = jsonPresenceObject
+	default:
+		*p = jsonPresenceOther
+	}
+	return nil
 }
 
 // chatCompletionToSSE 把完整的 Chat 补全正文折成 Chat SSE；不是完整补全时返回 false。
@@ -331,24 +357,25 @@ func chatCompletionToSSE(payload []byte) ([]byte, bool) {
 	}
 	complete := false
 	for _, choice := range probe.Choices {
-		if delta := bytes.TrimSpace(choice.Delta); len(delta) > 0 && string(delta) != "null" {
+		if choice.Delta != jsonPresenceAbsent && choice.Delta != jsonPresenceNull {
 			// 增量形状（chat.completion.chunk）：不是完整补全，交给既有路径。
 			return nil, false
 		}
-		if message := bytes.TrimSpace(choice.Message); len(message) > 0 && message[0] == '{' {
+		if choice.Message == jsonPresenceObject {
 			complete = true
 		}
 	}
 	if !complete {
 		return nil, false
 	}
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, payload); err != nil {
+	// 压缩直接压进带 data: 前缀的缓冲：载荷只写一遍，帧按实际长度+包络一次 Grow。
+	const envelopeLen = len("data: ") + len("\n\ndata: [DONE]\n\n")
+	var frame bytes.Buffer
+	frame.Grow(len(payload) + envelopeLen)
+	frame.WriteString("data: ")
+	if err := json.Compact(&frame, payload); err != nil {
 		return nil, false
 	}
-	frame := make([]byte, 0, compact.Len()+32)
-	frame = append(frame, "data: "...)
-	frame = append(frame, compact.Bytes()...)
-	frame = append(frame, "\n\ndata: [DONE]\n\n"...)
-	return frame, true
+	frame.WriteString("\n\ndata: [DONE]\n\n")
+	return frame.Bytes(), true
 }
