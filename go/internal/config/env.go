@@ -113,7 +113,6 @@ var envSpecs = []envSpec{
 	{name: "LANGFUSE_SAMPLE_RATE", field: "LangfuseSampleRate", kind: kindNumber, def: "1", hasMin: true, min: 0, hasMax: true, max: 1},
 	{name: "LANGFUSE_SECRET_KEY", field: "LangfuseSecretKey", kind: kindOptionalString},
 	{name: "LOG_LEVEL", field: "LogLevel", kind: kindEnum, def: "info", enum: []string{"fatal", "error", "warn", "info", "debug", "trace"}},
-	// MAX_RETRY_ATTEMPTS_DEFAULT：Go 侧无消费方（重试/竞速次数由 route 与 forward 决策）；属 Node 契约残留，保留以维持 env-parity 对账。
 	{name: "MAX_RETRY_ATTEMPTS_DEFAULT", field: "MaxRetryAttemptsDefault", kind: kindNumber, def: "2", hasMin: true, min: 1, hasMax: true, max: 10},
 	{name: "MESSAGE_REQUEST_ASYNC_BATCH_SIZE", field: "MessageRequestAsyncBatchSize", kind: kindOptionalNumber, isInt: true, hasMin: true, min: 1, hasMax: true, max: 2000},
 	{name: "MESSAGE_REQUEST_ASYNC_FLUSH_INTERVAL_MS", field: "MessageRequestAsyncFlushIntervalMS", kind: kindOptionalNumber, isInt: true, hasMin: true, min: 10, hasMax: true, max: 60000},

@@ -12,6 +12,7 @@ import (
 	"github.com/fanxcv/claude-code-hub-go/go/internal/config"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/dataplane"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/dial"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/route"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/session"
@@ -152,6 +153,11 @@ func openDataPlane(ctx context.Context, options dataPlaneOptions) (http.Handler,
 		MaxInflightBytes: options.Cfg.MaxInflightBytes,
 		// 租约结算：由限流实例兼任（判定与结算必须落在同一组键上，见 leaseSettlerFor）。
 		LeaseSettler: leaseSettlerFor(rateLimiter),
+		// 同家重试的默认次数上限（MAX_RETRY_ATTEMPTS_DEFAULT，含首发；供应商显式
+		// maxRetryAttempts 仍优先）。不接的话运维改这个变量静默无效，尝试次数恒为 2。
+		Limits: forward.Limits{
+			DefaultRetryAttempts: int(options.Cfg.Env.MaxRetryAttemptsDefault),
+		},
 		// 新行信号：不装配时照旧写库、只是不发信号（前端仍可用轮询），不静默错数。
 		NewRows: usageRows,
 		// 终态上报：拿到行 id 且赢得终态后交给出站观测面（未配 key 时为空接口）。

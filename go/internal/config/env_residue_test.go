@@ -28,7 +28,6 @@ var envSpecResidue = []envResidueEntry{
 	{"DetachedStreamMeteringReserveBytes", "分离流未实现，Go 侧无计量预留"},
 	{"EnableCircuitBreakerOnNetworkErrors", "Go 侧熔断只按响应状态判定，无「网络错误单独触发」分支"},
 	{"EnableProviderCache", "Go 侧无供应商级响应缓存功能"},
-	{"MaxRetryAttemptsDefault", "Go 侧重试/竞速次数由 route 与 forward 决策，不读此 env"},
 	{"ReplayLiveDedupEnabled", "Go 侧回放无「实时去重」语义"},
 	{"ReplayMaxDetachedMS", "Go 侧回放无分离时长语义"},
 	{"SessionResponseBodyDedupEnabled", "Go 侧无会话响应体去重布局"},
