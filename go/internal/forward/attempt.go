@@ -906,7 +906,9 @@ func (d Deps) completeResponse(
 ) (*attemptResponse, *Failure) {
 	limits := d.Limits.withDefaults()
 
-	body, oversized, readErr := readAllBounded(response.Body, limits.MaxResponseBytes)
+	body, oversized, readErr := readAllBounded(
+		response.Body, limits.MaxResponseBytes, responseBodyHint(response.Header, limits.MaxResponseBytes),
+	)
 	if readErr != nil {
 		if errors.Is(readErr, context.DeadlineExceeded) {
 			return nil, &Failure{

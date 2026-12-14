@@ -1,9 +1,13 @@
 package forward
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -147,15 +151,19 @@ func truncateBody(body []byte, limit int64) (string, bool) {
 
 // readAllBounded 读取至多 limit 字节；超限即停止读取并报告截断。
 //
+// hint 是上游声明的正文长度（见 responseBodyHint），用于一次分配读缓冲：io.ReadAll 的
+// 倍增扩容会把同一份正文复制数遍（256 KiB 响应约 24 次分配、1 MiB 约 30 次）。hint 只是
+// 容量提示，实际读取仍以 limit 与真实字节为准。
+//
 // 与 io.ReadAll 的差别在于：超限时不会把剩余内容继续读进内存，从而让上层能按分类决定
 // 是否值得继续。
-func readAllBounded(reader io.Reader, limit int64) ([]byte, bool, error) {
+func readAllBounded(reader io.Reader, limit, hint int64) ([]byte, bool, error) {
 	if limit <= 0 {
-		data, err := io.ReadAll(reader)
+		data, err := readAllHinted(reader, hint)
 		return data, false, err
 	}
 	limited := io.LimitReader(reader, limit+1)
-	data, err := io.ReadAll(limited)
+	data, err := readAllHinted(limited, hint)
 	if err != nil {
 		return data, false, err
 	}
@@ -163,4 +171,50 @@ func readAllBounded(reader io.Reader, limit int64) ([]byte, bool, error) {
 		return data[:limit], true, nil
 	}
 	return data, false, nil
+}
+
+// readAllHinted 按 hint 预分配读缓冲；hint <= 0 时退回 io.ReadAll。
+func readAllHinted(reader io.Reader, hint int64) ([]byte, error) {
+	if hint <= 0 {
+		return io.ReadAll(reader)
+	}
+	// 多留一个 MinRead：ReadFrom 每轮要求至少 512 字节空闲，恰好等于正文长度的容量会在
+	// 读到末尾后再翻倍一次。留出这 512 字节，读完即遇 EOF。
+	capacity := hint
+	if capacity <= math.MaxInt64-int64(bytes.MinRead) {
+		capacity += bytes.MinRead
+	}
+	buffer := bytes.NewBuffer(make([]byte, 0, capacity))
+	if _, err := buffer.ReadFrom(reader); err != nil {
+		return buffer.Bytes(), err
+	}
+	return buffer.Bytes(), nil
+}
+
+// maxResponseBodyHint 是预分配读缓冲的提示上限：超过 1 MiB 的响应按增长读取。
+//
+// 上游的 content-length 不可信，而响应正文没有像入站正文那样的进程级准入预算；
+// 虚报一个巨大长度不应让我们先占一大块内存。1 MiB 覆盖绝大多数非流式响应，
+// 更大的响应多几次扩容仍远小于虚报长度的代价。
+const maxResponseBodyHint = 1 << 20
+
+// responseBodyHint 给出上游声明的正文长度，用于预分配读缓冲。
+//
+// 先夹到 limit+1（本函数会读到的最多字节），再夹到 maxResponseBodyHint；
+// 非法或缺失时返回 0（不预分配）。
+func responseBodyHint(header http.Header, limit int64) int64 {
+	if header == nil {
+		return 0
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(header.Get("Content-Length")), 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	if limit > 0 && n > limit+1 {
+		n = limit + 1
+	}
+	if n > maxResponseBodyHint {
+		n = maxResponseBodyHint
+	}
+	return n
 }

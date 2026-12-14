@@ -318,6 +318,63 @@ func TestBodyAccessorPatchSkipsUnchangedMembers(t *testing.T) {
 }
 
 // TestBodyAccessorPatchRepeatedStore 钉住多次 Store：每次都以入站原文为底本重算，结果幂等。
+// TestBodyAccessorPatchRepeatedStoreRebases 钉住「补丁字节成为下一版基线」后的语义：
+// 改回原值必须重新写回，未改动成员的原始字节（含转义与空白）仍逐字保留。
+//
+// 为何必须钉：基线换成补丁字节时若不同步重算值指纹，「改回原值」会被判成未改动，出站
+// 停在上一版；而这只在第二次 Store 才出现，单次改写的用例盖不住。
+func TestBodyAccessorPatchRepeatedStoreRebases(t *testing.T) {
+	payload := "{\n  \"zeta\" : \"<x>\",\n  \"messages\" : [ {\"role\":\"user\"} ],\n  \"b\" : 1\n}"
+	accessor := newBodyAccessorForTest(t, payload)
+
+	first := storeAndBytes(t, accessor, func(tree map[string]any) { tree["b"] = 2 })
+	if !strings.Contains(string(first), `"zeta" : "<x>"`) {
+		t.Fatalf("首次改写应保留未改动成员的原始字节: %q", first)
+	}
+
+	// 第二次改回原值：基线已换成上一版补丁，指纹必须随之更新，否则会被判成未改动、
+	// 出站停在上一版的 2。
+	got := storeAndBytes(t, accessor, func(tree map[string]any) { tree["b"] = 1 })
+	if !strings.Contains(string(got), `"b" : 1`) {
+		t.Fatalf("改回原值未写回（基线/指纹未同步）: %q", got)
+	}
+	if !strings.Contains(string(got), `"zeta" : "<x>"`) {
+		t.Fatalf("第二次改写应保留未改动成员的原始字节: %q", got)
+	}
+	assertValidJSONObject(t, got)
+
+	// 基线换成补丁后仍可增删成员。
+	added := storeAndBytes(t, accessor, func(tree map[string]any) { tree["prompt_cache_key"] = "k" })
+	if !strings.Contains(string(added), `"prompt_cache_key":"k"`) {
+		t.Fatalf("基线换位后新增成员未写入: %q", added)
+	}
+	deleted := storeAndBytes(t, accessor, func(tree map[string]any) { delete(tree, "zeta") })
+	if strings.Contains(string(deleted), `"zeta"`) {
+		t.Fatalf("基线换位后删除成员未生效: %q", deleted)
+	}
+	assertValidJSONObject(t, deleted)
+}
+
+// TestBodyAccessorPatchEmptyBodyRepeatedStore 钉住空正文也能连续改写：空体走的是
+// 「没有指纹器」的旧分支，而补丁基线换位后第二次 Store 会真正用到它。
+func TestBodyAccessorPatchEmptyBodyRepeatedStore(t *testing.T) {
+	accessor := newBodyAccessorForTest(t, "")
+	first := storeAndBytes(t, accessor, func(tree map[string]any) { tree["a"] = 1 })
+	if string(first) != `{"a":1}` {
+		t.Fatalf("空正文首次改写出错: %q", first)
+	}
+	second := storeAndBytes(t, accessor, func(tree map[string]any) {
+		tree["b"] = map[string]any{"k": 2}
+	})
+	got := assertValidJSONObject(t, second)
+	if got["a"] != float64(1) {
+		t.Fatalf("第二次改写丢了已有成员: %q", second)
+	}
+	if _, ok := got["b"].(map[string]any); !ok {
+		t.Fatalf("第二次改写丢了新增对象成员: %q", second)
+	}
+}
+
 func TestBodyAccessorPatchRepeatedStore(t *testing.T) {
 	payload := `{"a":"<x>","b":1}`
 	accessor := newBodyAccessorForTest(t, payload)

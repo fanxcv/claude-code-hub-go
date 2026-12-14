@@ -1,10 +1,12 @@
 package guard
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sync"
 
@@ -159,18 +161,21 @@ func NewBodyAccessor(ctx *pctx.Context, options BodyAccessOptions) (*BodyAccesso
 	}
 	defer reader.Close()
 
-	payload, err := io.ReadAll(reader)
+	payload, err := readBody(reader, decodedHint)
 	if err != nil {
-		// ReadAll 在出错时仍返回已读出的前缀：那就是已交到我们手上的解压后字节。
+		// 读体在出错时仍返回已读出的前缀：那就是已交到我们手上的解压后字节。
 		return nil, newBodyFailure(
 			classifyIngressFailure(err), counted.BytesRead(), int64(len(payload)), err,
 		)
 	}
 	if len(payload) == 0 {
 		// 空体：解析成空对象而不是报错，与 Node 的 `{}` 语义一致（无正文的端点也会走到守卫）。
+		// 仍建指纹器：后续 Store 可能给空对象加键，补丁路径要用它做值指纹。
+		digester := newBodyDigester()
 		owned = true
 		return &BodyAccessor{
-			tree: map[string]any{}, original: payload, readBytes: counted.BytesRead(), lease: lease,
+			tree: map[string]any{}, original: payload, digester: digester,
+			digests: map[string]uint64{}, readBytes: counted.BytesRead(), lease: lease,
 		}, nil
 	}
 
@@ -195,6 +200,26 @@ func NewBodyAccessor(ctx *pctx.Context, options BodyAccessOptions) (*BodyAccesso
 		decodedBytes: int64(len(payload)),
 		lease:        lease,
 	}, nil
+}
+
+// readBody 读完整正文。已知解压后长度时按该长度一次分配，避免 io.ReadAll 的倍增扩容
+// （13 MiB 正文会多复制约 26 MiB）。hint 只来自无编码时的 content-length，准入已按同一
+// 数字记账；带编码时 PeekSize 给 -1，这里退回 io.ReadAll 而不猜压缩比。
+func readBody(reader io.Reader, hint int64) ([]byte, error) {
+	if hint <= 0 {
+		return io.ReadAll(reader)
+	}
+	// 多留一个 MinRead：ReadFrom 每轮要求至少 512 字节空闲，恰好等于正文长度的容量会在
+	// 读到末尾后再翻倍一次（8 MiB 正文多分配 8 MiB）。留出这 512 字节，读完即遇 EOF。
+	capacity := hint
+	if capacity <= math.MaxInt64-int64(bytes.MinRead) {
+		capacity += bytes.MinRead
+	}
+	buffer := bytes.NewBuffer(make([]byte, 0, capacity))
+	if _, err := buffer.ReadFrom(reader); err != nil {
+		return buffer.Bytes(), err
+	}
+	return buffer.Bytes(), nil
 }
 
 // BodyFailureKind 是「正文不可用」的细分原因，取值即日志字段 failureKind。
@@ -381,7 +406,12 @@ func (a *BodyAccessor) Bytes() ([]byte, error) {
 func (a *BodyAccessor) patchLocked() ([]byte, error) {
 	layout, err := scanBodyLayout(a.original)
 	if err != nil {
-		return appendEncodedJSON(nil, a.tree)
+		encoded, encodeErr := appendEncodedJSON(nil, a.tree)
+		if encodeErr != nil {
+			return nil, encodeErr
+		}
+		a.rebaseLocked(encoded)
+		return encoded, nil
 	}
 	changed := make(map[string]bool, len(layout.members))
 	rewritten := 0
@@ -404,9 +434,27 @@ func (a *BodyAccessor) patchLocked() ([]byte, error) {
 		}
 		return a.original, nil
 	}
-	return appendPatchedObject(a.digester, make([]byte, 0, len(a.original)+64), a.original, layout, a.tree, func(key string) bool {
+	patched, err := appendPatchedObject(a.digester, make([]byte, 0, len(a.original)+64), a.original, layout, a.tree, func(key string) bool {
 		return changed[key]
 	})
+	if err != nil {
+		return nil, err
+	}
+	a.rebaseLocked(patched)
+	return patched, nil
+}
+
+// rebaseLocked 把刚物化的出站字节换成后续补丁的基线，丢掉入站原字节。
+//
+// 为什么可以丢：Bytes 在 Store 之后只可能返回补丁字节，原文不再有读者；而后续 Store 需要的是
+// 「上一版出站字节 + 与之对齐的值指纹」，不是客户端原字节。不换基线时同一份正文会以原文与
+// 补丁两份常驻到请求终态（实测改写后稳态 2× 正文），换基线后只剩一份。
+//
+// 指纹必须同步重算：它是「成员值是否变过」的对照基线，基线换了而指纹不换会把「改回原值」
+// 误判成未改动，出站就会停在上一版。
+func (a *BodyAccessor) rebaseLocked(bytes []byte) {
+	a.original = bytes
+	a.digests = a.digester.digestBodyMembers(a.tree)
 }
 
 // Factory 返回绑定到本访问器的工厂。
