@@ -319,6 +319,18 @@ func (p *Pools) UpsertCloudPricingCatalog(ctx context.Context, input CloudPricin
 	return nil
 }
 
+// InvalidateCloudPricingCatalogVersion 在重放前清除同指纹完成标记，保留目录元数据。
+func (p *Pools) InvalidateCloudPricingCatalogVersion(ctx context.Context, version string) error {
+	pool, err := p.Writer()
+	if err != nil {
+		return err
+	}
+	if _, err := pool.Exec(ctx, "UPDATE cloud_pricing_catalog SET version = '' WHERE version = $1", version); err != nil {
+		return fmt.Errorf("store: 失效价格目录版本失败: %w", err)
+	}
+	return nil
+}
+
 // CloudPricingCatalogRow 是 cloud_pricing_catalog 的最新一行。
 //
 // Vendors 是原样透传的 jsonb（Node 的 getCloudPricingCatalog 也是把该列直接当 JS 值给出），

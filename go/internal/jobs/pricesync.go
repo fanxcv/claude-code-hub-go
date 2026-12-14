@@ -31,6 +31,8 @@ import (
 //  5. 整表切换：删除本次表内不存在的非 manual 行
 //  6. 写 cloud_pricing_catalog（版本指纹 + provider 字典 + vendor 汇总 + 实际云端行数）
 //
+// 同版本重放先失效完成标记，整表写成功后才执行 5、6。
+//
 // 与 Node 的差异（有意为之，见 internal/jobs/README.md）：
 //   - 新增 PG advisory 锁（Node 只有进程内去重），使多实例只跑一个。
 //   - 每 ProgressEvery 个模型记一条 job_progress，便于观察 1.1 万行的长任务。
@@ -87,6 +89,8 @@ type priceStore interface {
 	CountCloudModelPrices(ctx context.Context) (int, error)
 	GetCloudPricingCatalog(ctx context.Context) (*store.CloudPricingCatalogRow, error)
 	UpsertCloudPricingCatalog(ctx context.Context, input store.CloudPricingCatalogInput) error
+	// 失效同指纹的目录版本（置空），使下一轮重放而不是短路；其余元数据保留。
+	InvalidateCloudPricingCatalogVersion(ctx context.Context, version string) error
 }
 
 // lockAcquirer 申请 leader 锁；返回的 release 在任务结束时调用。
@@ -271,22 +275,16 @@ func (s *PriceSyncer) RunOnce(ctx context.Context) (*PriceUpdateResult, error) {
 		return nil, err
 	}
 
-	// 整表切换：清理云端已不存在的非 manual 行（含旧版价格表遗留行）。
-	// 失败只告警：价格已写入，收尾失败不该把整轮判为失败（与 Node 一致）。
-	if removed, cleanupErr := s.store.DeleteCloudPricesNotIn(ctx, modelNames(converted.Models)); cleanupErr != nil {
-		s.logger.Warn("price_sync_stale_cleanup_failed", map[string]any{"error": cleanupErr.Error()})
-	} else if removed > 0 {
-		s.logger.Info("price_sync_stale_rows_removed", map[string]any{"removed": removed})
+	published, err := s.finishSync(ctx, converted, result)
+	if err != nil {
+		return nil, err
 	}
-
-	// 目录写入同样只告警：它是版本短路的依据，不是计费数据。
-	if err := s.writeCatalog(ctx, converted); err != nil {
-		s.logger.Warn("price_sync_catalog_write_failed", map[string]any{"error": err.Error()})
+	// 只有整表成功收尾的一轮才推进节流位：部分失败或收尾失败都必须让下一轮照常重放。
+	if published {
+		s.throttleMu.Lock()
+		s.lastSyncedAt = time.Now()
+		s.throttleMu.Unlock()
 	}
-
-	s.throttleMu.Lock()
-	s.lastSyncedAt = time.Now()
-	s.throttleMu.Unlock()
 
 	s.logger.Info("price_sync_completed", map[string]any{
 		"added":            len(result.Added),
@@ -298,6 +296,32 @@ func (s *PriceSyncer) RunOnce(ctx context.Context) (*PriceUpdateResult, error) {
 		"elapsedMs":        time.Since(started).Milliseconds(),
 	})
 	return result, nil
+}
+
+// 部分成功时保留已写行，不清理旧价、不发布完成标记。
+func (s *PriceSyncer) finishSync(
+	ctx context.Context,
+	converted *ConvertedCptTable,
+	result *PriceUpdateResult,
+) (bool, error) {
+	if len(result.Failed) > 0 {
+		s.logger.Warn("price_sync_partial_retry_pending", map[string]any{
+			"failed": len(result.Failed), "version": converted.Version,
+		})
+		return false, nil
+	}
+
+	// 整表切换：清理云端已不存在的非 manual 行（含旧版价格表遗留行）。
+	if removed, err := s.store.DeleteCloudPricesNotIn(ctx, modelNames(converted.Models)); err != nil {
+		return false, fmt.Errorf("云端价格表清理失败：%w", err)
+	} else if removed > 0 {
+		s.logger.Info("price_sync_stale_rows_removed", map[string]any{"removed": removed})
+	}
+
+	if err := s.writeCatalog(ctx, converted); err != nil {
+		return false, fmt.Errorf("云端价格表目录写入失败：%w", err)
+	}
+	return true, nil
 }
 
 // fetchTable 拉取价格表正文（cloud-price-table.ts:63 fetchCloudPriceTableJson）。
@@ -617,6 +641,12 @@ func (s *PriceSyncer) apply(
 				"failed":    len(result.Failed),
 				"elapsedMs": time.Since(started).Milliseconds(),
 			})
+		}
+	}
+	// 部分写入可能刚好恢复旧目录的行数；先失效，避免中断后重放被短路。
+	if converted.Version != "" {
+		if err := s.store.InvalidateCloudPricingCatalogVersion(ctx, versionFingerprint(converted.Version)); err != nil {
+			return nil, fmt.Errorf("云端价格目录失效失败: %w", err)
 		}
 	}
 	s.applyWrites(ctx, pending, result)

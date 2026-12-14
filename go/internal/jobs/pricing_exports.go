@@ -41,8 +41,7 @@ func (s *PriceSyncer) LoadConvertedTable(ctx context.Context) (*ConvertedCptTabl
 // SyncNow 复刻 syncLiteLLMPrices → applyConvertedCloudPriceTable 的即时同步：
 // 无 leader 锁、无版本短路，整表写入 + 清理云端下线行 + 写目录。
 //
-// 与 background 任务同样的两条「只告警不失败」：清理与目录写入失败不把整轮判失败
-// （价格已入库，收尾失败不该让用户看到失败）。
+// 模型已写入时仍返回逐项分类；收尾失败告警，未发布的版本由后台重试。
 func (s *PriceSyncer) SyncNow(ctx context.Context) (*PriceUpdateResult, error) {
 	converted, err := s.LoadConvertedTable(ctx)
 	if err != nil {
@@ -61,14 +60,8 @@ func (s *PriceSyncer) SyncNow(ctx context.Context) (*PriceUpdateResult, error) {
 		return nil, errors.New("云端价格表写入失败：返回结果为空")
 	}
 
-	if removed, cleanupErr := s.store.DeleteCloudPricesNotIn(ctx, modelNames(converted.Models)); cleanupErr != nil {
-		s.logger.Warn("price_sync_stale_cleanup_failed", map[string]any{"error": cleanupErr.Error()})
-	} else if removed > 0 {
-		s.logger.Info("price_sync_stale_rows_removed", map[string]any{"removed": removed})
-	}
-
-	if err := s.writeCatalog(ctx, converted); err != nil {
-		s.logger.Warn("price_sync_catalog_write_failed", map[string]any{"error": err.Error()})
+	if _, err := s.finishSync(ctx, converted, result); err != nil {
+		s.logger.Warn("price_sync_finalize_failed", map[string]any{"error": err.Error()})
 	}
 
 	return result, nil

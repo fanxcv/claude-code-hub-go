@@ -30,8 +30,16 @@ type fakePriceStore struct {
 	upserts       []string
 	deleteKeep    []string
 	catalogWrites []store.CloudPricingCatalogInput
-	// failInsert 用于让特定模型写入失败（Node 的 failed 分类）。
+	// invalidatedVersions 记下「置空目录版本」的调用（参数是版本指纹）。
+	invalidatedVersions []string
+	// failInsert / failUpsert 用于让特定模型写入失败（Node 的 failed 分类）。
 	failInsert map[string]bool
+	failUpsert map[string]bool
+	// 收尾失败注入：清理、计数、目录写、目录失效。
+	failCleanup      bool
+	failCount        bool
+	failCatalogWrite bool
+	failInvalidate   bool
 	// 调用计数：钉住「正常路径只走批量原语、逐条只用于失败后的退化写」。
 	batchInsertCalls  int
 	batchReplaceCalls int
@@ -44,6 +52,7 @@ func newFakePriceStore() *fakePriceStore {
 		manualNames: map[string]struct{}{},
 		existing:    map[string]store.PriceSyncExistingRow{},
 		failInsert:  map[string]bool{},
+		failUpsert:  map[string]bool{},
 	}
 }
 
@@ -67,6 +76,9 @@ func (f *fakePriceStore) InsertModelPrice(_ context.Context, modelName string, _
 
 func (f *fakePriceStore) AdminUpsertModelPrice(_ context.Context, modelName string, _ json.RawMessage, _ string) (store.AdminModelPrice, error) {
 	f.rowUpsertCalls++
+	if f.failUpsert[modelName] {
+		return store.AdminModelPrice{}, errors.New("替换失败（测试注入）")
+	}
 	f.upserts = append(f.upserts, modelName)
 	return store.AdminModelPrice{ModelName: modelName}, nil
 }
@@ -90,7 +102,12 @@ func (f *fakePriceStore) InsertModelPrices(_ context.Context, writes []store.Mod
 
 func (f *fakePriceStore) ReplaceModelPrices(_ context.Context, writes []store.ModelPriceWrite) error {
 	f.batchReplaceCalls++
-	// 与逐条 AdminUpsertModelPrice 同口径：本替身不对替换注入失败。
+	// 与批量插入同口径：任一条不可写就整批不落副作用地失败。
+	for _, write := range writes {
+		if f.failUpsert[write.ModelName] {
+			return errors.New("批量替换失败（测试注入）")
+		}
+	}
 	for _, write := range writes {
 		f.upserts = append(f.upserts, write.ModelName)
 	}
@@ -98,11 +115,17 @@ func (f *fakePriceStore) ReplaceModelPrices(_ context.Context, writes []store.Mo
 }
 
 func (f *fakePriceStore) DeleteCloudPricesNotIn(_ context.Context, keep []string) (int64, error) {
+	if f.failCleanup {
+		return 0, errors.New("清理失败（测试注入）")
+	}
 	f.deleteKeep = append([]string(nil), keep...)
 	return 0, nil
 }
 
 func (f *fakePriceStore) CountCloudModelPrices(context.Context) (int, error) {
+	if f.failCount {
+		return 0, errors.New("计数失败（测试注入）")
+	}
 	return f.cloudCount, nil
 }
 
@@ -111,9 +134,24 @@ func (f *fakePriceStore) GetCloudPricingCatalog(context.Context) (*store.CloudPr
 }
 
 func (f *fakePriceStore) UpsertCloudPricingCatalog(_ context.Context, input store.CloudPricingCatalogInput) error {
+	if f.failCatalogWrite {
+		return errors.New("目录写入失败（测试注入）")
+	}
 	f.catalogWrites = append(f.catalogWrites, input)
 	f.catalog = &store.CloudPricingCatalogRow{
 		Version: input.Version, Currency: input.Currency, ModelCount: input.ModelCount,
+	}
+	return nil
+}
+
+func (f *fakePriceStore) InvalidateCloudPricingCatalogVersion(_ context.Context, version string) error {
+	if f.failInvalidate {
+		return errors.New("目录失效失败（测试注入）")
+	}
+	f.invalidatedVersions = append(f.invalidatedVersions, version)
+	// 与真库同语义：只把同指纹那一行的 version 置空，其余元数据保留。
+	if f.catalog != nil && f.catalog.Version == version {
+		f.catalog.Version = ""
 	}
 	return nil
 }
@@ -577,4 +615,254 @@ func TestPriceSyncFallsBackToRowByRowOnBatchFailure(t *testing.T) {
 	if slices.Contains(result.Added, "sonnet-4-5") {
 		t.Fatalf("注入失败的行不该出现在 added：%v", result.Added)
 	}
+}
+
+// priceSyncSucceeded 读节流位：它是一轮「成功收尾」的外部可观察标记。
+func priceSyncSucceeded(syncer *PriceSyncer) bool {
+	syncer.throttleMu.Lock()
+	defer syncer.throttleMu.Unlock()
+	return !syncer.lastSyncedAt.IsZero()
+}
+
+// TestPriceSyncPartialRetry 钉住收尾语义：一轮有模型写失败就不得清理、不得发布目录，
+// 而要失效同指纹的旧标记，使下一轮同版重放补齐；补齐轮才发布，之后才恢复短路。
+//
+// 改前的缺陷：失败轮仍然写目录（版本指纹 + 当轮实际行数），下一轮同版本同计数直接短路，
+// 失败的行永远补不上；替换失败时行数与上一版相等，连计数失配的线索都没有。
+func TestPriceSyncPartialRetry(t *testing.T) {
+	t.Run("插入失败后重放补齐再轮零写", func(t *testing.T) {
+		fake := newFakePriceStore()
+		fake.failInsert["sonnet-4-5"] = true
+		syncer := newPriceSyncFixture(t, fake, cptFixture("v1"))
+
+		first, err := syncer.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("单模型失败不应让整轮报错: %v", err)
+		}
+		if len(first.Failed) != 1 || first.Failed[0] != "sonnet-4-5" {
+			t.Fatalf("失败分类应为 sonnet-4-5, 实际 %v", first.Failed)
+		}
+		if !slices.Contains(first.Added, "claude-sonnet-4-5") {
+			t.Fatalf("成功行应保留分类, 实际 added=%v", first.Added)
+		}
+		if fake.deleteKeep != nil {
+			t.Fatalf("部分失败轮不得清理下线行, 实际 keep=%v", fake.deleteKeep)
+		}
+		if len(fake.catalogWrites) != 0 {
+			t.Fatalf("部分失败轮不得发布目录, 实际 %+v", fake.catalogWrites)
+		}
+		if len(fake.invalidatedVersions) != 1 || fake.invalidatedVersions[0] != "v1+cvt1" {
+			t.Fatalf("应失效同指纹旧标记 v1+cvt1, 实际 %v", fake.invalidatedVersions)
+		}
+		if priceSyncSucceeded(syncer) {
+			t.Fatal("部分失败轮不得推进节流成功态")
+		}
+
+		delete(fake.failInsert, "sonnet-4-5")
+		second, err := syncer.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("补齐轮失败: %v", err)
+		}
+		if len(second.Failed) != 0 || !slices.Contains(second.Added, "sonnet-4-5") {
+			t.Fatalf("同版重放必须补齐失败行, 实际 %+v", second)
+		}
+		if len(fake.catalogWrites) != 1 {
+			t.Fatalf("补齐轮应发布一次目录, 实际 %d", len(fake.catalogWrites))
+		}
+		published := fake.catalogWrites[0]
+		// 目录行数取写库后的实际行数，短路也按它判。
+		if published.Version != "v1+cvt1" || published.ModelCount != fake.cloudCount {
+			t.Fatalf("目录应为 v1+cvt1 / %d 行, 实际 %q / %d",
+				fake.cloudCount, published.Version, published.ModelCount)
+		}
+		if !priceSyncSucceeded(syncer) {
+			t.Fatal("补齐轮应推进节流成功态")
+		}
+
+		inserts, writes, invalidations := len(fake.inserts), len(fake.catalogWrites), len(fake.invalidatedVersions)
+		third, err := syncer.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("第三轮失败: %v", err)
+		}
+		if third.Total != published.ModelCount || len(third.Added) != 0 || len(third.Updated) != 0 {
+			t.Fatalf("第三轮应短路为全部 unchanged（Total 取目录行数）, 实际 %+v", third)
+		}
+		if len(fake.inserts) != inserts || len(fake.catalogWrites) != writes ||
+			len(fake.invalidatedVersions) != invalidations {
+			t.Fatal("第三轮必须零写")
+		}
+	})
+
+	t.Run("等量替换失败后重放", func(t *testing.T) {
+		fake := newFakePriceStore()
+		// 三行都在库里（来源不同 → 判替换），替换前后行数都是 3：计数永远相等。
+		for _, name := range []string{"claude-sonnet-4-5", "manual-model", "sonnet-4-5"} {
+			fake.existing[name] = store.PriceSyncExistingRow{
+				ModelName: name, Source: "litellm", PriceData: json.RawMessage(`{"mode": "chat"}`),
+			}
+		}
+		fake.cloudCount = 3
+		fake.failUpsert["claude-sonnet-4-5"] = true
+		syncer := newPriceSyncFixture(t, fake, cptFixture("v1"))
+
+		first, err := syncer.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("单模型失败不应让整轮报错: %v", err)
+		}
+		if len(first.Failed) != 1 || first.Failed[0] != "claude-sonnet-4-5" {
+			t.Fatalf("失败分类应为 claude-sonnet-4-5, 实际 %v", first.Failed)
+		}
+		if fake.deleteKeep != nil || len(fake.catalogWrites) != 0 {
+			t.Fatalf("部分失败轮不得清理或发布: keep=%v catalog=%+v", fake.deleteKeep, fake.catalogWrites)
+		}
+
+		delete(fake.failUpsert, "claude-sonnet-4-5")
+		fake.upserts = nil
+		second, err := syncer.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("重放轮失败: %v", err)
+		}
+		if len(second.Failed) != 0 || !slices.Contains(fake.upserts, "claude-sonnet-4-5") {
+			t.Fatalf("等量重放必须真的替换失败行: failed=%v upserts=%v", second.Failed, fake.upserts)
+		}
+		if len(fake.catalogWrites) != 1 || fake.catalogWrites[0].ModelCount != 3 {
+			t.Fatalf("补齐轮应发布 3 行目录, 实际 %+v", fake.catalogWrites)
+		}
+	})
+
+	t.Run("同指纹旧标记被失效而不误命中", func(t *testing.T) {
+		fake := newFakePriceStore()
+		fake.catalog = &store.CloudPricingCatalogRow{Version: "v1+cvt1", Currency: "USD", ModelCount: 2}
+		fake.cloudCount = 2
+		fake.existing["claude-sonnet-4-5"] = store.PriceSyncExistingRow{
+			ModelName: "claude-sonnet-4-5", Source: "litellm", PriceData: json.RawMessage(`{"mode": "chat"}`),
+		}
+		fake.existing["manual-model"] = store.PriceSyncExistingRow{
+			ModelName: "manual-model", Source: "litellm", PriceData: json.RawMessage(`{"mode": "chat"}`),
+		}
+		fake.failInsert["sonnet-4-5"] = true
+		syncer := newPriceSyncFixture(t, fake, cptFixture("v1"))
+		// 显式覆盖列表会让两级短路都不生效（既有语义），于是「旧标记仍然在库」与
+		// 「本轮仍会写失败」可以同时出现：这正是失效要处理的组合。
+		syncer.overwriteManual = []string{"manual-model"}
+
+		if _, err := syncer.RunOnce(context.Background()); err != nil {
+			t.Fatalf("部分失败轮不应报错: %v", err)
+		}
+		if fake.catalog == nil || fake.catalog.Version != "" {
+			t.Fatalf("同指纹旧标记应被置空, 实际 %+v", fake.catalog)
+		}
+		if fake.catalog.Currency != "USD" || fake.catalog.ModelCount != 2 {
+			t.Fatalf("失效只清版本, 其余元数据必须保留: %+v", fake.catalog)
+		}
+
+		delete(fake.failInsert, "sonnet-4-5")
+		syncer.overwriteManual = nil
+		result, err := syncer.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("重放轮失败: %v", err)
+		}
+		if !slices.Contains(result.Added, "sonnet-4-5") {
+			t.Fatalf("标记失效后同版重放必须补齐, 实际 %+v", result)
+		}
+	})
+
+	t.Run("清理失败不推进成功态", func(t *testing.T) {
+		fake := newFakePriceStore()
+		fake.failCleanup = true
+		syncer := newPriceSyncFixture(t, fake, cptFixture("v1"))
+
+		if _, err := syncer.RunOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "清理失败") {
+			t.Fatalf("清理失败必须上报, 实际 %v", err)
+		}
+		if len(fake.catalogWrites) != 0 {
+			t.Fatal("清理失败时不得发布目录")
+		}
+		if priceSyncSucceeded(syncer) {
+			t.Fatal("清理失败不得推进节流成功态")
+		}
+
+		fake.failCleanup = false
+		if _, err := syncer.RunOnce(context.Background()); err != nil {
+			t.Fatalf("解除故障后应可重新成功: %v", err)
+		}
+		if len(fake.catalogWrites) != 1 || !priceSyncSucceeded(syncer) {
+			t.Fatal("解除故障后应发布目录并推进成功态")
+		}
+	})
+
+	t.Run("计数失败不推进成功态", func(t *testing.T) {
+		fake := newFakePriceStore()
+		fake.failCount = true
+		syncer := newPriceSyncFixture(t, fake, cptFixture("v1"))
+
+		if _, err := syncer.RunOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "计数失败") {
+			t.Fatalf("计数失败必须上报, 实际 %v", err)
+		}
+		if len(fake.catalogWrites) != 0 || priceSyncSucceeded(syncer) {
+			t.Fatal("计数失败不得发布目录或推进成功态")
+		}
+	})
+
+	t.Run("目录写失败不推进成功态", func(t *testing.T) {
+		fake := newFakePriceStore()
+		fake.failCatalogWrite = true
+		syncer := newPriceSyncFixture(t, fake, cptFixture("v1"))
+
+		if _, err := syncer.RunOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "目录写入失败") {
+			t.Fatalf("目录写失败必须上报, 实际 %v", err)
+		}
+		if fake.catalog != nil || priceSyncSucceeded(syncer) {
+			t.Fatal("目录写失败不得留下完成标记或推进成功态")
+		}
+	})
+
+	t.Run("手动同步转后台重放", func(t *testing.T) {
+		fake := newFakePriceStore()
+		fake.failInsert["sonnet-4-5"] = true
+		syncer := newPriceSyncFixture(t, fake, cptFixture("v1"))
+
+		// 手动入口（无锁无短路）部分失败：同样不得给后台轮种下完成标记。
+		manual, err := syncer.SyncNow(context.Background())
+		if err != nil {
+			t.Fatalf("手动同步的部分失败不应报错: %v", err)
+		}
+		if len(manual.Failed) != 1 || manual.Failed[0] != "sonnet-4-5" {
+			t.Fatalf("失败分类应为 sonnet-4-5, 实际 %v", manual.Failed)
+		}
+		if fake.catalog != nil || len(fake.catalogWrites) != 0 || fake.deleteKeep != nil {
+			t.Fatalf("手动失败轮不得发布目录或清理: catalog=%+v keep=%v", fake.catalog, fake.deleteKeep)
+		}
+
+		delete(fake.failInsert, "sonnet-4-5")
+		result, err := syncer.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("后台轮失败: %v", err)
+		}
+		if !slices.Contains(result.Added, "sonnet-4-5") {
+			t.Fatalf("紧接的同一版本后台轮必须补齐而不是短路, 实际 %+v", result)
+		}
+	})
+
+	t.Run("失效失败不得静默继续", func(t *testing.T) {
+		for _, entry := range []string{"后台", "手动"} {
+			fake := newFakePriceStore()
+			fake.failInsert["sonnet-4-5"] = true
+			fake.failInvalidate = true
+			syncer := newPriceSyncFixture(t, fake, cptFixture("v1"))
+
+			var err error
+			if entry == "后台" {
+				_, err = syncer.RunOnce(context.Background())
+			} else {
+				_, err = syncer.SyncNow(context.Background())
+			}
+			if err == nil || !strings.Contains(err.Error(), "失效失败") {
+				t.Fatalf("%s入口: 失效失败必须上报, 实际 %v", entry, err)
+			}
+			if len(fake.catalogWrites) != 0 || fake.deleteKeep != nil || fake.batchInsertCalls+fake.batchReplaceCalls != 0 {
+				t.Fatalf("%s入口: 失效失败时不得写入、清理或发布", entry)
+			}
+		}
+	})
 }
