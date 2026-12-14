@@ -81,8 +81,9 @@ func (c *responseConversion) applyNonStream(body []byte, parse *nonStreamParse) 
 		return body, false, nil
 	}
 	// 直接产字节：经 MarshalCompact 中转会多造一份全量 string 再为 []byte(...) 拷一次
-	// （同一份正文瞬时三份，见 convert.AppendCompact 的注释）。
-	return encoded.Body.AppendCompact(nil), true, mergeResponseLoss(parse.loss, encoded.Loss)
+	// （同一份正文瞬时三份，见 convert.AppendCompact 的注释）。起始容量与
+	// Value.MarshalCompact 相同，避免 append 过程中的反复扩容。
+	return encoded.Body.AppendCompact(make([]byte, 0, 256)), true, mergeResponseLoss(parse.loss, encoded.Loss)
 }
 
 // nonStreamParse 是一次请求内对非流式上游正文的**唯一**解析结果。
@@ -90,7 +91,8 @@ func (c *responseConversion) applyNonStream(body []byte, parse *nonStreamParse) 
 // 为什么要有它：同一份字节此前被解两遍——结算要用量与上游模型名（nonStreamFacts），
 // 交付要枢纽响应做方言回译（applyNonStream），两处各自 ParseJSON + DecodeResponse 一遍；
 // 而回译那条路把 Decode/Encode 的损失集直接丢掉了（响应侧损失因此从未进过审计）。
-// 现在结算解一次并把结果留在请求状态上，交付按字节复用同一份（见 nonStreamParseFor）。
+// 现在结算解一次，**仅当真实跨线回译**时把结果留在请求状态上，交付按字节复用并在消费后
+// 解除引用（见 nonStreamParseFor 与 responseConversionApplies）。
 //
 // 生命周期严格等于一次请求：它挂在 RequestState 上，绝不跨请求复用（否则会把上一份正文的
 // 用量或形状带到下一份上）。
@@ -196,6 +198,15 @@ func (c *responseConversion) newStreamPipe() (*convert.StreamPipe, bool) {
 		return nil, false
 	}
 	return convert.NewStreamPipe(c.upstream, c.client, c.ctx)
+}
+
+// responseConversionApplies 判定本次交付是否会走跨线回译，与 writeForwardResult 的转换分支同源。
+//
+// 只有会走回译的请求才值得在结算时留下解析结果：原生直通、非 2xx 与压缩态都不建转换器，
+// 留一份完整解析只会让整棵响应树白驻留到请求结束。
+func responseConversionApplies(result *forward.Result) bool {
+	return result != nil && result.Plan != nil && result.Plan.Conversion != nil &&
+		isSuccessStatus(result.StatusCode) && !hasOpaqueContentEncoding(result.Headers)
 }
 
 // hasOpaqueContentEncoding 判定正文是否仍处于压缩态。

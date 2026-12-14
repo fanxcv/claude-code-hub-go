@@ -572,23 +572,86 @@ func TestNonStreamFactsIsReusedByResponseConversion(t *testing.T) {
 	}
 	state := &RequestState{Model: "claude-sonnet-4-5"}
 	settler := &storeSettler{state: state, logger: logx.New(nil)}
+	body := []byte(chatNonStreamBody)
+	result := &forward.Result{Plan: plan, Body: body, StatusCode: http.StatusOK}
 
-	usage, model := settler.nonStreamFacts(plan, []byte(chatNonStreamBody))
+	usage, model := settler.nonStreamFacts(result)
 	if usage == nil || model != "gpt-5.6" {
 		t.Fatalf("账务应取上游正文里的用量与模型名，收到 usage=%+v model=%q", usage, model)
 	}
 	if state.nonStream == nil {
 		t.Fatal("结算必须把解析结果留在请求状态上")
 	}
-	parse := state.nonStreamParseFor(plan, []byte(chatNonStreamBody))
+	parse := state.nonStreamParseFor(plan, body)
 	if parse != state.nonStream {
 		t.Fatal("同一份字节必须复用结算的解析结果（不得为交付再解一次）")
 	}
 	if _, got := parse.facts(); got != model {
 		t.Errorf("复用同一份解析时模型名应一致：%q vs %q", got, model)
 	}
-	fixed := append([]byte(" "), []byte(chatNonStreamBody)...)
+	fixed := append([]byte(" "), body...)
 	if state.nonStreamParseFor(plan, fixed) == state.nonStream {
 		t.Fatal("字节变了必须重解，否则会把修复前的内容回译出去")
+	}
+}
+
+// TestNonStreamFactsNotRetainedForNativeResponse 钉住「原生直通不留解析」。
+//
+// 原生流量不建回译转换器，结算若仍把完整解析挂在请求状态上，整棵响应树会白驻留到
+// 请求结束——这正是「同一份只解一次」带来的副作用。原始账务取值不得因此变化。
+func TestNonStreamFactsNotRetainedForNativeResponse(t *testing.T) {
+	state := &RequestState{}
+	settler := &storeSettler{state: state, logger: logx.New(nil)}
+	result := &forward.Result{
+		Plan:       &forward.Plan{Protocol: convert.ProtocolOpenAIChat},
+		Body:       []byte(chatNonStreamBody),
+		StatusCode: http.StatusOK,
+	}
+
+	usage, model := settler.nonStreamFacts(result)
+	if usage == nil || usage.InputTokens == nil || *usage.InputTokens != 3 || model != "gpt-5.6" {
+		t.Fatalf("原始结算取值不得变化，收到 usage=%+v model=%q", usage, model)
+	}
+	if state.nonStream != nil {
+		t.Fatal("原生直通不得把解析结果留在请求状态上（无回译下家，纯驻留）")
+	}
+}
+
+// TestResponseConversionReleasesParseAfterDelivery 钉住「跨线解析只服务本次交付」。
+//
+// 结算留下的解析结果在交付复用后必须解除引用：否则整棵响应树会随请求状态驻留，
+// 比不复用只多不少。回译输出仍须与黄金样本逐字节相同（复用不得改坏工具名/模型）。
+func TestResponseConversionReleasesParseAfterDelivery(t *testing.T) {
+	plan := &forward.Plan{
+		Protocol: convert.ProtocolOpenAIChat,
+		Conversion: &convert.ConversionPlan{
+			ClientProtocol: convert.ProtocolAnthropicMessages,
+			TargetProtocol: convert.ProtocolOpenAIChat,
+		},
+	}
+	body := []byte(chatNonStreamBody)
+	state := &RequestState{Format: convert.FormatClaude, Model: "claude-sonnet-4-5"}
+	settler := &storeSettler{state: state, logger: logx.New(nil)}
+	if usage, _ := settler.nonStreamFacts(&forward.Result{Plan: plan, Body: body, StatusCode: http.StatusOK}); usage == nil {
+		t.Fatal("前置不成立：跨线回译应解出用量")
+	}
+	if state.nonStream == nil {
+		t.Fatal("前置不成立：跨线回译应把解析结果留给交付")
+	}
+
+	handler := newConversionHandler(t, "http://127.0.0.1:1", convert.ProviderOpenAICompatible, true).(*Handler)
+	recorder := httptest.NewRecorder()
+	handler.writeForwardResult(recorder, context.Background(), &forward.StreamResult{Result: forward.Result{
+		Plan:       plan,
+		StatusCode: http.StatusOK,
+		Headers:    http.Header{"Content-Type": []string{"application/json"}},
+		Body:       body,
+	}}, state)
+
+	if got := recorder.Body.String(); got != chatAsAnthropicBody {
+		t.Fatalf("跨线回译输出必须与黄金样本逐字节相同\n got: %s\nwant: %s", got, chatAsAnthropicBody)
+	}
+	if state.nonStream != nil {
+		t.Fatal("交付消费后必须解除解析引用，不得随请求状态驻留")
 	}
 }

@@ -331,7 +331,7 @@ func (s *storeSettler) NonStream(
 		// （`admin_leaderboard.go` 的 `first_byte_ms IS NOT NULL`）双双缺数。
 		settlement.FirstByteMS = settlement.DurationMS
 		settlement.TTFTMS = settlement.DurationMS
-		usage, actualModel := s.nonStreamFacts(result.Plan, result.Body)
+		usage, actualModel := s.nonStreamFacts(result)
 		if usage != nil {
 			settlement.Usage = usageFromConvert(*usage, result.Plan.AppliedCacheTTL())
 		}
@@ -1012,13 +1012,15 @@ func nonStreamFacts(plan *forward.Plan, body []byte) (*convert.Usage, string) {
 	return parseNonStreamBody(plan, body).facts()
 }
 
-// nonStreamFacts 取本次请求的账务事实，并把解析结果留给交付路径复用。
+// nonStreamFacts 取本次请求的账务事实；只有真实跨线回译才把解析结果留给交付路径复用。
 //
 // 为何解在这里：结算先于交付（forward 的结算 defer 早于 writeForwardResult），故「同一请求
-// 只解一次」只能发生在本侧；交付侧按字节比对后复用（见 RequestState.nonStreamParseFor）。
-func (s *storeSettler) nonStreamFacts(plan *forward.Plan, body []byte) (*convert.Usage, string) {
-	parse := parseNonStreamBody(plan, body)
-	if s.state != nil {
+// 只解一次」只能发生在本侧；交付侧按字节比对后复用，消费后立即解除引用
+// （见 RequestState.nonStreamParseFor）。原生直通、非 2xx 与压缩态都没有回译下家，
+// 留一份完整解析只会白占内存，故一律不留。
+func (s *storeSettler) nonStreamFacts(result *forward.Result) (*convert.Usage, string) {
+	parse := parseNonStreamBody(result.Plan, result.Body)
+	if s.state != nil && responseConversionApplies(result) {
 		s.state.nonStream = parse
 	}
 	return parse.facts()

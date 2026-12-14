@@ -100,13 +100,18 @@ func (h *Handler) writeForwardResult(
 	default:
 		conversion := newResponseConversion(
 			result.Plan, state.Format, state.Model, false, h.options.PlaceholderThinkingSignature)
-		// 复用结算那一份解析（同一请求只解一次）；修复器改过字节时 nonStreamParseFor 会重解。
-		var loss *convert.LossReport
-		body, converted, loss = conversion.applyNonStream(
-			body, state.nonStreamParseFor(result.Plan, body))
-		if converted {
-			// 响应侧的 Decode/Encode 损失：与请求侧同源、不同方向，走终态之后的追加接缝。
-			h.recordResponseConversionLoss(ctx, state, result.Plan.Conversion, loss)
+		// 只在真实回译时才碰解析：原生直通不建转换器，不为此解第二遍。
+		if conversion != nil {
+			// 复用结算那一份解析（同一请求只解一次）；修复器改过字节时 nonStreamParseFor 会重解。
+			var loss *convert.LossReport
+			body, converted, loss = conversion.applyNonStream(
+				body, state.nonStreamParseFor(result.Plan, body))
+			// 解析结果只服务本次交付：消费后立即解除引用，不让整棵响应树随请求状态驻留。
+			state.nonStream = nil
+			if converted {
+				// 响应侧的 Decode/Encode 损失：与请求侧同源、不同方向，走终态之后的追加接缝。
+				h.recordResponseConversionLoss(ctx, state, result.Plan.Conversion, loss)
+			}
 		}
 	}
 	copyUpstreamHeaders(writer.Header(), result.Headers)
