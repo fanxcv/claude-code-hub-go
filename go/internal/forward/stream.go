@@ -319,7 +319,7 @@ func (d Deps) executeStreamAttempt(
 		return d.completeResponse(response, plan, outcome)
 	}
 	// 跨协议 + 客户端要流，上游 Chat 线却回完整 JSON：先兼容成 Chat SSE，再进既有门控。
-	d.adaptChatJSONStream(response, plan)
+	d.adaptChatJSONStream(response, plan, options.prebufferByteCap())
 
 	family, gated := options.gateFamily(provider)
 	if !gated || !options.shouldGate(response.Header, plan) {
@@ -417,6 +417,14 @@ func (d Deps) gateStreamAttempt(
 	}, nil
 }
 
+// prebufferByteCap 返回门控前缀字节上限（0 取默认）；Chat JSON 兼容的探查预算与它同口径。
+func (o StreamOptions) prebufferByteCap() int {
+	if o.PrebufferByteCap > 0 {
+		return o.PrebufferByteCap
+	}
+	return DefaultPrebufferByteCap
+}
+
 // gateOptions 组装门控参数；串行与竞速两条路径共用，避免 11 个字段两处各写一遍。
 //
 // onFirstByte 由调用方提供：两条路径都要在闭包里捕获各自的变量。
@@ -429,16 +437,12 @@ func (o StreamOptions) gateOptions(
 	if eventCap <= 0 {
 		eventCap = DefaultPrebufferEventCap
 	}
-	byteCap := o.PrebufferByteCap
-	if byteCap <= 0 {
-		byteCap = DefaultPrebufferByteCap
-	}
 	return gate.Options{
 		Family:              family,
 		ProviderID:          int(outcome.ProviderID),
 		ProviderName:        outcome.ProviderName,
 		PrebufferEventCap:   eventCap,
-		PrebufferByteCap:    byteCap,
+		PrebufferByteCap:    o.prebufferByteCap(),
 		IdleTimeout:         o.idleTimeout(outcome.ProviderID),
 		ProbeAfterFirstByte: o.probeAfterFirstByte(outcome.ProviderID),
 		PrecommitRate:       o.precommitRate(outcome.ProviderID),

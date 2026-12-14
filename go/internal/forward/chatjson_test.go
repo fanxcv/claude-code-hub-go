@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +30,9 @@ const chatJSONWithTools = `{"id":"chatcmpl-tools","object":"chat.completion","cr
 	`"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"PONG",` +
 	`"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Shanghai\"}"}}]},` +
 	`"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":7,"total_tokens":19}}`
+
+// chatJSONProbeCap 是测试沿用的门控前缀字节上限（生产中由 StreamOptions.prebufferByteCap 解析）。
+const chatJSONProbeCap = DefaultPrebufferByteCap
 
 // chatJSONPlan 是一份跨协议计划：客户端要流，上游正文属 Chat 线。
 func chatJSONPlan() *Plan {
@@ -54,7 +58,7 @@ func chatJSONResponse(contentType string, body string) *dial.Response {
 // TestAdaptChatJSONStreamWrapsCompleteChatCompletion 钉住「完整 Chat JSON -> 上游 Chat SSE」。
 func TestAdaptChatJSONStreamWrapsCompleteChatCompletion(t *testing.T) {
 	response := chatJSONResponse("application/json", chatJSONWithTools)
-	Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+	Deps{}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
 
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
@@ -80,7 +84,7 @@ func TestAdaptChatJSONStreamCompactsMultilinePayload(t *testing.T) {
 		"  \"choices\": [\n    {\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"PONG\"},\n" +
 		"     \"finish_reason\": \"stop\"}\n  ],\n  \"usage\": {\"prompt_tokens\": 12, \"completion_tokens\": 7}\n}\n"
 	response := chatJSONResponse("application/json", pretty)
-	Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+	Deps{}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
 
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
@@ -137,7 +141,7 @@ func TestAdaptChatJSONStreamLeavesNonCompletePayloadsUntouched(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			response := chatJSONResponse(tc.contentType, tc.body)
-			Deps{}.adaptChatJSONStream(response, tc.plan)
+			Deps{}.adaptChatJSONStream(response, tc.plan, chatJSONProbeCap)
 			body, err := io.ReadAll(response.Body)
 			if err != nil {
 				t.Fatalf("读正文失败: %v", err)
@@ -161,7 +165,7 @@ func TestAdaptChatJSONStreamNonSSEDoesNotReadDeclaredSSE(t *testing.T) {
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 		Body:       body,
 	}
-	Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+	Deps{}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
 	if body.read != 0 {
 		t.Fatalf("声明的 SSE 被读了 %d 字节，必须零读取", body.read)
 	}
@@ -175,8 +179,8 @@ func TestAdaptChatJSONStreamBoundsOversizedBody(t *testing.T) {
 		name  string
 		limit int64
 	}{
-		{name: "上限大于分档窗口", limit: 1024},
-		{name: "上限小于分档窗口", limit: 8},
+		{name: "上限 1024 字节", limit: 1024},
+		{name: "上限 8 字节", limit: 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := &countingBody{Reader: strings.NewReader(payload)}
@@ -185,16 +189,27 @@ func TestAdaptChatJSONStreamBoundsOversizedBody(t *testing.T) {
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
 				Body:       body,
 			}
-			Deps{Limits: Limits{MaxResponseBytes: tc.limit}}.adaptChatJSONStream(response, chatJSONPlan())
+			Deps{Limits: Limits{MaxResponseBytes: tc.limit}}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
 
-			if limit := tc.limit + chatJSONSniffBytes + 1; int64(body.read) > limit {
+			// 先做一次小缓冲 Read 触发惰性分档，再量「已从源读走多少」：读前 body.read 恒为 0，
+			// 原来的断言因此永真（空断言）。探查预算 = min(正文上限, 门控前缀上限)+1。
+			first := make([]byte, 1)
+			n, err := response.Body.Read(first)
+			if err != nil {
+				t.Fatalf("首次 Read 失败: %v", err)
+			}
+			if limit := tc.limit + 1; int64(body.read) > limit {
 				t.Fatalf("读取了 %d 字节，超过上限 %d（正文上限 %d）", body.read, limit, tc.limit)
 			}
-			got, err := io.ReadAll(response.Body)
+			if body.read == 0 {
+				t.Fatal("首次 Read 没有触发探查")
+			}
+			rest, err := io.ReadAll(response.Body)
 			if err != nil {
 				t.Fatalf("读正文失败: %v", err)
 			}
-			if string(got) != payload {
+			got := string(first[:n]) + string(rest)
+			if got != payload {
 				t.Fatalf("超限正文被截断或改写：读回 %d 字节，期望 %d", len(got), len(payload))
 			}
 		})
@@ -371,7 +386,7 @@ func asFailure(t *testing.T, err error) *Failure {
 // 断言门控本身也接受合成帧（避免只测了字节形态却没接回门控）。
 func TestAdaptChatJSONStreamFeedsGate(t *testing.T) {
 	response := chatJSONResponse("application/json", chatJSONPlainPONG)
-	Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+	Deps{}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
 	options := StreamOptions{}.gateOptions(gate.FamilyOpenAIChat, &AttemptOutcome{}, func() {})
 	result, err := gate.Run(context.Background(), response.Body, options)
 	if err != nil {
@@ -399,7 +414,7 @@ func TestAdaptChatJSONStreamSilentBodyTimeout(t *testing.T) {
 	adapted := make(chan struct{})
 	go func() {
 		defer close(adapted)
-		Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+		Deps{}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
 	}()
 	select {
 	case <-adapted:
@@ -452,7 +467,7 @@ func TestAdaptChatJSONStreamWhitespaceSplitChunk(t *testing.T) {
 		_, _ = writer.Write([]byte(chatJSONPlainPONG))
 		_ = writer.Close()
 	}()
-	Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+	Deps{}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
 
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
@@ -494,7 +509,7 @@ func TestAdaptChatJSONStreamDoesNotRereadAfterError(t *testing.T) {
 	t.Run("EOF", func(t *testing.T) {
 		body := &failAfterFirstReadBody{payload: []byte(chatJSONPlainPONG), err: io.EOF}
 		response := &dial.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body}
-		Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+		Deps{}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
 
 		got, err := io.ReadAll(response.Body)
 		if err != nil {
@@ -510,7 +525,7 @@ func TestAdaptChatJSONStreamDoesNotRereadAfterError(t *testing.T) {
 	t.Run("非EOF错误", func(t *testing.T) {
 		body := &failAfterFirstReadBody{payload: []byte(chatJSONPlainPONG), err: errBoom}
 		response := &dial.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body}
-		Deps{}.adaptChatJSONStream(response, chatJSONPlan())
+		Deps{}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
 
 		got, err := io.ReadAll(response.Body)
 		if !errors.Is(err, errBoom) {
@@ -526,4 +541,174 @@ func TestAdaptChatJSONStreamDoesNotRereadAfterError(t *testing.T) {
 			t.Fatalf("未成功转换不得改头：%q", got)
 		}
 	})
+}
+
+// TestAdaptChatJSONStreamDoesNotConvertOversizedEOF 钉住正文上限优先于 EOF 同到：
+// 首读就交回 Chat JSON 与 io.EOF 时，超过 MaxResponseBytes 也不得改写。修复前 EOF
+// 让超限判断整段跳过，8 字节上限仍会把整个正文折成 SSE。
+func TestAdaptChatJSONStreamDoesNotConvertOversizedEOF(t *testing.T) {
+	body := &failAfterFirstReadBody{payload: []byte(chatJSONPlainPONG), err: io.EOF}
+	response := &dial.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body}
+	Deps{Limits: Limits{MaxResponseBytes: 8}}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
+
+	got, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("读正文失败: %v", err)
+	}
+	if body.calls != 1 {
+		t.Fatalf("源被读 %d 次，EOF 同批到达后不得重读", body.calls)
+	}
+	if strings.Contains(string(got), "data: ") {
+		t.Fatalf("超过正文上限仍被改写成 SSE：%q", got)
+	}
+	if !bytes.HasPrefix([]byte(chatJSONPlainPONG), got) {
+		t.Fatalf("回放字节不是原正文前缀：%q", got)
+	}
+	if got := response.Header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("超限不得改头：%q", got)
+	}
+}
+
+// closeCountingBody 记录源被关闭的次数，用于钉住「成功转换与 Close 共用一次关源」。
+type closeCountingBody struct {
+	io.Reader
+	mu     sync.Mutex
+	closes int
+}
+
+func (b *closeCountingBody) Read(buffer []byte) (int, error) { return b.Reader.Read(buffer) }
+
+func (b *closeCountingBody) Close() error {
+	b.mu.Lock()
+	b.closes++
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *closeCountingBody) closeCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closes
+}
+
+// TestAdaptChatJSONStreamClosesUpstreamOnce 钉住「转换成功后再 Body.Close 不得二次关源」：
+// 转换完成时就已读尽上游并在内部关闭一次，外层 Close 必须走同一次关源。
+func TestAdaptChatJSONStreamClosesUpstreamOnce(t *testing.T) {
+	body := &closeCountingBody{Reader: strings.NewReader(chatJSONPlainPONG)}
+	response := &dial.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body}
+	Deps{}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
+	if _, err := io.ReadAll(response.Body); err != nil {
+		t.Fatalf("读合成正文失败: %v", err)
+	}
+	if got := body.closeCount(); got != 1 {
+		t.Fatalf("转换读完后源被关 %d 次，期望恰好 1 次", got)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = response.Body.Close()
+		}()
+	}
+	wg.Wait()
+	if got := body.closeCount(); got != 1 {
+		t.Fatalf("成功后并发 Close 把源关了 %d 次，期望恰好 1 次", got)
+	}
+}
+
+// chatJSONChunk 是脚本化正文的一片：data 与 err 同批交回（模拟 EOF 随末片到达）。
+type chatJSONChunk struct {
+	data []byte
+	err  error
+}
+
+// chunkedBody 按脚本交回分片，记录 Read 次数；脚本用完后返回错误（而不是 EOF），
+// 以便「回放后又去读源」被测试抓住。
+type chunkedBody struct {
+	chunks []chatJSONChunk
+	calls  int
+}
+
+func (b *chunkedBody) Read(buffer []byte) (int, error) {
+	b.calls++
+	if b.calls > len(b.chunks) {
+		return 0, errors.New("源在终止片之后又被读取")
+	}
+	chunk := b.chunks[b.calls-1]
+	return copy(buffer, chunk.data), chunk.err
+}
+
+func (b *chunkedBody) Close() error { return nil }
+
+// TestAdaptChatJSONStreamReplaysSplitEOFTail 钉住「EOF 与末片同到后不得回放完再读源」：
+// 首片 "{"、次片 "}" 带 io.EOF，正文不是完整补全；回放 "{}" 之后必须用记住的 EOF 收尾，
+// 不能再读一次已终止的源（修复前 io.ReadAll 吃掉 EOF，回放后重读会引出第二段错误）。
+func TestAdaptChatJSONStreamReplaysSplitEOFTail(t *testing.T) {
+	body := &chunkedBody{chunks: []chatJSONChunk{
+		{data: []byte("{")},
+		{data: []byte("}"), err: io.EOF},
+	}}
+	response := &dial.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body}
+	Deps{}.adaptChatJSONStream(response, chatJSONPlan(), chatJSONProbeCap)
+
+	got, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("回放不得引出读错误: %v", err)
+	}
+	if string(got) != "{}" {
+		t.Fatalf("回放正文 = %q，期望 {}", got)
+	}
+	if body.calls != 2 {
+		t.Fatalf("源被读 %d 次，EOF 随末片到达后不得重读", body.calls)
+	}
+	if got := response.Header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("未成功转换不得改头：%q", got)
+	}
+}
+
+// TestAdaptChatJSONStreamProbeBoundAfterSmallRead 钉住惰性探查的实际上界：
+// 首次小缓冲 Read 驱动分档后，从源读走的字节不得超过 min(正文上限, 门控前缀上限)+1；
+// 超限不改写，剩余字节原样透传。
+func TestAdaptChatJSONStreamProbeBoundAfterSmallRead(t *testing.T) {
+	payload := chatJSONPlainPONG + strings.Repeat("x", 64<<10)
+	cases := []struct {
+		name      string
+		limit     int64
+		probeCap  int
+		wantBound int64
+	}{
+		{name: "门控前缀上限更小", limit: 0, probeCap: 16, wantBound: 17},
+		{name: "正文上限更小", limit: 24, probeCap: chatJSONProbeCap, wantBound: 25},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &countingBody{Reader: strings.NewReader(payload)}
+			response := &dial.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body}
+			Deps{Limits: Limits{MaxResponseBytes: tc.limit}}.adaptChatJSONStream(response, chatJSONPlan(), tc.probeCap)
+
+			first := make([]byte, 1)
+			n, err := response.Body.Read(first)
+			if err != nil {
+				t.Fatalf("首次 Read 失败: %v", err)
+			}
+			if int64(body.read) > tc.wantBound {
+				t.Fatalf("首次 Read 后从源读走 %d 字节，超过探查上界 %d", body.read, tc.wantBound)
+			}
+			if body.read == 0 {
+				t.Fatal("首次 Read 没有触发探查")
+			}
+			rest, err := io.ReadAll(response.Body)
+			if err != nil {
+				t.Fatalf("读正文失败: %v", err)
+			}
+			if got := string(first[:n]) + string(rest); got != payload {
+				t.Fatalf("超限正文被截断或改写：读回 %d 字节，期望 %d", len(got), len(payload))
+			}
+			if got := response.Header.Get("Content-Type"); got != "application/json" {
+				t.Fatalf("超限不得改头：%q", got)
+			}
+		})
+	}
 }
