@@ -549,6 +549,9 @@ func (r *hedgeRace) runAttempt(c *Candidate, seq int, maxInFlight int) {
 		return
 	}
 
+	// 跨协议 + 客户端要流，上游 Chat 线却回完整 JSON：先兼容成 Chat SSE，再进既有门控。
+	r.deps.adaptChatJSONStream(response, plan)
+
 	// 2xx：跑门控或透传读首块，产出「有效内容」。
 	content, fail := r.runGateOrFirstChunk(attempt, attemptCtx, response, plan, &outcome)
 	if fail != nil {

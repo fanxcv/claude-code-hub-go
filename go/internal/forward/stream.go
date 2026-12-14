@@ -318,6 +318,8 @@ func (d Deps) executeStreamAttempt(
 		defer func() { _ = response.Body.Close() }()
 		return d.completeResponse(response, plan, outcome)
 	}
+	// 跨协议 + 客户端要流，上游 Chat 线却回完整 JSON：先兼容成 Chat SSE，再进既有门控。
+	d.adaptChatJSONStream(response, plan)
 
 	family, gated := options.gateFamily(provider)
 	if !gated || !options.shouldGate(response.Header, plan) {
