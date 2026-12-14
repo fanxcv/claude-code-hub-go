@@ -435,9 +435,18 @@ func TestSweepUsageLogsExportOrphansRedis(t *testing.T) {
 		t.Fatalf("写状态键失败: %v", err)
 	}
 
-	deleted, err := module.sweepUsageLogsExportOrphans(ctx)
-	if err != nil {
-		t.Fatalf("清扫失败: %v", err)
+	// 清扫按轮有界（每轮最多 8 条 SCAN），真 Redis 库又可能已有大量键：
+	// 轮询到一圈走完或删到孤儿为止，而不是假定一次调用就能扫到。
+	deleted := 0
+	for round := 0; round < 100 && deleted == 0; round++ {
+		var err error
+		deleted, err = module.sweepUsageLogsExportOrphans(ctx)
+		if err != nil {
+			t.Fatalf("清扫失败: %v", err)
+		}
+		if module.exportSweepCursor == 0 {
+			break
+		}
 	}
 	if deleted < 1 {
 		t.Fatalf("应至少删掉 1 个孤儿，实得 %d", deleted)
