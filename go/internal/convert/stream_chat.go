@@ -34,32 +34,39 @@ type chatStreamDecoder struct {
 	// toolBlocks 是「上游 tool_calls index → 枢纽 blockIndex」。
 	toolBlocks map[int]int
 
-	// emitted 是已作为**正文增量**发出的字节。
+	// text 是**整条消息**已作为正文交付的全部字节：跨块累加，不随开块重置。
 	//
-	// 为什么需要：上游存在「声明式」形态（尾帧 `delta` 或 `message` 载累计全文、而非新增片段），
-	// 无对账就会把整篇二次放出——客户端看到「前半 == 后半」，且 usage 只计一份。
-	// 与 responses 线的 responsesDecodedBlock.emitted 同义（stream_responses.go:27-28）。
+	// 为什么只记一份：块级那份（原 emitted）与整条这份原先各用一只 Builder，每帧写两遍；而块级
+	// 那份就是本份在块起点之后的后缀，一个偏移量即可取代。整条这份不能省——生产实测的整段回放
+	// 恰好落在块边界之后（tool_calls 关掉文本块、随后同形帧重发全篇），块级记账比不到它（见
+	// messageReplay）。
 	//
 	// 用 Builder 而非 string +=：后者每帧把已收正文全量拷一遍，整条流 O(正文长度²)，
 	// 输出越长每帧越慢（生产表现为「流到后面明显掉速」）。
-	emitted strings.Builder
-	// emittedParts 是「当前块内已发过几个正文帧」，用于消歧「本帧文本恰等于已发内容」：
+	text strings.Builder
+	// textBlockStart 是当前文本块在 text 里的起点（开块时挪到末尾）：text 的后缀即块级已发内容。
+	textBlockStart int
+	// textParts 是拼成 text 的帧数，用于消歧「本帧恰等于全篇」。
+	textParts int
+	// textBlockParts 是「当前块内已发过几个正文帧」，用于消歧「本帧文本恰等于已发内容」：
 	// 详见 chatReconcile 的「已知边界」。
-	emittedParts int
-	// messageText 是**整条消息**已作为正文交付的全部字节：跨块累加，**不随开块重置**。
-	//
-	// 为什么另立一份：emitted 是块级的（块一关就清），而生产实测的整段回放恰好落在块边界之后
-	// （tool_calls 关掉文本块、随后同形帧重发全篇），块级记账比不到它——见 messageReplay。
-	messageText strings.Builder
-	// messageTextParts 是拼成 messageText 的帧数，用于消歧「本帧恰等于全篇」。
-	messageTextParts int
+	textBlockParts int
 	// toolArgsEmitted 是「上游 tool_calls index → 已作为参数增量发出的字节」，用于同一类对账。
 	// 不做则累计型 arguments 会产出 `{...}{...}` 非法 JSON。
-	// 用 Builder 而非 `emitted + args`（理由同 emitted）：对账要拿已发全文做前缀比较，
+	// 用 Builder 而非 `emitted + args`（理由同 text）：对账要拿已发全文做前缀比较，
 	// 而 `+=` 每帧重拷全文使整条工具参数流 O(参数长度²)。
 	toolArgsEmitted map[int]*strings.Builder
-	// toolArgsParts 语义同 emittedParts，按 tool index 分别计。
+	// toolArgsParts 语义同 textBlockParts，按 tool index 分别计。
 	toolArgsParts map[int]int
+
+	// deferredTools / deferredOrder 是「首工具之外、并行交错到达的工具」的挂起队列。
+	//
+	// 为什么：chat 上游能把多个工具的 index 交错发出（0,1,0,1），而枢纽下游（Anthropic /
+	// Responses）是严格串行的单开块协议，已关块的增量一律被丢弃。若一见到新下标就关掉当前块，
+	// 首工具的参数续片便落在已关块上（客户端拿到半截 JSON）。故首工具保持打开、其余按首次出现
+	// 顺序挂起，工具组结束时整块补交。
+	deferredTools map[int]*chatDeferredTool
+	deferredOrder []int
 
 	usage      *Usage
 	stopReason *StopReason
@@ -70,6 +77,13 @@ type chatOpenBlock struct {
 	kind  chatOpenBlockKind
 }
 
+// chatDeferredTool 是挂起中的并行工具：只记块起始要用的 id/name，参数增量照旧记在
+// toolArgsEmitted / toolArgsParts 里（复用同一套对账），交付留到工具组结束。
+type chatDeferredTool struct {
+	id   string
+	name string
+}
+
 func newChatStreamDecoder(ctx ConvertCtx) StreamDecoder {
 	return &chatStreamDecoder{
 		ctx:             ctx,
@@ -77,6 +91,7 @@ func newChatStreamDecoder(ctx ConvertCtx) StreamDecoder {
 		toolBlocks:      map[int]int{},
 		toolArgsEmitted: map[int]*strings.Builder{},
 		toolArgsParts:   map[int]int{},
+		deferredTools:   map[int]*chatDeferredTool{},
 	}
 }
 
@@ -149,13 +164,13 @@ func (d *chatStreamDecoder) consumeChoice(choice *Value, out *[]Chunk) {
 	_, hasFinish := stringField(choice, "finish_reason")
 	declared := fromMessage || hasFinish
 	if delta != nil {
-		// 工具调用分两趟：先落「已打开块的参数续片」，再处理会关闭当前块的推理/正文，
-		// 最后才开新工具块。上游在同一帧里同时带正文与工具参数续片是合法形态（工具调用
-		// 途中模型再吐一句正文），若按「正文先、工具后」消费，续片会落在刚被正文关掉的
-		// 块上——工具 JSON 参数被截断成非法 JSON，且丢在暗处。详见 consumeToolCalls。
+		// 工具调用分两趟：先落「已见下标（已开块或挂起）的参数续片」，再处理会关闭当前块的
+		// 推理/正文，最后才开新工具块。上游在同一帧里同时带正文与工具参数续片是合法形态
+		// （工具调用途中模型再吐一句正文），若按「正文先、工具后」消费，续片会落在刚被正文
+		// 关掉的块上——工具 JSON 参数被截断成非法 JSON，且丢在暗处。详见 consumeToolCall。
 		calls := d.collectToolCalls(delta)
 		for _, call := range calls {
-			if _, opened := d.toolBlocks[call.index]; opened {
+			if d.toolKnown(call.index) {
 				d.consumeToolCall(call, declared, out)
 			}
 		}
@@ -166,7 +181,7 @@ func (d *chatStreamDecoder) consumeChoice(choice *Value, out *[]Chunk) {
 		d.emitContent(fieldOrNil(delta, "content"), out, declared)
 
 		for _, call := range calls {
-			if _, opened := d.toolBlocks[call.index]; !opened {
+			if !d.toolKnown(call.index) {
 				d.consumeToolCall(call, declared, out)
 			}
 		}
@@ -210,13 +225,13 @@ func (d *chatStreamDecoder) emitText(text string, out *[]Chunk, declared bool) {
 	}
 	// 消息级回放：块边界（tool_calls / thinking）之后重发的整段文本。
 	// 块内那一份由下面的 chatReconcile 管，但块一关它的记账就归零，这条补的是跨块那一段。
-	if messageReplay(d.messageText.String(), d.messageTextParts, text) {
+	if messageReplay(d.text.String(), d.textParts, text) {
 		return
 	}
 	newBlock := d.openBlock == nil || d.openBlock.kind != chatBlockText
-	// 对账只在**同一块内**做：新块没有已发内容可比，emitted 随开块重置。
+	// 对账只在**同一块内**做：新块没有已发内容可比，块起点随开块挪到末尾。
 	if !newBlock {
-		tail, isReplay := chatReconcile(d.emitted.String(), text, declared, d.emittedParts)
+		tail, isReplay := chatReconcile(d.text.String()[d.textBlockStart:], text, declared, d.textBlockParts)
 		if isReplay {
 			text = tail
 		}
@@ -230,8 +245,8 @@ func (d *chatStreamDecoder) emitText(text string, out *[]Chunk, declared bool) {
 		index := d.nextBlockIndex
 		d.nextBlockIndex++
 		d.openBlock = &chatOpenBlock{index: index, kind: chatBlockText}
-		d.emitted.Reset()
-		d.emittedParts = 0
+		d.textBlockStart = d.text.Len()
+		d.textBlockParts = 0
 		*out = append(*out, Chunk{
 			Kind:       ChunkBlockStart,
 			BlockIndex: intPtr(index),
@@ -239,10 +254,9 @@ func (d *chatStreamDecoder) emitText(text string, out *[]Chunk, declared bool) {
 		})
 	}
 	d.textStarted = true
-	d.emitted.WriteString(text)
-	d.emittedParts++
-	d.messageText.WriteString(text)
-	d.messageTextParts++
+	d.text.WriteString(text)
+	d.textParts++
+	d.textBlockParts++
 	*out = append(*out, Chunk{
 		Kind:       ChunkBlockDelta,
 		BlockIndex: intPtr(d.openBlock.index),
@@ -356,69 +370,142 @@ func (d *chatStreamDecoder) toolCallIndexOf(raw *Value) int {
 	return index
 }
 
+// toolKnown 报告该工具下标是否已经见过（已开块或已挂起）。
+func (d *chatStreamDecoder) toolKnown(index int) bool {
+	if _, ok := d.toolBlocks[index]; ok {
+		return true
+	}
+	_, ok := d.deferredTools[index]
+	return ok
+}
+
 // consumeToolCall 处理一项工具调用：首次见到该下标时先发带 id/name 的块起始事件，
 // 再发参数分片（顺序契约：参数分片到达前必须先有块起始）。
 //
-// declared 为真表示本帧是声明式（累计型 arguments 的常见位置），按 chatDeclaredTail 对账；
+// declared 为真表示本帧是声明式（累计型 arguments 的常见位置），按 chatReconcile 对账；
 // 无此对账时，累计型 arguments 会产出 `{...}{...}` 非法 JSON。
+//
+// 并行交错（index 0,1,0,1）：首工具保持打开、其余挂起，工具组结束时由 flushDeferredTools
+// 按首次出现顺序整块补交——已开块一关就补不回它的参数，下游对已关块的增量一律丢弃。
 func (d *chatStreamDecoder) consumeToolCall(call chatToolCallEntry, declared bool, out *[]Chunk) {
-	raw := call.raw
-	fn := raw.ObjectField("function")
+	fn := call.raw.ObjectField("function")
 	if fn == nil {
 		fn = NewObject()
 	}
-	blockIndex, exists := d.toolBlocks[call.index]
-	if !exists {
+	args, _ := stringField(fn, "arguments")
+	blockIndex, opened := d.toolBlocks[call.index]
+	if !opened {
+		if _, deferred := d.deferredTools[call.index]; deferred {
+			// 挂起中：只记账，交付留到工具组结束。
+			d.reconcileToolArgs(call.index, args, declared)
+			return
+		}
+		if d.openBlock != nil && d.openBlock.kind == chatBlockTool {
+			d.deferTool(call, fn, args, declared)
+			return
+		}
 		d.closeBlock(out)
 		blockIndex = d.nextBlockIndex
 		d.nextBlockIndex++
 		d.toolBlocks[call.index] = blockIndex
 		d.openBlock = &chatOpenBlock{index: blockIndex, kind: chatBlockTool}
-		rawID, _ := stringField(raw, "id")
-		wireName, _ := stringField(fn, "name")
-		id := rawID
-		if id == "" {
-			id = MakeToolCallID("stream:" + strconv.Itoa(call.index))
-		}
+		id, name := d.toolIdentity(call, fn)
 		*out = append(*out, Chunk{
 			Kind:       ChunkBlockStart,
 			BlockIndex: intPtr(blockIndex),
-			Block: &Block{
-				Kind: BlockToolCall,
-				ID:   id,
-				// 解出的名字是客户端原名（上游回显的是规范化名）
-				Name: d.ctx.fromWireName(wireName),
-			},
+			Block:      &Block{Kind: BlockToolCall, ID: id, Name: name},
 		})
+	} else if d.openBlock == nil || d.openBlock.index != blockIndex {
+		// 块已关：下游对已关块的增量一律丢弃，补不回，也不再发。
+		return
 	}
-
-	if args, ok := stringField(fn, "arguments"); ok && len(args) > 0 {
-		emitted := d.toolArgsEmitted[call.index]
-		if emitted == nil {
-			emitted = &strings.Builder{}
-			d.toolArgsEmitted[call.index] = emitted
-		}
-		if tail, isReplay := chatReconcile(emitted.String(), args, declared, d.toolArgsParts[call.index]); isReplay {
-			args = tail
-		}
-		if len(args) > 0 {
-			emitted.WriteString(args)
-			d.toolArgsParts[call.index]++
-			*out = append(*out, Chunk{
-				Kind:       ChunkBlockDelta,
-				BlockIndex: intPtr(blockIndex),
-				ArgsDelta:  stringPtr(args),
-			})
-		}
+	if args = d.reconcileToolArgs(call.index, args, declared); args != "" {
+		*out = append(*out, Chunk{
+			Kind:       ChunkBlockDelta,
+			BlockIndex: intPtr(blockIndex),
+			ArgsDelta:  stringPtr(args),
+		})
 	}
 }
 
+// deferTool 把并行交错到达的工具挂起：块起始要用的 id/name 先存下，参数照旧记账。
+func (d *chatStreamDecoder) deferTool(call chatToolCallEntry, fn *Value, args string, declared bool) {
+	id, name := d.toolIdentity(call, fn)
+	d.deferredTools[call.index] = &chatDeferredTool{id: id, name: name}
+	d.deferredOrder = append(d.deferredOrder, call.index)
+	d.reconcileToolArgs(call.index, args, declared)
+}
+
+// toolIdentity 定出块起始的 id 与客户端原名。
+func (d *chatStreamDecoder) toolIdentity(call chatToolCallEntry, fn *Value) (string, string) {
+	rawID, _ := stringField(call.raw, "id")
+	id := rawID
+	if id == "" {
+		id = MakeToolCallID("stream:" + strconv.Itoa(call.index))
+	}
+	// 解出的名字是客户端原名（上游回显的是规范化名）
+	wireName, _ := stringField(fn, "name")
+	return id, d.ctx.fromWireName(wireName)
+}
+
+// reconcileToolArgs 把本帧参数按 chatReconcile 对账后记入该下标的账本，返回本帧应交付的字节。
+// 挂起中的工具只要记账（返回值丢弃），交付时整段发出。
+func (d *chatStreamDecoder) reconcileToolArgs(index int, args string, declared bool) string {
+	emitted := d.toolArgsEmitted[index]
+	if emitted == nil {
+		emitted = &strings.Builder{}
+		d.toolArgsEmitted[index] = emitted
+	}
+	if tail, isReplay := chatReconcile(emitted.String(), args, declared, d.toolArgsParts[index]); isReplay {
+		args = tail
+	}
+	if args == "" {
+		return ""
+	}
+	emitted.WriteString(args)
+	d.toolArgsParts[index]++
+	return args
+}
+
+// closeBlock 关掉当前块。工具块关掉时顺带把挂起的并行工具按首次顺序整块补交：
+// 挂起队列只在工具块打开期间存在，故这里是唯一的收尾点。
 func (d *chatStreamDecoder) closeBlock(out *[]Chunk) {
 	if d.openBlock == nil {
 		return
 	}
+	wasTool := d.openBlock.kind == chatBlockTool
 	*out = append(*out, Chunk{Kind: ChunkBlockStop, BlockIndex: intPtr(d.openBlock.index)})
 	d.openBlock = nil
+	if wasTool {
+		d.flushDeferredTools(out)
+	}
+}
+
+// flushDeferredTools 按首次出现顺序把挂起的并行工具逐个整块交付（起始 → 参数 → 结束）。
+// 参数在对账账本里已攒齐，这里只发一次增量：攒的是工具组内的挂起项，不是整条流。
+func (d *chatStreamDecoder) flushDeferredTools(out *[]Chunk) {
+	for len(d.deferredOrder) > 0 {
+		index := d.deferredOrder[0]
+		d.deferredOrder = d.deferredOrder[1:]
+		entry := d.deferredTools[index]
+		delete(d.deferredTools, index)
+		blockIndex := d.nextBlockIndex
+		d.nextBlockIndex++
+		d.toolBlocks[index] = blockIndex
+		*out = append(*out, Chunk{
+			Kind:       ChunkBlockStart,
+			BlockIndex: intPtr(blockIndex),
+			Block:      &Block{Kind: BlockToolCall, ID: entry.id, Name: entry.name},
+		})
+		if emitted := d.toolArgsEmitted[index]; emitted != nil && emitted.Len() > 0 {
+			*out = append(*out, Chunk{
+				Kind:       ChunkBlockDelta,
+				BlockIndex: intPtr(blockIndex),
+				ArgsDelta:  stringPtr(emitted.String()),
+			})
+		}
+		*out = append(*out, Chunk{Kind: ChunkBlockStop, BlockIndex: intPtr(blockIndex)})
+	}
 }
 
 func (d *chatStreamDecoder) ensureStart(out *[]Chunk) {
