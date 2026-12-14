@@ -1,5 +1,6 @@
 {
   "selectedCount": "已选择 {count} 个",
+  "hiddenSelected": "另有 {count} 个已选但在当前筛选项之外",
   "actions": {
     "edit": "编辑",
     "test": "测试",
@@ -74,7 +75,8 @@
     "undoSuccess": "已恢复 {count} 个供应商",
     "undoFailed": "撤销失败: {error}",
     "failed": "操作失败: {error}",
-    "circuitReset": "已重置 {count} 个熔断器"
+    "circuitReset": "已重置 {count} 个熔断器",
+    "resetPartial": "仅重置了 {reset}/{requested} 个熔断器，正在重新读取当前状态"
   },
   "undo": {
     "batchDeleteSuccess": "已删除 {count} 个供应商",

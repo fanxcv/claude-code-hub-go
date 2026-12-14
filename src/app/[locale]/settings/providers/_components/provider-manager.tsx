@@ -10,7 +10,7 @@ import {
   Search,
 } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Dialog, DialogTitle } from "@/components/ui/dialog";
@@ -50,6 +50,11 @@ import { ProviderTypeFilter } from "./provider-type-filter";
 import { ProviderVendorView } from "./provider-vendor-view";
 import type { ProviderViewer } from "./provider-viewer";
 
+/** 稳定空引用：批量测试关窗后不重建 providers 数组（否则列表项 memo 全破） */
+const NO_TEST_TARGETS: ProviderDisplay[] = [];
+const NO_ENDPOINTS: EndpointCircuitInfoMap = {};
+const NO_STATISTICS: ProviderStatisticsMap = {};
+
 /** Per-endpoint circuit breaker state, keyed by provider ID */
 export type EndpointCircuitInfoMap = Record<
   number,
@@ -82,8 +87,8 @@ export function ProviderManager({
   providers,
   currentUser,
   healthStatus,
-  endpointCircuitInfo = {},
-  statistics = {},
+  endpointCircuitInfo = NO_ENDPOINTS,
+  statistics = NO_STATISTICS,
   statisticsLoading = false,
   currencyCode = "USD",
   enableMultiProviderTypes,
@@ -113,7 +118,7 @@ export function ProviderManager({
   const [selectedProviderIds, setSelectedProviderIds] = useState<Set<number>>(new Set());
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [batchActionMode, setBatchActionMode] = useState<BatchActionMode>(null);
-  const [batchTestOpen, setBatchTestOpen] = useState(false);
+  const [batchTestTargets, setBatchTestTargets] = useState<ProviderDisplay[] | null>(null);
   const [editingProviderId, setEditingProviderId] = useState<number | null>(null);
 
   // Helper: check if a provider has any circuit open (key-level or endpoint-level)
@@ -148,12 +153,20 @@ export function ProviderManager({
     return count;
   }, [typeFilter, statusFilter, groupFilter, circuitBrokenFilter, sortBy]);
 
-  // Auto-reset circuit broken filter when no providers are broken
-  useEffect(() => {
-    if (circuitBrokenCount === 0 && circuitBrokenFilter) {
-      setCircuitBrokenFilter(false);
+  const panel = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLElement | null>(null);
+  const restoreFocus = useCallback((event: Event) => {
+    const origin = trigger.current;
+    trigger.current = null;
+    if (!origin) return;
+    event.preventDefault();
+    if (origin.isConnected) origin.focus({ preventScroll: true });
+    if (document.activeElement !== origin) {
+      panel.current?.querySelectorAll<HTMLInputElement>('input[type="search"]').forEach((field) => {
+        if (field.getClientRects().length) field.focus({ preventScroll: true });
+      });
     }
-  }, [circuitBrokenCount, circuitBrokenFilter]);
+  }, []);
 
   // Extract unique groups from all providers
   const allGroups = useMemo(() => {
@@ -270,23 +283,42 @@ export function ProviderManager({
     return providers.find((provider) => provider.id === editingProviderId) ?? null;
   }, [editingProviderId, providers]);
 
-  // Batch selection handlers
-  const handleSelectAll = useCallback(
-    (checked: boolean) => {
-      if (checked) {
-        setSelectedProviderIds(new Set(filteredProviders.map((p) => p.id)));
-      } else {
-        setSelectedProviderIds(new Set());
-      }
-    },
+  // 选择语义按「当前可见」运算：筛选后仍保留被隐藏的勾选，否则全选/反选会静默改写范围
+  const visibleProviderIds = useMemo(
+    () => filteredProviders.map((provider) => provider.id),
     [filteredProviders]
   );
 
+  const handleSelectAll = useCallback(
+    (checked: boolean) => {
+      setSelectedProviderIds((prev) => {
+        const next = new Set(prev);
+        for (const id of visibleProviderIds) {
+          if (checked) {
+            next.add(id);
+          } else {
+            next.delete(id);
+          }
+        }
+        return next;
+      });
+    },
+    [visibleProviderIds]
+  );
+
   const handleInvertSelection = useCallback(() => {
-    const currentIds = filteredProviders.map((p) => p.id);
-    const inverted = new Set(currentIds.filter((id) => !selectedProviderIds.has(id)));
-    setSelectedProviderIds(inverted);
-  }, [filteredProviders, selectedProviderIds]);
+    setSelectedProviderIds((prev) => {
+      const next = new Set(prev);
+      for (const id of visibleProviderIds) {
+        if (next.has(id)) {
+          next.delete(id);
+        } else {
+          next.add(id);
+        }
+      }
+      return next;
+    });
+  }, [visibleProviderIds]);
 
   const handleSelectProvider = useCallback((providerId: number, checked: boolean) => {
     setSelectedProviderIds((prev) => {
@@ -309,25 +341,37 @@ export function ProviderManager({
     setSelectedProviderIds(new Set());
   }, []);
 
+  // 批量预览与提交共用这份「全量有效选择」：筛选不会让预览范围与提交范围分叉
+  const selectedProviders = useMemo(
+    () => providers.filter((p) => selectedProviderIds.has(p.id)),
+    [providers, selectedProviderIds]
+  );
+  const effectiveIds = useMemo(
+    () => new Set(selectedProviders.map((p) => p.id)),
+    [selectedProviders]
+  );
+
   const handleOpenBatchEdit = useCallback(() => {
     setBatchActionMode("edit");
     setBatchDialogOpen(true);
   }, []);
 
-  const handleBatchAction = useCallback((mode: BatchActionMode) => {
-    if (mode === "test") {
-      setBatchTestOpen(true);
-      return;
-    }
-    setBatchActionMode(mode);
-    setBatchDialogOpen(true);
-  }, []);
-
-  // 批量测试基于全量列表取已选项：筛选条件变化不会丢失已勾选的供应商
-  const selectedProviders = useMemo(
-    () => providers.filter((p) => selectedProviderIds.has(p.id)),
-    [providers, selectedProviderIds]
+  const handleBatchAction = useCallback(
+    (mode: BatchActionMode) => {
+      if (mode === "test") {
+        setBatchTestTargets(selectedProviders);
+        return;
+      }
+      setBatchActionMode(mode);
+      setBatchDialogOpen(true);
+    },
+    [selectedProviders]
   );
+
+  const handleTestProvider = useCallback((provider: ProviderDisplay) => {
+    trigger.current = document.activeElement as HTMLElement | null;
+    setBatchTestTargets([provider]);
+  }, []);
 
   const handleSelectByType = useCallback(
     (type: ProviderType) => {
@@ -366,6 +410,7 @@ export function ProviderManager({
   }, []);
 
   const handleOpenProviderEditor = useCallback((provider: ProviderDisplay) => {
+    trigger.current = document.activeElement as HTMLElement | null;
     setEditingProviderId(provider.id);
   }, []);
 
@@ -378,16 +423,20 @@ export function ProviderManager({
     [handleOpenProviderEditor, providers]
   );
 
+  const visibleSelectedCount = visibleProviderIds.filter((id) =>
+    selectedProviderIds.has(id)
+  ).length;
   const allSelected =
-    filteredProviders.length > 0 && selectedProviderIds.size === filteredProviders.length;
+    visibleProviderIds.length > 0 && visibleSelectedCount === visibleProviderIds.length;
 
   return (
-    <div className="space-y-4">
+    <div ref={panel} className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <ProviderBatchToolbar
           isMultiSelectMode={isMultiSelectMode}
           allSelected={allSelected}
-          selectedCount={selectedProviderIds.size}
+          selectedCount={effectiveIds.size}
+          hiddenSelectedCount={effectiveIds.size - visibleSelectedCount}
           totalCount={filteredProviders.length}
           onEnterMode={handleEnterMultiSelectMode}
           onExitMode={handleExitMultiSelectMode}
@@ -476,26 +525,6 @@ export function ProviderManager({
                       {group}
                     </Button>
                   ))}
-                </div>
-              )}
-              {circuitBrokenCount > 0 && (
-                <div className="flex items-center gap-2">
-                  <AlertTriangle
-                    className={`h-4 w-4 ${circuitBrokenFilter ? "text-destructive" : "text-muted-foreground"}`}
-                  />
-                  <Label
-                    htmlFor="circuit-broken-filter-mobile"
-                    className={`text-sm cursor-pointer select-none ${circuitBrokenFilter ? "text-destructive font-medium" : "text-muted-foreground"}`}
-                  >
-                    {tFilter("circuitBroken")} ({circuitBrokenCount})
-                  </Label>
-                  <Switch
-                    id="circuit-broken-filter-mobile"
-                    aria-label={tFilter("circuitBroken")}
-                    checked={circuitBrokenFilter}
-                    onCheckedChange={setCircuitBrokenFilter}
-                    disabled={loading}
-                  />
                 </div>
               )}
               <Button
@@ -635,9 +664,8 @@ export function ProviderManager({
             </div>
           )}
 
-          {/* Circuit Breaker toggle - only show if there are broken providers */}
-          {circuitBrokenCount > 0 && (
-            <div className="hidden md:flex items-center gap-2">
+          {(circuitBrokenCount > 0 || circuitBrokenFilter) && (
+            <div className="flex items-center gap-2">
               <AlertTriangle
                 className={`h-4 w-4 ${circuitBrokenFilter ? "text-destructive" : "text-muted-foreground"}`}
               />
@@ -675,7 +703,10 @@ export function ProviderManager({
         <ProviderListSkeleton label={tCommon("loading")} />
       ) : (
         <div className="space-y-3">
-          {refreshing ? <InlineLoading label={tCommon("loading")} /> : null}
+          {/* 固定高度占位：刷新条出现/消失不再推挤列表，避免勾选中的行跳动 */}
+          <div className="flex h-4 items-center">
+            {refreshing ? <InlineLoading label={tCommon("loading")} /> : null}
+          </div>
 
           {viewMode === "list" ? (
             <ProviderList
@@ -692,6 +723,7 @@ export function ProviderManager({
               selectedProviderIds={selectedProviderIds}
               onSelectProvider={handleSelectProvider}
               onEditProvider={handleOpenProviderEditor}
+              onTestProvider={handleTestProvider}
               allGroups={allGroups}
               userGroups={userGroups}
               isAdmin={isAdmin}
@@ -712,7 +744,7 @@ export function ProviderManager({
       )}
 
       <ProviderBatchActions
-        selectedCount={selectedProviderIds.size}
+        selectedCount={effectiveIds.size}
         isVisible={isMultiSelectMode}
         onAction={handleBatchAction}
         onClose={handleExitMultiSelectMode}
@@ -722,22 +754,25 @@ export function ProviderManager({
         open={batchDialogOpen}
         mode={batchActionMode}
         onOpenChange={setBatchDialogOpen}
-        selectedProviderIds={selectedProviderIds}
-        providers={filteredProviders}
+        selectedProviderIds={effectiveIds}
+        providers={selectedProviders}
         onSuccess={handleBatchSuccess}
       />
 
       <BatchTestDialog
-        open={batchTestOpen}
-        onOpenChange={setBatchTestOpen}
-        providers={selectedProviders}
+        open={batchTestTargets !== null}
+        onCloseAutoFocus={restoreFocus}
+        onOpenChange={(open) => {
+          if (!open) setBatchTestTargets(null);
+        }}
+        providers={batchTestTargets ?? NO_TEST_TARGETS}
       />
 
       <Dialog
         open={editingProvider != null}
         onOpenChange={(open) => !open && setEditingProviderId(null)}
       >
-        <ProviderFormDialogContent className="max-w-6xl">
+        <ProviderFormDialogContent onCloseAutoFocus={restoreFocus} className="max-w-6xl">
           <VisuallyHidden>
             <DialogTitle>{tStrings("editProvider")}</DialogTitle>
           </VisuallyHidden>

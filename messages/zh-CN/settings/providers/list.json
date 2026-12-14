@@ -55,6 +55,8 @@
   "statusDisabled": "禁用",
   "actions": "操作",
   "actionClone": "克隆",
+  "actionTest": "测试",
+  "actionTestTitle": "测试该供应商",
   "actionResetCircuit": "重置熔断",
   "actionResetUsage": "重置用量",
   "actionDelete": "删除",

@@ -37,6 +37,7 @@ import {
 import { getProviderBatchErrorTranslationKey } from "@/lib/provider-batch-error-i18n";
 import { cn } from "@/lib/utils";
 import type { ProviderDisplay } from "@/types/provider";
+import { refreshProviderState } from "../invalidate-provider-queries";
 import {
   BATCH_TEST_MAX_PROVIDERS,
   type BatchTestRowResult,
@@ -47,6 +48,7 @@ import {
 export interface BatchTestDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus?: (event: Event) => void;
   providers: ProviderDisplay[];
 }
 
@@ -64,7 +66,12 @@ const STATUS_BADGE_CLASSES: Record<BatchTestRowStatus, string> = {
 
 const FAILED_STATUSES: BatchTestRowStatus[] = ["red", "error"];
 
-export function BatchTestDialog({ open, onOpenChange, providers }: BatchTestDialogProps) {
+export function BatchTestDialog({
+  open,
+  onOpenChange,
+  onCloseAutoFocus,
+  providers,
+}: BatchTestDialogProps) {
   const t = useTranslations("settings.providers.batchTest");
   const queryClient = useQueryClient();
   const { results, isRunning, run, cancel, reset } = useBatchProviderTest();
@@ -158,7 +165,6 @@ export function BatchTestDialog({ open, onOpenChange, providers }: BatchTestDial
         const result = await editProvider(provider.id, { is_enabled: checked });
         if (result.ok) {
           setEnabledOverrides((prev) => new Map(prev).set(provider.id, checked));
-          await queryClient.invalidateQueries({ queryKey: ["providers"] });
         } else {
           toast.error(t("toast.toggleFailed", { error: result.error }));
         }
@@ -166,6 +172,7 @@ export function BatchTestDialog({ open, onOpenChange, providers }: BatchTestDial
         const message = error instanceof Error ? error.message : t("toast.unknownError");
         toast.error(t("toast.toggleFailed", { error: message }));
       } finally {
+        await refreshProviderState(queryClient);
         setTogglingIds((prev) => {
           const next = new Set(prev);
           next.delete(provider.id);
@@ -201,12 +208,27 @@ export function BatchTestDialog({ open, onOpenChange, providers }: BatchTestDial
           return;
         }
 
+        const updatedCount = result.data.updatedCount;
+        if (updatedCount < providerIds.length) {
+          // 写入范围与请求不一致：不把部分成功当全部成功，清掉乐观覆盖并回读真源
+          setEnabledOverrides((prev) => {
+            const next = new Map(prev);
+            for (const id of providerIds) next.delete(id);
+            return next;
+          });
+          await refreshProviderState(queryClient);
+          toast.warning(
+            t("toast.bulkPartial", { updated: updatedCount, requested: providerIds.length })
+          );
+          return;
+        }
+
         setEnabledOverrides((prev) => {
           const next = new Map(prev);
           for (const id of providerIds) next.set(id, enabled);
           return next;
         });
-        await queryClient.invalidateQueries({ queryKey: ["providers"] });
+        await refreshProviderState(queryClient);
 
         const undoToken = result.data.undoToken;
         const operationId = result.data.operationId;
@@ -224,7 +246,7 @@ export function BatchTestDialog({ open, onOpenChange, providers }: BatchTestDial
                     return next;
                   });
                   toast.success(t("toast.undoSuccess", { count: undoResult.data.revertedCount }));
-                  queryClient.invalidateQueries({ queryKey: ["providers"] });
+                  await refreshProviderState(queryClient);
                 } else {
                   const key = getProviderBatchErrorTranslationKey(undoResult.errorCode);
                   toast.error(t("toast.undoFailed", { error: key ? t(key) : undoResult.error }));
@@ -266,7 +288,10 @@ export function BatchTestDialog({ open, onOpenChange, providers }: BatchTestDial
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-4xl max-h-[var(--cch-viewport-height-90)] overflow-hidden flex flex-col">
+      <DialogContent
+        onCloseAutoFocus={onCloseAutoFocus}
+        className="max-w-4xl max-h-[var(--cch-viewport-height-90)] overflow-hidden flex flex-col"
+      >
         <DialogHeader>
           <DialogTitle>{t("title")}</DialogTitle>
           <DialogDescription>

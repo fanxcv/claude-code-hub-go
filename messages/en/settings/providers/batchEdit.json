@@ -1,5 +1,6 @@
 {
   "selectedCount": "{count} selected",
+  "hiddenSelected": "{count} selected outside the current filter",
   "actions": {
     "edit": "Edit",
     "test": "Test",
@@ -74,7 +75,8 @@
     "undoSuccess": "{count} providers reverted",
     "undoFailed": "Undo failed: {error}",
     "failed": "Operation failed: {error}",
-    "circuitReset": "{count} circuit breakers reset"
+    "circuitReset": "{count} circuit breakers reset",
+    "resetPartial": "Only {reset} of {requested} circuit breakers were reset; reloading current state"
   },
   "undo": {
     "batchDeleteSuccess": "{count} providers deleted",

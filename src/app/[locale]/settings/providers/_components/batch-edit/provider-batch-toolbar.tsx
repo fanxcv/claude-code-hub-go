@@ -19,6 +19,8 @@ export interface ProviderBatchToolbarProps {
   isMultiSelectMode: boolean;
   allSelected: boolean;
   selectedCount: number;
+  /** 已勾选但被当前筛选隐藏的数量：批量范围以全量选中为准，此处显式告知 */
+  hiddenSelectedCount?: number;
   totalCount: number;
   onEnterMode: () => void;
   onExitMode: () => void;
@@ -35,6 +37,7 @@ export function ProviderBatchToolbar({
   isMultiSelectMode,
   allSelected,
   selectedCount,
+  hiddenSelectedCount = 0,
   totalCount,
   onEnterMode,
   onExitMode,
@@ -108,6 +111,11 @@ export function ProviderBatchToolbar({
         <span className={cn("text-sm text-muted-foreground", nothingSelected && "opacity-70")}>
           {t("selectedCount", { count: selectedCount })}
         </span>
+        {hiddenSelectedCount > 0 && (
+          <span className="text-xs text-muted-foreground">
+            {t("hiddenSelected", { count: hiddenSelectedCount })}
+          </span>
+        )}
       </div>
 
       <Button type="button" variant="ghost" size="sm" onClick={onInvertSelection}>

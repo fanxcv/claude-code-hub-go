@@ -8,6 +8,7 @@ import {
   Clock,
   Copy,
   Edit,
+  FlaskConical,
   Globe,
   Key,
   MoreHorizontal,
@@ -83,7 +84,7 @@ import type {
 import { ProviderForm } from "./forms/provider-form";
 import { GroupEditCombobox } from "./group-edit-combobox";
 import { InlineEditPopover } from "./inline-edit-popover";
-import { invalidateProviderQueries } from "./invalidate-provider-queries";
+import { invalidateProviderQueries, refreshProviderState } from "./invalidate-provider-queries";
 import { PriorityEditPopover } from "./priority-edit-popover";
 import { ProviderCircuitLogsDialog } from "./provider-circuit-logs-dialog";
 import { ProviderConcurrencyBadge } from "./provider-concurrency-badge";
@@ -112,6 +113,8 @@ interface ProviderRichListItemProps {
   activeGroupFilter?: string | null;
   onSelectChange?: (checked: boolean) => void;
   onEdit?: () => void;
+  /** 行内测试：父层用单 ID 打开共用的批量测试对话框 */
+  onTest?: () => void;
   onClone?: () => void;
   onDelete?: () => void;
   allGroups?: string[];
@@ -136,6 +139,7 @@ function ProviderRichListItemInner({
   activeGroupFilter = null,
   onSelectChange,
   onEdit: onEditProp,
+  onTest,
   onClone: onCloneProp,
   onDelete: onDeleteProp,
   allGroups = [],
@@ -418,7 +422,6 @@ function ProviderRichListItemInner({
           toast.success(tList("toggleSuccess", { status }), {
             description: tList("toggleSuccessDesc", { name: provider.name }),
           });
-          doInvalidate();
         } else {
           toast.error(tList("toggleFailed"), {
             description: res.error || tList("unknownError"),
@@ -429,6 +432,8 @@ function ProviderRichListItemInner({
         toast.error(tList("toggleFailed"), {
           description: tList("deleteError"),
         });
+      } finally {
+        await refreshProviderState(queryClient);
       }
     });
   };
@@ -797,6 +802,12 @@ function ProviderRichListItemInner({
                   <Copy className="mr-2 h-4 w-4" />
                   {tList("actionClone")}
                 </DropdownMenuItem>
+                {onTest && (
+                  <DropdownMenuItem onSelect={() => onTest()}>
+                    <FlaskConical className="mr-2 h-4 w-4" />
+                    {tList("actionTest")}
+                  </DropdownMenuItem>
+                )}
                 {healthStatus?.circuitState === "open" && (
                   <DropdownMenuItem onClick={handleResetCircuit} disabled={resetPending}>
                     <RotateCcw className="mr-2 h-4 w-4 text-orange-600" />
@@ -1189,6 +1200,20 @@ function ProviderRichListItemInner({
               disabled={!canEdit}
             >
               <Edit className="h-4 w-4" />
+            </Button>
+          )}
+          {canEdit && onTest && (
+            <Button
+              size="icon"
+              variant="ghost"
+              title={tList("actionTestTitle")}
+              aria-label={tList("actionTestTitle")}
+              onClick={(e) => {
+                e.stopPropagation();
+                onTest();
+              }}
+            >
+              <FlaskConical className="h-4 w-4" />
             </Button>
           )}
           {canEdit && (

@@ -55,6 +55,7 @@ import { cn } from "@/lib/utils";
 import { resolveProviderGroupsWithDefault } from "@/lib/utils/provider-group";
 import type { ProviderDisplay } from "@/types/provider";
 import { ProviderBatchActions, ProviderBatchDialog, ProviderBatchToolbar } from "./batch-edit";
+import { BatchTestDialog } from "./batch-test";
 import { InlineEditPopover } from "./inline-edit-popover";
 import { invalidateProviderQueries } from "./invalidate-provider-queries";
 
@@ -75,6 +76,9 @@ const INITIAL_FORM: GroupFormState = {
   costMultiplier: "1.0",
   description: "",
 };
+
+/** 稳定空引用：测试关窗后不让列表项因新数组而重渲染 */
+const NO_TEST_TARGETS: ProviderDisplay[] = [];
 
 function getProviderGroupDescriptionNote(description: string | null | undefined): string {
   return parsePublicStatusDescription(description).note ?? "";
@@ -548,26 +552,41 @@ function GroupMembersPanel({
   const [selectedProviderIds, setSelectedProviderIds] = useState<Set<number>>(new Set());
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [batchActionMode, setBatchActionMode] = useState<BatchActionMode>(null);
+  const [testTargets, setTestTargets] = useState<ProviderDisplay[] | null>(null);
 
-  const allSelected = members.length > 0 && selectedProviderIds.size === members.length;
+  const allSelected =
+    members.length > 0 && members.every((member) => selectedProviderIds.has(member.id));
 
   const handleSelectAll = useCallback(
     (checked: boolean) => {
-      if (checked) {
-        setSelectedProviderIds(new Set(members.map((member) => member.id)));
-      } else {
-        setSelectedProviderIds(new Set());
-      }
+      setSelectedProviderIds((prev) => {
+        const next = new Set(prev);
+        for (const member of members) {
+          if (checked) {
+            next.add(member.id);
+          } else {
+            next.delete(member.id);
+          }
+        }
+        return next;
+      });
     },
     [members]
   );
 
   const handleInvertSelection = useCallback(() => {
-    const next = new Set(
-      members.map((member) => member.id).filter((id) => !selectedProviderIds.has(id))
-    );
-    setSelectedProviderIds(next);
-  }, [members, selectedProviderIds]);
+    setSelectedProviderIds((prev) => {
+      const next = new Set(prev);
+      for (const member of members) {
+        if (next.has(member.id)) {
+          next.delete(member.id);
+        } else {
+          next.add(member.id);
+        }
+      }
+      return next;
+    });
+  }, [members]);
 
   const handleSelectByType = useCallback(
     (type: ProviderDisplay["providerType"]) => {
@@ -601,10 +620,17 @@ function GroupMembersPanel({
     setBatchDialogOpen(true);
   }, []);
 
-  const handleBatchAction = useCallback((mode: BatchActionMode) => {
-    setBatchActionMode(mode);
-    setBatchDialogOpen(true);
-  }, []);
+  const handleBatchAction = useCallback(
+    (mode: BatchActionMode) => {
+      if (mode === "test") {
+        setTestTargets(members.filter((member) => selectedProviderIds.has(member.id)));
+        return;
+      }
+      setBatchActionMode(mode);
+      setBatchDialogOpen(true);
+    },
+    [members, selectedProviderIds]
+  );
 
   const handleBatchSuccess = useCallback(() => {
     setSelectedProviderIds(new Set());
@@ -697,6 +723,14 @@ function GroupMembersPanel({
         selectedProviderIds={selectedProviderIds}
         providers={members}
         onSuccess={handleBatchSuccess}
+      />
+
+      <BatchTestDialog
+        open={testTargets !== null}
+        onOpenChange={(open) => {
+          if (!open) setTestTargets(null);
+        }}
+        providers={testTargets ?? NO_TEST_TARGETS}
       />
     </div>
   );

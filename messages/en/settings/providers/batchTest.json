@@ -58,6 +58,7 @@
     "toggleFailed": "Failed to toggle status: {error}",
     "bulkFailed": "Bulk operation failed: {error}",
     "bulkApplied": "Updated {count} providers",
+    "bulkPartial": "Only {updated} of {requested} providers were updated; reloading current state",
     "undo": "Undo",
     "undoSuccess": "Restored {count} providers",
     "undoFailed": "Undo failed: {error}",

@@ -47,6 +47,7 @@ import { NetworkSection } from "../forms/provider-form/sections/network-section"
 import { OptionsSection } from "../forms/provider-form/sections/options-section";
 import { RoutingSection } from "../forms/provider-form/sections/routing-section";
 import { TestingSection } from "../forms/provider-form/sections/testing-section";
+import { invalidateProviderQueries } from "../invalidate-provider-queries";
 import { buildPatchDraftFromFormState } from "./build-patch-draft";
 import type { BatchActionMode } from "./provider-batch-actions";
 import { ProviderBatchPreviewStep } from "./provider-batch-preview-step";
@@ -445,15 +446,24 @@ function BatchConfirmDialog({
       } else if (mode === "resetCircuit") {
         const result = await batchResetProviderCircuits({ providerIds });
         if (result.ok) {
-          toast.success(t("toast.circuitReset", { count: result.data?.resetCount ?? 0 }));
+          const resetCount = result.data?.resetCount ?? 0;
+          if (resetCount < providerIds.length) {
+            toast.warning(
+              t("toast.resetPartial", { reset: resetCount, requested: providerIds.length })
+            );
+          } else {
+            toast.success(t("toast.circuitReset", { count: resetCount }));
+          }
         } else {
           toast.error(t("toast.failed", { error: result.error }));
+          // 后端逐 ID 遇错即止且不回失败名单：重读真源，界面不得继续声称已重置
+          await invalidateProviderQueries(queryClient);
           setIsSubmitting(false);
           return;
         }
       }
 
-      await queryClient.invalidateQueries({ queryKey: ["providers"] });
+      await invalidateProviderQueries(queryClient);
       onOpenChange(false);
       onSuccess?.();
     } catch (error) {

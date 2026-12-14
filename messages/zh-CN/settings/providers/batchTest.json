@@ -58,6 +58,7 @@
     "toggleFailed": "状态切换失败: {error}",
     "bulkFailed": "批量操作失败: {error}",
     "bulkApplied": "已更新 {count} 个供应商",
+    "bulkPartial": "仅更新了 {updated}/{requested} 个供应商，正在重新读取当前状态",
     "undo": "撤销",
     "undoSuccess": "已恢复 {count} 个供应商",
     "undoFailed": "撤销失败: {error}",

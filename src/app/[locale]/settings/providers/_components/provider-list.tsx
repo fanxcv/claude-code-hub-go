@@ -37,6 +37,8 @@ interface ProviderListProps {
   selectedProviderIds?: Set<number>;
   onSelectProvider?: (providerId: number, checked: boolean) => void;
   onEditProvider?: (provider: ProviderDisplay) => void;
+  /** 行内测试：父层负责用单 ID 打开共用的批量测试对话框 */
+  onTestProvider?: (provider: ProviderDisplay) => void;
   allGroups?: string[];
   userGroups?: string[];
   isAdmin?: boolean;
@@ -58,6 +60,7 @@ export function ProviderList({
   selectedProviderIds = EMPTY_SET,
   onSelectProvider,
   onEditProvider,
+  onTestProvider,
   allGroups = EMPTY_STRING_ARRAY,
   userGroups = EMPTY_STRING_ARRAY,
   isAdmin = false,
@@ -112,6 +115,7 @@ export function ProviderList({
               onSelectProvider ? (checked) => onSelectProvider(provider.id, checked) : undefined
             }
             onEdit={onEditProvider ? () => onEditProvider(provider) : undefined}
+            onTest={onTestProvider ? () => onTestProvider(provider) : undefined}
             allGroups={allGroups}
             userGroups={userGroups}
             isAdmin={isAdmin}
