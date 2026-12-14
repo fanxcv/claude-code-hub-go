@@ -804,6 +804,50 @@ describe("使用记录页刷新引擎 + 统计面板", () => {
     expect(idsOf(key)).toEqual([13, 10]);
   });
 
+  test("切筛选后丢弃上一代攒下的推送窗口（旧 SSE 尾拍不跨筛选）", async () => {
+    const keyA = ["usage-logs-batch", { model: "a" }];
+    const keyB = ["usage-logs-batch", { model: "b" }];
+    seedCache([300, 299], keyA);
+    seedCache([20], keyB);
+    getUsageLogsBatchMock.mockResolvedValue({ ok: true, data: batchOf([]) });
+    frameSink = stubStream();
+
+    await renderHarness({
+      mode: "push",
+      intervalMs: 3000,
+      queryKey: keyA,
+      filters: { model: "a" },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    getUsageLogsBatchMock.mockClear();
+
+    // 第一帧立即拉一次；第二帧落在节流窗口里，等 3 秒后的尾拍。
+    await pushFrame('event: new-rows\ndata: {"maxId":302,"minId":301,"count":1}\n\n');
+    await pushFrame('event: new-rows\ndata: {"maxId":303,"minId":300,"count":1}\n\n');
+    expect(incrementalCalls()).toHaveLength(1);
+
+    // 换筛选：上一代攒下的窗口与尾拍必须一起丢掉，否则会带着 A 的 minId 打到 B 上。
+    await renderHarness({
+      mode: "push",
+      intervalMs: 3000,
+      queryKey: keyB,
+      filters: { model: "b" },
+    });
+    getUsageLogsBatchMock.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+
+    const staleCalls = getUsageLogsBatchMock.mock.calls
+      .map(([params]) => params as { model?: string })
+      .filter((params) => params.model === "a");
+    expect(staleCalls).toHaveLength(0);
+
+    vi.unstubAllGlobals();
+  });
+
   test("三路锁按代隔离：A 的首页与非终态悬挂时，B 的对应路仍能发出", async () => {
     const keyA = ["usage-logs-batch", { model: "a" }];
     const keyB = ["usage-logs-batch", { model: "b" }];
