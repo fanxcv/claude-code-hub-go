@@ -32,7 +32,7 @@ function legacySeverity(capability: string, action: ConversionLossAction): Conve
     groups: [{ capability, action, count: 1 }],
   };
 
-  const group = getProtocolConversionLoss([setting])?.groups[0];
+  const group = getProtocolConversionLoss([setting])?.directions[0]?.groups[0];
   if (!group) {
     throw new Error("夹具未读出分组：本用例已失效，须先查 getProtocolConversionLoss");
   }
@@ -117,7 +117,7 @@ describe("历史损失条目的档位推导", () => {
     const loss = getProtocolConversionLoss([setting]);
 
     expect(loss?.rewriteTotal, "未列出的新名必须进改写档，否则徽章不画").toBe(2);
-    expect(loss?.infoTotal).toBe(1);
+    expect(loss?.directions[0]?.infoTotal).toBe(1);
   });
 
   test("thinking.block 的未知动作归改写档（Go 同：除 downgraded 外皆 rewrite）", () => {
@@ -135,6 +135,8 @@ describe("历史损失条目的档位推导", () => {
       groups: [{ capability: "store", action: "dropped", count: 1, severity: "rewrite" }],
     };
 
-    expect(getProtocolConversionLoss([setting])?.groups[0]?.severity).toBe("rewrite");
+    expect(getProtocolConversionLoss([setting])?.directions[0]?.groups[0]?.severity).toBe(
+      "rewrite"
+    );
   });
 });

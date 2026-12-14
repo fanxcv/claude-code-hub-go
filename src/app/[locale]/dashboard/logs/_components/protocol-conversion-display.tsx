@@ -105,6 +105,7 @@ function ProtocolConversionSuccessBadge({
  * 颜色用橙色（而非失败态的了琥珀色）：琥珀说的是「转换没生效、已回退」，本条说的是「转换生效但有损」，
  * 两件事的排查方向不同，用同一色会让运维把它们混为一谈。
  * 数字只数**改写档**（内容被改写/删除、客户端显式给的参数被丢），降级与信息档按三档分列在 tooltip 里；
+ * 同一请求可能同时有请求侧与响应侧两条损失，徽章取两方向改写档合计，tooltip 按方向分列。
  * 逐组明细放 tooltip（组数上界 63 组，不会把提示栏刷满）。
  */
 function ProtocolConversionLossBadge({ loss }: { loss: ProtocolConversionLossInfo }) {
@@ -113,12 +114,6 @@ function ProtocolConversionLossBadge({ loss }: { loss: ProtocolConversionLossInf
   // 未知动作原样展示（机器标识符）：剔除整组会让损失被少报，而少报比难看严重。
   const actionLabel = (action: string): string =>
     LOSS_ACTIONS.some((known) => known === action) ? t(`lossAction.${action}`) : action;
-
-  const tierTotals: Record<ConversionLossSeverity, number> = {
-    rewrite: loss.rewriteTotal,
-    degrade: loss.degradeTotal,
-    info: loss.infoTotal,
-  };
 
   return (
     <TooltipProvider>
@@ -139,44 +134,61 @@ function ProtocolConversionLossBadge({ loss }: { loss: ProtocolConversionLossInf
         </TooltipTrigger>
         <TooltipContent className="max-w-sm space-y-1">
           <p className="text-xs">{t("lossTooltip")}</p>
-          {loss.clientProtocol && loss.targetProtocol ? (
-            <p className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground">
-              <span>{loss.clientProtocol}</span>
-              <ArrowRight className="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span>{loss.targetProtocol}</span>
-            </p>
-          ) : null}
-          <p className="text-xs">
-            <span className="text-muted-foreground">{t("lossTotalLabel")}：</span>
-            {loss.total}
-          </p>
-          {loss.groups.length > 0 ? (
-            <div className="space-y-1">
-              {LOSS_SEVERITIES.map((severity) => {
-                const tierGroups = loss.groups.filter((group) => group.severity === severity);
-                if (tierGroups.length === 0) {
-                  return null;
-                }
+          {loss.directions.map((direction) => {
+            const tierTotals: Record<ConversionLossSeverity, number> = {
+              rewrite: direction.rewriteTotal,
+              degrade: direction.degradeTotal,
+              info: direction.infoTotal,
+            };
 
-                return (
-                  <div key={severity} className="space-y-0.5">
-                    <p className="text-xs">
-                      <span className="text-muted-foreground">{t(`lossTier.${severity}`)}：</span>
-                      {tierTotals[severity]}
-                    </p>
-                    {tierGroups.map((group) => (
-                      <p
-                        key={`${group.capability}:${group.action}`}
-                        className="font-mono text-xs text-muted-foreground"
-                      >
-                        {group.capability} × {actionLabel(group.action)} × {group.count}
-                      </p>
-                    ))}
+            return (
+              <div key={direction.direction} className="space-y-1">
+                <p className="text-xs font-medium">{t(`lossDirection.${direction.direction}`)}</p>
+                {direction.clientProtocol && direction.targetProtocol ? (
+                  <p className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground">
+                    <span>{direction.clientProtocol}</span>
+                    <ArrowRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>{direction.targetProtocol}</span>
+                  </p>
+                ) : null}
+                <p className="text-xs">
+                  <span className="text-muted-foreground">{t("lossTotalLabel")}：</span>
+                  {direction.total}
+                </p>
+                {direction.groups.length > 0 ? (
+                  <div className="space-y-1">
+                    {LOSS_SEVERITIES.map((severity) => {
+                      const tierGroups = direction.groups.filter(
+                        (group) => group.severity === severity
+                      );
+                      if (tierGroups.length === 0) {
+                        return null;
+                      }
+
+                      return (
+                        <div key={severity} className="space-y-0.5">
+                          <p className="text-xs">
+                            <span className="text-muted-foreground">
+                              {t(`lossTier.${severity}`)}：
+                            </span>
+                            {tierTotals[severity]}
+                          </p>
+                          {tierGroups.map((group) => (
+                            <p
+                              key={`${group.capability}:${group.action}`}
+                              className="font-mono text-xs text-muted-foreground"
+                            >
+                              {group.capability} × {actionLabel(group.action)} × {group.count}
+                            </p>
+                          ))}
+                        </div>
+                      );
+                    })}
                   </div>
-                );
-              })}
-            </div>
-          ) : null}
+                ) : null}
+              </div>
+            );
+          })}
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>

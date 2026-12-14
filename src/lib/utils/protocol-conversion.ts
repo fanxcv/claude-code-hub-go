@@ -1,7 +1,9 @@
 import type {
   ConversionFailurePhase,
   ConversionLossAction,
+  ConversionLossDirection,
   ConversionLossSeverity,
+  ProtocolConversionLossSpecialSetting,
   SpecialSetting,
 } from "@/types/special-settings";
 
@@ -39,13 +41,16 @@ export interface ProtocolConversionLossGroupInfo {
   severity: ConversionLossSeverity;
 }
 
-/** 使用记录中「本次转换丢/降/改了哪些能力」的信息。 */
-export interface ProtocolConversionLossInfo {
+/** 某一方向（请求侧/响应侧）的损失明细。 */
+export interface ProtocolConversionLossDirectionInfo {
+  direction: ConversionLossDirection;
+  /** 该方向的客户端入站协议线；缺值时为 null。 */
   clientProtocol: string | null;
+  /** 该方向的目标上游协议线；缺值时为 null。 */
   targetProtocol: string | null;
-  /** **未聚合**的损失条目数（全部档位）。 */
+  /** 该方向**未聚合**的损失条目数（全部档位）。 */
   total: number;
-  /** 三档各自合计；列表徽章只展示 `rewriteTotal`。 */
+  /** 该方向三档各自合计。 */
   rewriteTotal: number;
   degradeTotal: number;
   infoTotal: number;
@@ -53,11 +58,27 @@ export interface ProtocolConversionLossInfo {
   groups: ProtocolConversionLossGroupInfo[];
 }
 
+/** 使用记录中「本次转换丢/降/改了哪些能力」的信息。 */
+export interface ProtocolConversionLossInfo {
+  /** 两方向合计的**未聚合**损失条目数（全部档位）。 */
+  total: number;
+  /** 两方向合计的改写档条目数：列表徽章只展示这一个数。 */
+  rewriteTotal: number;
+  /**
+   * 按方向拆开的明细，请求侧在前。历史条目（无 `direction`）归请求侧；
+   * 同方向多条按 (capability, action) 合并计数，不取第一条。
+   */
+  directions: ProtocolConversionLossDirectionInfo[];
+}
+
 /** 已知损失动作（与 Go 的 `convert.LossAction` 同取值域）；未知值不被剔除，见 `getProtocolConversionLoss`。 */
 export const LOSS_ACTIONS: readonly ConversionLossAction[] = ["dropped", "downgraded", "rewritten"];
 
 /** 已知损失档位（与 Go 的 `convert.LossSeverity` 同取值域）；顺序即 tooltip 里的展示顺序。 */
 export const LOSS_SEVERITIES: readonly ConversionLossSeverity[] = ["rewrite", "degrade", "info"];
+
+/** 损失方向；顺序即 tooltip 里的展示顺序（历史条目落在请求侧）。 */
+export const LOSS_DIRECTIONS: readonly ConversionLossDirection[] = ["request", "response"];
 
 /** 过滤非字符串及空白值，避免把无效协议名或能力名画到表里。 */
 function normalizeNonEmptyString(value: unknown): string | null {
@@ -189,11 +210,105 @@ export function getProtocolConversionFailure(
   return null;
 }
 
+/** 历史条目没有 `direction`；未知取值也按请求侧处理（宁可多报，不可少报）。 */
+function normalizeLossDirection(value: unknown): ConversionLossDirection {
+  return value === "response" ? "response" : "request";
+}
+
+/** 同方向多条损失审计的累加器；groups 用 Map 以便按 (能力, 动作) 合并计数。 */
+interface LossAccumulator {
+  direction: ConversionLossDirection;
+  clientProtocol: string | null;
+  targetProtocol: string | null;
+  total: number;
+  rewriteTotal: number;
+  degradeTotal: number;
+  infoTotal: number;
+  groups: Map<string, ProtocolConversionLossGroupInfo>;
+}
+
+function createLossAccumulator(direction: ConversionLossDirection): LossAccumulator {
+  return {
+    direction,
+    clientProtocol: null,
+    targetProtocol: null,
+    total: 0,
+    rewriteTotal: 0,
+    degradeTotal: 0,
+    infoTotal: 0,
+    groups: new Map(),
+  };
+}
+
+/**
+ * 把一条损失审计并入同方向的累加器；总数与明细皆无的脏记录返回 false（不建立该方向）。
+ *
+ * 同方向多条按 (能力, 动作) 合并计数：只取第一条会让另一条的损失消失，而两条可能来自同一请求
+ * 的不同尝试，合并后的合计才是该方向真正丢了多少。
+ */
+function addLossSetting(
+  accumulator: LossAccumulator,
+  setting: ProtocolConversionLossSpecialSetting
+): boolean {
+  let total = normalizePositiveCount(setting.total) ?? 0;
+  const computedTotals: Record<ConversionLossSeverity, number> = {
+    rewrite: 0,
+    degrade: 0,
+    info: 0,
+  };
+  let groupCount = 0;
+  if (Array.isArray(setting.groups)) {
+    for (const group of setting.groups) {
+      const capability = normalizeNonEmptyString(group.capability);
+      const action = normalizeNonEmptyString(group.action);
+      const count = normalizePositiveCount(group.count);
+      if (!capability || !action || count === null) {
+        continue;
+      }
+      groupCount += 1;
+      const severity = normalizeSeverity(group.severity, capability, action);
+      computedTotals[severity] += count;
+      const key = `${capability}\u0000${action}`;
+      const merged = accumulator.groups.get(key);
+      if (merged) {
+        merged.count += count;
+      } else {
+        accumulator.groups.set(key, { capability, action, count, severity });
+      }
+    }
+  }
+
+  // 总数与明细都没有的脏记录当作「没有这条审计」，不画一个「内容改写 0 项」的噪声徽章。
+  if (total === 0 && groupCount === 0) {
+    return false;
+  }
+
+  // 计数恒为正，故「有明细却报总数 0」可证伪：按明细求和，不把 0 当事实展示。
+  if (total === 0) {
+    total = computedTotals.rewrite + computedTotals.degrade + computedTotals.info;
+  }
+
+  accumulator.total += total;
+  accumulator.rewriteTotal +=
+    normalizeNonNegativeCount(setting.rewriteTotal) ??
+    (groupCount === 0 ? total : computedTotals.rewrite);
+  accumulator.degradeTotal +=
+    normalizeNonNegativeCount(setting.degradeTotal) ?? computedTotals.degrade;
+  accumulator.infoTotal += normalizeNonNegativeCount(setting.infoTotal) ?? computedTotals.info;
+  accumulator.clientProtocol ??= normalizeNonEmptyString(setting.clientProtocol);
+  accumulator.targetProtocol ??= normalizeNonEmptyString(setting.targetProtocol);
+  return true;
+}
+
 /**
  * 从使用记录审计中读取协议转换**损失**信息。
  *
  * 与 `getProtocolConversionFailure` 不会同时命中：转换失败时根本没有损失集（转换没做，无从丢），
  * 而转换成功且零损失时后端不写本条。故读到它就意味着「转换发生了，但有损」。
+ *
+ * **按方向区分**：同一次请求可能在请求侧与响应侧各写一条（后者带 `direction: "response"`），
+ * 历史条目没有 `direction`，一律归请求侧。此处不取第一条：同方向多条合并计数，两方向分别保留，
+ * 否则后一条的损失会在界面上消失。
  *
  * 宽进严出：只剔除「不可能成立」的项（能力名为空、计数非正数），未知动作**原样保留**——
  * 丢掉整组会让损失被少报，而动作名与协议名同属机器标识符，直接展示不损失可读性。
@@ -210,54 +325,47 @@ export function getProtocolConversionLoss(
     return null;
   }
 
+  const accumulators: Record<ConversionLossDirection, LossAccumulator | null> = {
+    request: null,
+    response: null,
+  };
   for (const setting of specialSettings) {
     if (setting.type !== "protocol_conversion_loss") {
       continue;
     }
 
-    let total = normalizePositiveCount(setting.total) ?? 0;
-    const groups: ProtocolConversionLossGroupInfo[] = [];
-    const computedTotals: Record<ConversionLossSeverity, number> = {
-      rewrite: 0,
-      degrade: 0,
-      info: 0,
-    };
-    if (Array.isArray(setting.groups)) {
-      for (const group of setting.groups) {
-        const capability = normalizeNonEmptyString(group.capability);
-        const action = normalizeNonEmptyString(group.action);
-        const count = normalizePositiveCount(group.count);
-        if (!capability || !action || count === null) {
-          continue;
-        }
-        const severity = normalizeSeverity(group.severity, capability, action);
-        computedTotals[severity] += count;
-        groups.push({ capability, action, count, severity });
-      }
+    const direction = normalizeLossDirection(setting.direction);
+    const accumulator = accumulators[direction] ?? createLossAccumulator(direction);
+    if (addLossSetting(accumulator, setting)) {
+      accumulators[direction] = accumulator;
     }
-
-    // 总数与明细都没有的脏记录当作「没有这条审计」，不画一个「内容改写 0 项」的噪声徽章。
-    if (total === 0 && groups.length === 0) {
-      return null;
-    }
-
-    // 计数恒为正，故「有明细却报总数 0」可证伪：按明细求和，不把 0 当事实展示。
-    if (total === 0) {
-      total = computedTotals.rewrite + computedTotals.degrade + computedTotals.info;
-    }
-
-    return {
-      clientProtocol: normalizeNonEmptyString(setting.clientProtocol),
-      targetProtocol: normalizeNonEmptyString(setting.targetProtocol),
-      total,
-      rewriteTotal:
-        normalizeNonNegativeCount(setting.rewriteTotal) ??
-        (groups.length === 0 ? total : computedTotals.rewrite),
-      degradeTotal: normalizeNonNegativeCount(setting.degradeTotal) ?? computedTotals.degrade,
-      infoTotal: normalizeNonNegativeCount(setting.infoTotal) ?? computedTotals.info,
-      groups,
-    };
   }
 
-  return null;
+  const directions = LOSS_DIRECTIONS.flatMap((direction): ProtocolConversionLossDirectionInfo[] => {
+    const accumulator = accumulators[direction];
+    if (!accumulator) {
+      return [];
+    }
+    return [
+      {
+        direction: accumulator.direction,
+        clientProtocol: accumulator.clientProtocol,
+        targetProtocol: accumulator.targetProtocol,
+        total: accumulator.total,
+        rewriteTotal: accumulator.rewriteTotal,
+        degradeTotal: accumulator.degradeTotal,
+        infoTotal: accumulator.infoTotal,
+        groups: [...accumulator.groups.values()],
+      },
+    ];
+  });
+  if (directions.length === 0) {
+    return null;
+  }
+
+  return {
+    total: directions.reduce((sum, direction) => sum + direction.total, 0),
+    rewriteTotal: directions.reduce((sum, direction) => sum + direction.rewriteTotal, 0),
+    directions,
+  };
 }

@@ -86,6 +86,14 @@ export type ConversionFailurePhase = "path_resolution" | "body_conversion";
 export type ConversionLossAction = "dropped" | "downgraded" | "rewritten";
 
 /**
+ * 损失方向：请求侧（客户端入站转上游）或响应侧（上游回程转客户端）。
+ *
+ * 同一次请求可能在两侧各丢东西，故后端可能写两条 `protocol_conversion_loss`；
+ * 历史条目没有 `direction` 字段，读侧一律按请求侧处理。
+ */
+export type ConversionLossDirection = "request" | "response";
+
+/**
  * 损失档位（与 Go 的 `convert.LossSeverity` 同取值域）。
  *
  * 三档的分界是「值不值得让用户在列表里看一眼」：
@@ -123,6 +131,11 @@ export type ProtocolConversionLossSpecialSetting = {
   type: "protocol_conversion_loss";
   scope: "request";
   hit: true;
+  /**
+   * 损失发生的方向。历史条目没有该字段（视作请求侧）；新增条目可能显式给 `request`，
+   * 响应侧回程转换写 `response`。同方向多条由读侧合并，见 `getProtocolConversionLoss`。
+   */
+  direction?: ConversionLossDirection;
   /** 客户端入站协议线，如 openai-responses。 */
   clientProtocol: string;
   /** 本次实际请求的上游协议线，如 openai-chat。 */

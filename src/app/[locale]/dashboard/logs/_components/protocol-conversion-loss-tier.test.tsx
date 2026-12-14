@@ -100,6 +100,43 @@ describe("损失徽章降噪口径", () => {
     expect(html).toContain("lossTier.info：</span>1");
   });
 
+  test("同一行请求侧 + 响应侧两条损失：徽章取两方向改写档合计，明细按方向分列", () => {
+    const requestLoss: SpecialSetting = {
+      type: "protocol_conversion_loss",
+      scope: "request",
+      hit: true,
+      clientProtocol: "openai-responses",
+      targetProtocol: "openai-chat",
+      total: 3,
+      groups: [
+        { capability: "top_k", action: "dropped", count: 2 },
+        { capability: "thinking.block", action: "downgraded", count: 1 },
+      ],
+    };
+    const responseLoss: SpecialSetting = {
+      type: "protocol_conversion_loss",
+      scope: "request",
+      hit: true,
+      direction: "response",
+      clientProtocol: "openai-chat",
+      targetProtocol: "openai-responses",
+      total: 4,
+      groups: [{ capability: "tool_call.id.rewritten", action: "rewritten", count: 4 }],
+    };
+    const html = render(converted, requestLoss, responseLoss);
+
+    // 只取第一条会得到 2；两方向合计才是列表徽章该画的数。
+    expect(html).toContain("lossBadge(count=6)");
+    expect(html).toContain("lossDirection.request");
+    expect(html).toContain("lossDirection.response");
+    // 两侧能力各自留在明细里；请求侧的降级档不因只数改写档而消失。
+    expect(html).toContain("top_k");
+    expect(html).toContain("thinking.block");
+    expect(html).toContain("lossTier.degrade：</span>1");
+    expect(html).toContain("tool_call.id.rewritten");
+    expect(html).toContain("lossAction.rewritten");
+  });
+
   test("历史条目：有明细但无三档合计时按分组现算", () => {
     // 改写档代表用 top_k（采样参数被丢，后端 LossSeverityOf 判 rewrite）：
     // 不用 image/rewritten——它自 2026-09-22 起归信息档，拿它当改写档代表会让本用例失去对象。
@@ -141,8 +178,8 @@ describe("损失徽章降噪口径", () => {
     // 账仍在：该组落信息档，明细（含 severity）随 special settings 原样进详情面。
     const loss = getProtocolConversionLoss([legacyImageNormalization]);
     expect(loss?.rewriteTotal).toBe(0);
-    expect(loss?.infoTotal).toBe(3);
-    expect(loss?.groups[0]?.severity).toBe("info");
+    expect(loss?.directions[0]?.infoTotal).toBe(3);
+    expect(loss?.directions[0]?.groups[0]?.severity).toBe("info");
   });
 
   test("历史条目：只有降级与信息档时不画徽章（降噪的主场景）", () => {

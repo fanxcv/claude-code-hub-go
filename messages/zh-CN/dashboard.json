@@ -230,6 +230,10 @@
       "lossBadge": "内容改写 {count} 项",
       "lossTooltip": "本次协议转换后，下列能力与客户端请求存在差异（丢弃、降级或改写）：请求照常完成。列表徽章只计改写档，三档明细见下方",
       "lossTotalLabel": "损失条目",
+      "lossDirection": {
+        "request": "请求方向",
+        "response": "响应方向"
+      },
       "lossTier": {
         "rewrite": "改写",
         "degrade": "降级",

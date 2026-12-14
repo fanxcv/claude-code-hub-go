@@ -18,6 +18,12 @@ const LOSS_ACTIONS = ["dropped", "downgraded", "rewritten"] as const;
  */
 const LOSS_SEVERITIES = ["rewrite", "degrade", "info"] as const;
 
+/**
+ * 损失方向取值域：历史条目无 direction（请求侧），响应侧由后端显式写入。
+ * 界面用 `t(`lossDirection.${direction}`)` 拼键，同样需要词表覆盖。
+ */
+const LOSS_DIRECTIONS = ["request", "response"] as const;
+
 const dashboards = {
   en: enDashboard,
   "zh-CN": zhCNDashboard,
@@ -42,6 +48,15 @@ describe("dashboard protocol conversion loss translations", () => {
       );
       for (const severity of LOSS_SEVERITIES) {
         expect(conversion.lossTier[severity].trim(), `${locale} ${severity}`).not.toBe("");
+      }
+    });
+
+    it(`${locale} covers every loss direction`, () => {
+      expect(Object.keys(conversion.lossDirection).sort(), `${locale} loss direction keys`).toEqual(
+        [...LOSS_DIRECTIONS].sort()
+      );
+      for (const direction of LOSS_DIRECTIONS) {
+        expect(conversion.lossDirection[direction].trim(), `${locale} ${direction}`).not.toBe("");
       }
     });
 
