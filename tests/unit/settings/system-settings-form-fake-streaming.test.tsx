@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { SystemSettingsForm } from "@/app/[locale]/settings/config/_components/system-settings-form";
+import { sanitizeFakeStreamingWhitelist } from "@/lib/config/system-settings-draft";
 import type { SystemSettings } from "@/types/system-config";
 
 vi.mock("next/navigation", () => ({
@@ -152,19 +153,19 @@ describe("SystemSettingsForm fake streaming whitelist", () => {
     vi.clearAllMocks();
   });
 
-  test("submits initial whitelist on save", async () => {
+  test("untouched whitelist does not trigger a write", async () => {
     const { unmount } = render(<SystemSettingsForm initialSettings={baseSettings} />);
 
     await submitForm();
 
-    expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith(
-      expect.objectContaining({
-        fakeStreamingWhitelist: [
-          { model: "gpt-image-2", groupTags: [] },
-          { model: "gemini-3.1-flash-image-preview", groupTags: [] },
-        ],
-      })
-    );
+    // 白名单编辑器已移除：用户改不了它，所以补丁里不应带这一项（不把原值重写一遍）。
+    expect(systemConfigActionMocks.saveSystemSettings).not.toHaveBeenCalled();
+
+    // 提交形状的清洗照旧生效（脏值经同一函数归一）。
+    expect(sanitizeFakeStreamingWhitelist(baseSettings.fakeStreamingWhitelist)).toEqual([
+      { model: "gpt-image-2", groupTags: [] },
+      { model: "gemini-3.1-flash-image-preview", groupTags: [] },
+    ]);
 
     unmount();
   });
@@ -180,6 +181,8 @@ describe("SystemSettingsForm fake streaming whitelist", () => {
   });
 
   test("preserves an explicitly empty initial whitelist as opt-out", async () => {
+    expect(sanitizeFakeStreamingWhitelist([])).toEqual([]);
+
     const emptyInitial = {
       ...baseSettings,
       fakeStreamingWhitelist: [],
@@ -189,61 +192,31 @@ describe("SystemSettingsForm fake streaming whitelist", () => {
 
     await submitForm();
 
-    expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith(
-      expect.objectContaining({
-        fakeStreamingWhitelist: [],
-      })
-    );
+    // 未改动就不进补丁：空数组这个「显式关闭」语义也不会被默认值盖回去。
+    expect(systemConfigActionMocks.saveSystemSettings).not.toHaveBeenCalled();
 
     unmount();
   });
 
-  test("trims whitespace and drops empty model entries before submitting", async () => {
-    const initial = {
-      ...baseSettings,
-      fakeStreamingWhitelist: [
+  test("trims whitespace and drops empty model entries before submitting", () => {
+    expect(
+      sanitizeFakeStreamingWhitelist([
         { model: "  custom-image-model  ", groupTags: [] },
         { model: "   ", groupTags: [] },
-      ],
-    } satisfies typeof baseSettings;
-
-    const { unmount } = render(<SystemSettingsForm initialSettings={initial} />);
-
-    await submitForm();
-
-    expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith(
-      expect.objectContaining({
-        fakeStreamingWhitelist: [{ model: "custom-image-model", groupTags: [] }],
-      })
-    );
-
-    unmount();
+      ])
+    ).toEqual([{ model: "custom-image-model", groupTags: [] }]);
   });
 
-  test("merges duplicate model entries and keeps 'all groups' as the broader scope", async () => {
+  test("merges duplicate model entries and keeps 'all groups' as the broader scope", () => {
     // Two entries for the same model: one explicit `["group-a"]`, one empty
     // (meaning "all groups"). Empty is strictly broader, so the merge result
     // must keep groupTags=[] instead of narrowing to ["group-a"].
-    const initial = {
-      ...baseSettings,
-      fakeStreamingWhitelist: [
-        { model: "gpt-image-2", groupTags: ["group-a"] },
-        { model: "gpt-image-2", groupTags: [] },
-        { model: "gemini-3.1-flash-image-preview", groupTags: ["group-a"] },
-        { model: "gemini-3.1-flash-image-preview", groupTags: ["group-b"] },
-      ],
-    } satisfies typeof baseSettings;
-
-    const { unmount } = render(<SystemSettingsForm initialSettings={initial} />);
-
-    await submitForm();
-
-    const lastCall =
-      systemConfigActionMocks.saveSystemSettings.mock.calls[
-        systemConfigActionMocks.saveSystemSettings.mock.calls.length - 1
-      ];
-    const sentList = (lastCall?.[0] as { fakeStreamingWhitelist?: unknown })
-      ?.fakeStreamingWhitelist as Array<{ model: string; groupTags: string[] }>;
+    const sentList = sanitizeFakeStreamingWhitelist([
+      { model: "gpt-image-2", groupTags: ["group-a"] },
+      { model: "gpt-image-2", groupTags: [] },
+      { model: "gemini-3.1-flash-image-preview", groupTags: ["group-a"] },
+      { model: "gemini-3.1-flash-image-preview", groupTags: ["group-b"] },
+    ]);
 
     const imageEntry = sentList.find((e) => e.model === "gpt-image-2");
     expect(imageEntry).toBeTruthy();
@@ -260,8 +233,6 @@ describe("SystemSettingsForm fake streaming whitelist", () => {
       counts.set(entry.model, (counts.get(entry.model) ?? 0) + 1);
     }
     for (const [, count] of counts) expect(count).toBe(1);
-
-    unmount();
   });
 
   test("all locales define fake streaming labels", () => {

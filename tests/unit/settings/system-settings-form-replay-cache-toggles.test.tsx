@@ -156,7 +156,7 @@ describe("SystemSettingsForm replay/cache-effectiveness null 三态", () => {
     vi.clearAllMocks();
   });
 
-  test("未触碰开关时保存保持 null（跟随环境变量），不写死布尔覆写", async () => {
+  test("未触碰开关时补丁中不含覆写项（保持跟随环境变量）", async () => {
     const { unmount } = render(
       <SystemSettingsForm initialSettings={baseSettings} replayDefaultEnabled={true} />
     );
@@ -165,12 +165,8 @@ describe("SystemSettingsForm replay/cache-effectiveness null 三态", () => {
 
     await submitForm();
 
-    expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith(
-      expect.objectContaining({
-        replayEnabled: null,
-        cacheEffectivenessEnabled: null,
-      })
-    );
+    // 两个开关都是「未触碰的 null 三态」：不出现在补丁里，服务端因此不会写入任何覆写。
+    expect(systemConfigActionMocks.saveSystemSettings).not.toHaveBeenCalled();
 
     unmount();
   });
@@ -192,8 +188,11 @@ describe("SystemSettingsForm replay/cache-effectiveness null 三态", () => {
     expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         replayEnabled: false,
-        cacheEffectivenessEnabled: null,
       })
+    );
+    // 未动的另一个开关不进补丁，不会把 null 覆写写成布尔值。
+    expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith(
+      expect.not.objectContaining({ cacheEffectivenessEnabled: expect.anything() })
     );
 
     unmount();
@@ -244,7 +243,13 @@ describe("SystemSettingsForm replay/cache-effectiveness null 三态", () => {
       <SystemSettingsForm initialSettings={baseSettings} replayDefaultEnabled={true} />
     );
 
+    const ttl = document.getElementById("replay-cache-ttl-minutes") as HTMLInputElement;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(ttl, "45");
+      ttl.dispatchEvent(new Event("input", { bubbles: true }));
+    });
     await submitForm();
+    expect(ttl.value).toBe("45");
 
     expect(sonnerMocks.toast.error).toHaveBeenCalledWith(
       loadMessages("en").settings.config.form.replayCacheTtlInvalid

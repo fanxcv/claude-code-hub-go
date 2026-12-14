@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
-import { useState, useTransition } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -42,6 +42,24 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { saveSystemSettings } from "@/lib/api-client/v1/actions/system-config";
+import {
+  buildSettingsPatch,
+  changedSettingsGroups,
+  clampQuotaDbRefreshIntervalSeconds,
+  createSettingsDraft,
+  DEFAULT_IP_EXTRACTION_CONFIG_TEXT,
+  diffSettingsPatch,
+  dirtySettingsFields,
+  formatIpExtractionConfig,
+  SETTINGS_FIELD_ANCHOR_IDS,
+  type SettingsDraft,
+  type SettingsFieldError,
+  type SettingsGroup,
+  type SettingsNumberInput,
+  SYSTEM_SETTINGS_GROUPS,
+  type SystemSettingsFormSource,
+} from "@/lib/config/system-settings-draft";
+import { useSubmitLock } from "@/lib/hooks/use-submit-lock";
 import type { CurrencyCode } from "@/lib/utils";
 import { CURRENCY_CONFIG } from "@/lib/utils/currency";
 import { COMMON_TIMEZONES, getTimezoneLabel } from "@/lib/utils/timezone-shared";
@@ -57,7 +75,7 @@ import {
   REPLAY_CACHE_TTL_MINUTES_MAX,
   REPLAY_CACHE_TTL_MINUTES_MIN,
 } from "@/lib/validation/replay-settings";
-import { DEFAULT_IP_EXTRACTION_CONFIG, type IpExtractionConfig } from "@/types/ip-extraction";
+import { DEFAULT_IP_EXTRACTION_CONFIG } from "@/types/ip-extraction";
 import type {
   BillingModelSource,
   CodexPriorityBillingSource,
@@ -71,76 +89,15 @@ interface SystemSettingsFormProps {
   sessionTtlSeconds?: number;
   /** Read-only env fallback used while replayEnabled remains null. */
   replayDefaultEnabled?: boolean;
-  initialSettings: Pick<
-    SystemSettings,
-    | "siteTitle"
-    | "allowGlobalUsageView"
-    | "currencyDisplay"
-    | "billingModelSource"
-    | "codexPriorityBillingSource"
-    | "billNonSuccessfulRequests"
-    | "billHedgeLosers"
-    | "legacyHedgeMaxInFlight"
-    | "discoveryEnabled"
-    | "discoveryConcurrency"
-    | "maxDiscoveryRounds"
-    | "discoverySlaMs"
-    | "stickySlaMs"
-    | "racingTotalTimeoutMs"
-    | "stickyTimeoutCooldownMs"
-    | "timezone"
-    | "verboseProviderError"
-    | "passThroughUpstreamErrorMessage"
-    | "enableHttp2"
-    | "enableOpenaiResponsesWebsocket"
-    | "enableHighConcurrencyMode"
-    | "interceptAnthropicWarmupRequests"
-    | "enableThinkingSignatureRectifier"
-    | "enableBillingHeaderRectifier"
-    | "enableResponseInputRectifier"
-    | "enableThinkingBudgetRectifier"
-    | "enableThinkingEffortConflictRectifier"
-    | "enableGeminiFunctionIdRectifier"
-    | "allowNonConversationEndpointProviderFallback"
-    | "fakeStreamingWhitelist"
-    | "streamGateMode"
-    | "affinityEnabled"
-    | "affinityIgnoreClientSessionId"
-    | "providerLiveStatsEnabled"
-    | "replayEnabled"
-    | "replayCacheTtlMinutes"
-    | "cacheEffectivenessEnabled"
-    | "enableCodexSessionIdCompletion"
-    | "enableClaudeMetadataUserIdInjection"
-    | "enableResponseFixer"
-    | "responseFixerConfig"
-    | "quotaDbRefreshIntervalSeconds"
-    | "quotaLeasePercent5h"
-    | "quotaLeasePercentDaily"
-    | "quotaLeasePercentWeekly"
-    | "quotaLeasePercentMonthly"
-    | "quotaLeaseCapUsd"
-    | "ipGeoLookupEnabled"
-    | "ipExtractionConfig"
-  >;
+  initialSettings: SystemSettingsFormSource;
+  onSaved?: (settings: SystemSettings) => void;
 }
 
-function clampQuotaDbRefreshIntervalSeconds(raw: string): number {
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed)) return 1;
-  const rounded = Math.round(parsed);
-  return Math.min(300, Math.max(1, rounded));
-}
-
-function formatIpExtractionConfig(config: IpExtractionConfig): string {
-  return JSON.stringify(config, null, 2);
-}
-
-const DEFAULT_IP_EXTRACTION_CONFIG_TEXT = formatIpExtractionConfig(DEFAULT_IP_EXTRACTION_CONFIG);
-type DiscoveryNumberValue = number | "";
+type DiscoveryNumberValue = SettingsNumberInput;
 
 export function SystemSettingsForm({
   initialSettings,
+  onSaved,
   sessionTtlSeconds = 300,
   replayDefaultEnabled = true,
 }: SystemSettingsFormProps) {
@@ -293,250 +250,207 @@ export function SystemSettingsForm({
   const [ipExtractionConfigText, setIpExtractionConfigText] = useState<string>(
     formatIpExtractionConfig(initialSettings.ipExtractionConfig ?? DEFAULT_IP_EXTRACTION_CONFIG)
   );
-  const [isPending, startTransition] = useTransition();
+  const { pending: isPending, run } = useSubmitLock();
   const [responseFixerOpen, setResponseFixerOpen] = useState(false);
   const [quotaLeaseOpen, setQuotaLeaseOpen] = useState(false);
+  const [fieldError, setFieldError] = useState<SettingsFieldError | null>(null);
+  // 基线：首屏“看到的值”（含 null / 缺字段的显示默认值），提交时与之相减得出改动项；
+  // 保存成功后用服务端回显重建，改动标记随之清空。
+  const [baseline, setBaseline] = useState<SettingsDraft>(() => currentDraft());
+  const dirtyFields = dirtySettingsFields(currentDraft(), baseline);
+  const dirtyGroups = changedSettingsGroups(dirtyFields);
+
+  /** 当前草稿：表单状态到提交形状的唯一出口，也是改动标记与补丁的共同来源。 */
+  function currentDraft(): SettingsDraft {
+    return {
+      siteTitle,
+      allowGlobalUsageView,
+      currencyDisplay,
+      billingModelSource,
+      codexPriorityBillingSource,
+      billNonSuccessfulRequests,
+      billHedgeLosers,
+      legacyHedgeMaxInFlight,
+      discoveryEnabled,
+      discoveryConcurrency,
+      maxDiscoveryRounds,
+      discoverySlaMs,
+      stickySlaMs,
+      racingTotalTimeoutMs,
+      stickyTimeoutCooldownMs,
+      timezone,
+      verboseProviderError,
+      passThroughUpstreamErrorMessage,
+      enableHttp2,
+      enableOpenaiResponsesWebsocket,
+      enableHighConcurrencyMode,
+      interceptAnthropicWarmupRequests,
+      enableThinkingSignatureRectifier,
+      enableBillingHeaderRectifier,
+      enableResponseInputRectifier,
+      enableThinkingBudgetRectifier,
+      enableThinkingEffortConflictRectifier,
+      enableGeminiFunctionIdRectifier,
+      allowNonConversationEndpointProviderFallback,
+      fakeStreamingWhitelist,
+      streamGateMode,
+      affinityEnabled,
+      affinityIgnoreClientSessionId,
+      providerLiveStatsEnabled,
+      replayEnabled,
+      replayCacheTtlMinutes,
+      cacheEffectivenessEnabled,
+      enableCodexSessionIdCompletion,
+      enableClaudeMetadataUserIdInjection,
+      enableResponseFixer,
+      responseFixerConfig,
+      quotaDbRefreshIntervalSeconds: quotaDbRefreshIntervalSecondsStr,
+      quotaLeasePercent5h,
+      quotaLeasePercentDaily,
+      quotaLeasePercentWeekly,
+      quotaLeasePercentMonthly,
+      quotaLeaseCapUsd,
+      ipGeoLookupEnabled,
+      ipExtractionConfig: ipExtractionConfigText,
+    };
+  }
+
+  function applyDraft(next: SettingsDraft) {
+    setSiteTitle(next.siteTitle);
+    setAllowGlobalUsageView(next.allowGlobalUsageView);
+    setCurrencyDisplay(next.currencyDisplay);
+    setBillingModelSource(next.billingModelSource);
+    setCodexPriorityBillingSource(next.codexPriorityBillingSource);
+    setBillNonSuccessfulRequests(next.billNonSuccessfulRequests);
+    setBillHedgeLosers(next.billHedgeLosers);
+    setLegacyHedgeMaxInFlight(next.legacyHedgeMaxInFlight);
+    setDiscoveryEnabled(next.discoveryEnabled);
+    setDiscoveryConcurrency(next.discoveryConcurrency);
+    setMaxDiscoveryRounds(next.maxDiscoveryRounds);
+    setDiscoverySlaMs(next.discoverySlaMs);
+    setStickySlaMs(next.stickySlaMs);
+    setRacingTotalTimeoutMs(next.racingTotalTimeoutMs);
+    setStickyTimeoutCooldownMs(next.stickyTimeoutCooldownMs);
+    setTimezone(next.timezone);
+    setVerboseProviderError(next.verboseProviderError);
+    setPassThroughUpstreamErrorMessage(next.passThroughUpstreamErrorMessage);
+    setEnableHttp2(next.enableHttp2);
+    setEnableOpenaiResponsesWebsocket(next.enableOpenaiResponsesWebsocket);
+    setEnableHighConcurrencyMode(next.enableHighConcurrencyMode);
+    setInterceptAnthropicWarmupRequests(next.interceptAnthropicWarmupRequests);
+    setEnableThinkingSignatureRectifier(next.enableThinkingSignatureRectifier);
+    setEnableBillingHeaderRectifier(next.enableBillingHeaderRectifier);
+    setEnableResponseInputRectifier(next.enableResponseInputRectifier);
+    setAllowNonConversationEndpointProviderFallback(
+      next.allowNonConversationEndpointProviderFallback
+    );
+    setFakeStreamingWhitelist(next.fakeStreamingWhitelist);
+    setStreamGateMode(next.streamGateMode);
+    setAffinityEnabled(next.affinityEnabled);
+    setAffinityIgnoreClientSessionId(next.affinityIgnoreClientSessionId);
+    setProviderLiveStatsEnabled(next.providerLiveStatsEnabled);
+    setReplayEnabled(next.replayEnabled);
+    setReplayCacheTtlMinutes(next.replayCacheTtlMinutes);
+    setCacheEffectivenessEnabled(next.cacheEffectivenessEnabled);
+    setEnableThinkingBudgetRectifier(next.enableThinkingBudgetRectifier);
+    setEnableThinkingEffortConflictRectifier(next.enableThinkingEffortConflictRectifier);
+    setEnableGeminiFunctionIdRectifier(next.enableGeminiFunctionIdRectifier);
+    setEnableCodexSessionIdCompletion(next.enableCodexSessionIdCompletion);
+    setEnableClaudeMetadataUserIdInjection(next.enableClaudeMetadataUserIdInjection);
+    setEnableResponseFixer(next.enableResponseFixer);
+    setResponseFixerConfig(next.responseFixerConfig);
+    setQuotaDbRefreshIntervalSecondsStr(next.quotaDbRefreshIntervalSeconds);
+    setQuotaLeasePercent5h(next.quotaLeasePercent5h);
+    setQuotaLeasePercentDaily(next.quotaLeasePercentDaily);
+    setQuotaLeasePercentWeekly(next.quotaLeasePercentWeekly);
+    setQuotaLeasePercentMonthly(next.quotaLeasePercentMonthly);
+    setQuotaLeaseCapUsd(next.quotaLeaseCapUsd);
+    setIpGeoLookupEnabled(next.ipGeoLookupEnabled);
+    setIpExtractionConfigText(next.ipExtractionConfig);
+  }
+
+  function anchorFieldError(error: SettingsFieldError) {
+    setFieldError(error);
+    const anchorId = SETTINGS_FIELD_ANCHOR_IDS[error.field];
+    if (anchorId) document.getElementById(anchorId)?.scrollIntoView({ block: "center" });
+  }
+
+  function fieldErrorMessage(error: SettingsFieldError): string {
+    switch (error.messageKey) {
+      case "replayCacheTtlInvalid":
+        return t("replayCacheTtlInvalid");
+      case "ipLoggingInvalidJson":
+        return t("ipLoggingInvalidJson", { message: error.detail ?? "" });
+      case "ipLoggingInvalidShape":
+        return t("ipLoggingInvalidShape");
+      case "legacyHedgeMaxInFlightInvalid":
+        return t("legacyHedgeMaxInFlightInvalid");
+      case "discoverySettingsInvalid":
+        return t("discoverySettingsInvalid");
+      case "discoveryWindowInvalid":
+        return t("discoveryWindowInvalid");
+      default:
+        return t("siteTitleRequired");
+    }
+  }
+
+  function saveErrorMessage(error: string | undefined, errorCode: string | undefined): string {
+    if (errorCode === "DISCOVERY_WINDOW_INVALID") return t("discoveryWindowInvalid");
+    if (errorCode === "DISCOVERY_SETTINGS_INVALID") return t("discoverySettingsInvalid");
+    if (errorCode === REPLAY_CACHE_TTL_INVALID_ERROR_CODE) return t("replayCacheTtlInvalid");
+    return error || t("saveFailed");
+  }
+
+  function rejectedSettingsField(errorCode: string | undefined): SettingsFieldError | null {
+    if (errorCode === REPLAY_CACHE_TTL_INVALID_ERROR_CODE) {
+      return { field: "replayCacheTtlMinutes", messageKey: "replayCacheTtlInvalid" };
+    }
+    if (errorCode === "DISCOVERY_WINDOW_INVALID") {
+      return { field: "racingTotalTimeoutMs", messageKey: "discoveryWindowInvalid" };
+    }
+    if (errorCode === "DISCOVERY_SETTINGS_INVALID") {
+      return { field: "discoveryConcurrency", messageKey: "discoverySettingsInvalid" };
+    }
+    return null;
+  }
+
+  function jumpToGroup(group: SettingsGroup) {
+    if (group.id === "quota") setQuotaLeaseOpen(true);
+    document.getElementById(group.anchorId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
 
-    if (!siteTitle.trim()) {
-      toast.error(t("siteTitleRequired"));
-      return;
-    }
-
-    const legacyHedgeMaxInFlightValue = Number(legacyHedgeMaxInFlight);
-    if (
-      !Number.isSafeInteger(legacyHedgeMaxInFlightValue) ||
-      legacyHedgeMaxInFlightValue < 1 ||
-      legacyHedgeMaxInFlightValue > 4
-    ) {
-      toast.error(t("legacyHedgeMaxInFlightInvalid"));
-      return;
-    }
-
-    const discoveryConfig = {
-      discoveryConcurrency: Number(discoveryConcurrency),
-      maxDiscoveryRounds: Number(maxDiscoveryRounds),
-      discoverySlaMs: Number(discoverySlaMs),
-      stickySlaMs: Number(stickySlaMs),
-      racingTotalTimeoutMs: Number(racingTotalTimeoutMs),
-      stickyTimeoutCooldownMs: Number(stickyTimeoutCooldownMs),
-    };
-    const discoverySettingsInvalid = Object.entries(discoveryConfig).some(([field, value]) => {
-      const [min, max] = DISCOVERY_FIELD_LIMITS[field as keyof typeof DISCOVERY_FIELD_LIMITS];
-      return !Number.isSafeInteger(value) || value < min || value > max;
-    });
-    if (discoveryEnabled && discoverySettingsInvalid) {
-      toast.error(t("discoverySettingsInvalid"));
-      return;
-    }
-    if (
-      discoveryEnabled &&
-      discoveryConfig.racingTotalTimeoutMs <
-        discoveryConfig.stickySlaMs +
-          discoveryConfig.maxDiscoveryRounds * discoveryConfig.discoverySlaMs
-    ) {
-      toast.error(t("discoveryWindowInvalid"));
-      return;
-    }
-
-    const quotaDbRefreshIntervalSecondsToSave = clampQuotaDbRefreshIntervalSeconds(
-      quotaDbRefreshIntervalSecondsStr
-    );
-
-    // Parse the IP extraction config textarea. Empty -> null (server uses default).
-    // Invalid JSON or wrong shape: surface the error and abort the save so the
-    // user doesn't unintentionally revert to defaults.
-    let ipExtractionConfigToSave: IpExtractionConfig | null = null;
-    const trimmedIpExtractionConfig = ipExtractionConfigText.trim();
-    if (trimmedIpExtractionConfig) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(trimmedIpExtractionConfig);
-      } catch (error) {
-        toast.error(
-          t("ipLoggingInvalidJson", {
-            message: error instanceof Error ? error.message : String(error),
-          })
-        );
+    void run(async () => {
+      setFieldError(null);
+      const built = buildSettingsPatch(currentDraft());
+      if (built.error) {
+        anchorFieldError(built.error);
+        toast.error(fieldErrorMessage(built.error));
         return;
       }
-      if (
-        !parsed ||
-        typeof parsed !== "object" ||
-        !Array.isArray((parsed as { headers?: unknown }).headers)
-      ) {
-        toast.error(t("ipLoggingInvalidShape"));
-        return;
-      }
-      ipExtractionConfigToSave = parsed as IpExtractionConfig;
-    }
 
-    const sanitizedFakeStreamingWhitelist: FakeStreamingWhitelistEntry[] = (() => {
-      // If the same model is listed multiple times, merge their groupTags
-      // (deduped, trimmed) instead of silently dropping later entries. The
-      // server-side schema rejects duplicates, so this aggregates client
-      // intent before submission.
-      //
-      // Empty groupTags means "all groups" — that is strictly broader than any
-      // explicit tag set, so once any entry for a model selects "all groups"
-      // the merged result must remain empty (do not narrow it by unioning in
-      // explicit tags from sibling rows).
-      const merged = new Map<string, Set<string>>();
-      const allGroupsModels = new Set<string>();
-      const order: string[] = [];
-      for (const entry of fakeStreamingWhitelist) {
-        const model = entry.model.trim();
-        if (!model) continue;
-        if (!merged.has(model)) {
-          merged.set(model, new Set<string>());
-          order.push(model);
-        }
-        if (entry.groupTags.length === 0) {
-          allGroupsModels.add(model);
-          continue;
-        }
-        if (allGroupsModels.has(model)) continue;
-        const groups = merged.get(model);
-        if (!groups) continue;
-        for (const tag of entry.groupTags) {
-          const trimmed = tag.trim();
-          if (trimmed) groups.add(trimmed);
-        }
-      }
-      return order.map((model) => ({
-        model,
-        groupTags: allGroupsModels.has(model)
-          ? []
-          : Array.from(merged.get(model) ?? new Set<string>()),
-      }));
-    })();
+      // 只发改动项：服务端 PUT 是「出现即写、缺席即不动」，所以保存一项不会顺带重写他项，
+      // 未触碰的继承值与未知值也不会被显示用默认值写回。
+      const patch = diffSettingsPatch(built.patch, buildSettingsPatch(baseline).patch);
 
-    startTransition(async () => {
-      const result = await saveSystemSettings({
-        siteTitle,
-        allowGlobalUsageView,
-        currencyDisplay,
-        billingModelSource,
-        codexPriorityBillingSource,
-        billNonSuccessfulRequests,
-        billHedgeLosers,
-        legacyHedgeMaxInFlight: legacyHedgeMaxInFlightValue,
-        discoveryEnabled,
-        ...(discoveryEnabled ? discoveryConfig : {}),
-        timezone,
-        verboseProviderError,
-        passThroughUpstreamErrorMessage,
-        enableHttp2,
-        enableOpenaiResponsesWebsocket,
-        enableHighConcurrencyMode,
-        interceptAnthropicWarmupRequests,
-        enableThinkingSignatureRectifier,
-        enableBillingHeaderRectifier,
-        enableResponseInputRectifier,
-        allowNonConversationEndpointProviderFallback,
-        fakeStreamingWhitelist: sanitizedFakeStreamingWhitelist,
-        streamGateMode,
-        affinityEnabled,
-        affinityIgnoreClientSessionId,
-        providerLiveStatsEnabled,
-        replayEnabled,
-        replayCacheTtlMinutes: Number(replayCacheTtlMinutes),
-        cacheEffectivenessEnabled,
-        enableThinkingBudgetRectifier,
-        enableThinkingEffortConflictRectifier,
-        enableGeminiFunctionIdRectifier,
-        enableCodexSessionIdCompletion,
-        enableClaudeMetadataUserIdInjection,
-        enableResponseFixer,
-        responseFixerConfig,
-        quotaDbRefreshIntervalSeconds: quotaDbRefreshIntervalSecondsToSave,
-        quotaLeasePercent5h,
-        quotaLeasePercentDaily,
-        quotaLeasePercentWeekly,
-        quotaLeasePercentMonthly,
-        quotaLeaseCapUsd: quotaLeaseCapUsd.trim() === "" ? null : parseFloat(quotaLeaseCapUsd),
-        ipGeoLookupEnabled,
-        ipExtractionConfig: ipExtractionConfigToSave,
-      });
+      if (Object.keys(patch).length === 0) return;
+      const result = await saveSystemSettings(patch);
 
       if (!result.ok) {
-        const errorMessage =
-          result.errorCode === "DISCOVERY_WINDOW_INVALID"
-            ? t("discoveryWindowInvalid")
-            : result.errorCode === "DISCOVERY_SETTINGS_INVALID"
-              ? t("discoverySettingsInvalid")
-              : result.errorCode === REPLAY_CACHE_TTL_INVALID_ERROR_CODE
-                ? t("replayCacheTtlInvalid")
-                : result.error || t("saveFailed");
-        toast.error(errorMessage);
+        // 失败保留草稿：这里不回写任何表单状态，用户改到一半的内容不会丢。
+        const rejectedField = rejectedSettingsField(result.errorCode);
+        if (rejectedField) anchorFieldError(rejectedField);
+        toast.error(saveErrorMessage(result.error, result.errorCode));
         return;
       }
 
       if (result.data) {
-        setSiteTitle(result.data.siteTitle);
-        setAllowGlobalUsageView(result.data.allowGlobalUsageView);
-        setCurrencyDisplay(result.data.currencyDisplay);
-        setBillingModelSource(result.data.billingModelSource);
-        setCodexPriorityBillingSource(result.data.codexPriorityBillingSource);
-        setBillNonSuccessfulRequests(result.data.billNonSuccessfulRequests);
-        setBillHedgeLosers(result.data.billHedgeLosers);
-        setLegacyHedgeMaxInFlight(result.data.legacyHedgeMaxInFlight);
-        setDiscoveryEnabled(result.data.discoveryEnabled);
-        setDiscoveryConcurrency(result.data.discoveryConcurrency);
-        setMaxDiscoveryRounds(result.data.maxDiscoveryRounds);
-        setDiscoverySlaMs(result.data.discoverySlaMs);
-        setStickySlaMs(result.data.stickySlaMs);
-        setRacingTotalTimeoutMs(result.data.racingTotalTimeoutMs);
-        setStickyTimeoutCooldownMs(result.data.stickyTimeoutCooldownMs);
-        setTimezone(result.data.timezone);
-        setVerboseProviderError(result.data.verboseProviderError);
-        setPassThroughUpstreamErrorMessage(result.data.passThroughUpstreamErrorMessage);
-        setEnableHttp2(result.data.enableHttp2);
-        setEnableOpenaiResponsesWebsocket(result.data.enableOpenaiResponsesWebsocket);
-        setEnableHighConcurrencyMode(result.data.enableHighConcurrencyMode);
-        setInterceptAnthropicWarmupRequests(result.data.interceptAnthropicWarmupRequests);
-        setEnableThinkingSignatureRectifier(result.data.enableThinkingSignatureRectifier);
-        setEnableBillingHeaderRectifier(result.data.enableBillingHeaderRectifier);
-        setEnableResponseInputRectifier(result.data.enableResponseInputRectifier);
-        setAllowNonConversationEndpointProviderFallback(
-          result.data.allowNonConversationEndpointProviderFallback
-        );
-        setFakeStreamingWhitelist(
-          (result.data.fakeStreamingWhitelist ?? []).map((entry) => ({
-            model: entry.model,
-            groupTags: [...entry.groupTags],
-          }))
-        );
-        setStreamGateMode(result.data.streamGateMode);
-        setAffinityEnabled(result.data.affinityEnabled);
-        setAffinityIgnoreClientSessionId(result.data.affinityIgnoreClientSessionId);
-        setProviderLiveStatsEnabled(result.data.providerLiveStatsEnabled);
-        setReplayEnabled(result.data.replayEnabled ?? null);
-        setReplayCacheTtlMinutes(String(result.data.replayCacheTtlMinutes));
-        setCacheEffectivenessEnabled(result.data.cacheEffectivenessEnabled ?? null);
-        setEnableThinkingBudgetRectifier(result.data.enableThinkingBudgetRectifier);
-        setEnableThinkingEffortConflictRectifier(result.data.enableThinkingEffortConflictRectifier);
-        setEnableGeminiFunctionIdRectifier(result.data.enableGeminiFunctionIdRectifier);
-        setEnableCodexSessionIdCompletion(result.data.enableCodexSessionIdCompletion);
-        setEnableClaudeMetadataUserIdInjection(result.data.enableClaudeMetadataUserIdInjection);
-        setEnableResponseFixer(result.data.enableResponseFixer);
-        setResponseFixerConfig(result.data.responseFixerConfig);
-        setQuotaDbRefreshIntervalSecondsStr(
-          String(result.data.quotaDbRefreshIntervalSeconds ?? 10)
-        );
-        setQuotaLeasePercent5h(result.data.quotaLeasePercent5h ?? 0.05);
-        setQuotaLeasePercentDaily(result.data.quotaLeasePercentDaily ?? 0.05);
-        setQuotaLeasePercentWeekly(result.data.quotaLeasePercentWeekly ?? 0.05);
-        setQuotaLeasePercentMonthly(result.data.quotaLeasePercentMonthly ?? 0.05);
-        setQuotaLeaseCapUsd(
-          result.data.quotaLeaseCapUsd != null ? String(result.data.quotaLeaseCapUsd) : ""
-        );
-        setIpGeoLookupEnabled(result.data.ipGeoLookupEnabled ?? true);
-        setIpExtractionConfigText(
-          formatIpExtractionConfig(result.data.ipExtractionConfig ?? DEFAULT_IP_EXTRACTION_CONFIG)
-        );
+        const next = createSettingsDraft(result.data);
+        setBaseline(next);
+        applyDraft(next);
+        onSaved?.(result.data);
       }
 
       toast.success(t("configUpdated"));
@@ -563,6 +477,36 @@ export function SystemSettingsForm({
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
+      <nav
+        aria-label={t("groupNavLabel")}
+        className="sticky top-0 z-10 flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background/95 px-2 py-1.5 backdrop-blur"
+      >
+        {SYSTEM_SETTINGS_GROUPS.map((group) => (
+          <Button
+            key={group.id}
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1.5 px-2 text-xs"
+            onClick={() => jumpToGroup(group)}
+          >
+            {t(group.labelKey)}
+            {dirtyGroups.has(group.id) ? (
+              <span className="size-1.5 rounded-full bg-primary" aria-hidden />
+            ) : null}
+          </Button>
+        ))}
+      </nav>
+
+      {fieldError ? (
+        <p
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          {fieldErrorMessage(fieldError)}
+        </p>
+      ) : null}
+
       {/* Site Title Input */}
       <div className="space-y-2">
         <Label htmlFor="site-title" className="text-sm font-medium text-foreground">
@@ -1551,7 +1495,11 @@ export function SystemSettingsForm({
             </Collapsible>
           )}
         </div>
-        <Collapsible open={quotaLeaseOpen} onOpenChange={setQuotaLeaseOpen}>
+        <Collapsible
+          open={quotaLeaseOpen}
+          onOpenChange={setQuotaLeaseOpen}
+          id="quota-lease-section"
+        >
           <div className="p-4 rounded-xl bg-white/[0.02] border border-white/5 hover:bg-white/[0.04] transition-colors">
             <CollapsibleTrigger asChild>
               <button
@@ -1829,8 +1777,11 @@ export function SystemSettingsForm({
         </div>
       </div>
 
-      <div className="flex justify-end pt-2">
-        <Button type="submit" disabled={isPending}>
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+        <p className="text-xs text-muted-foreground">
+          {dirtyFields.size > 0 ? t("changedCount", { count: dirtyFields.size }) : null}
+        </p>
+        <Button type="submit" disabled={isPending || dirtyFields.size === 0}>
           {isPending ? tCommon("saving") : t("saveSettings")}
         </Button>
       </div>

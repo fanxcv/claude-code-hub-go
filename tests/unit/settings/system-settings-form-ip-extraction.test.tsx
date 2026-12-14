@@ -213,16 +213,14 @@ describe("SystemSettingsForm IP 提取配置 JSON 输入框", () => {
     unmount();
   });
 
-  test("直接保存默认 JSON 时提交默认对象", async () => {
+  test("未触碰时不把显示用默认 JSON 写回数据库（补丁为空）", async () => {
     const { unmount } = renderForm(buildSettings({ ipExtractionConfig: null }));
 
     await submitForm();
 
-    expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith(
-      expect.objectContaining({
-        ipExtractionConfig: DEFAULT_IP_EXTRACTION_CONFIG,
-      })
-    );
+    // 接口返回 null（走内置默认）时，输入框里展示的默认 JSON 只是显示值，
+    // 用户没改就不该被当成显式配置落库。
+    expect(systemConfigActionMocks.saveSystemSettings).not.toHaveBeenCalled();
 
     unmount();
   });

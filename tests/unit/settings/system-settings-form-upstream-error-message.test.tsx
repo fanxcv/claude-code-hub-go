@@ -192,11 +192,14 @@ describe("SystemSettingsForm upstream error message toggles", () => {
     clickSwitch("pass-through-upstream-error-message");
     await submitForm();
 
+    expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith({
+      passThroughUpstreamErrorMessage: true,
+    });
+    await submitForm();
+    expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledTimes(1);
+    // 未触碰的旧开关不在补丁里。
     expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith(
-      expect.objectContaining({
-        passThroughUpstreamErrorMessage: true,
-        verboseProviderError: false,
-      })
+      expect.not.objectContaining({ verboseProviderError: expect.anything() })
     );
     expect(getSwitch("pass-through-upstream-error-message").getAttribute("aria-checked")).toBe(
       "true"
@@ -222,8 +225,11 @@ describe("SystemSettingsForm upstream error message toggles", () => {
     expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         verboseProviderError: true,
-        passThroughUpstreamErrorMessage: true,
       })
+    );
+    // 旧开关单独改动不会顺手把新开关也写一遍。
+    expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith(
+      expect.not.objectContaining({ passThroughUpstreamErrorMessage: expect.anything() })
     );
     expect(getSwitch("verbose-provider-error").getAttribute("aria-checked")).toBe("true");
     expect(getSwitch("pass-through-upstream-error-message").getAttribute("aria-checked")).toBe(

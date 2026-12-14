@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslations } from "next-intl";
 import { Section } from "@/components/section";
 import { QueryErrorState } from "@/components/ui/query-error-state";
@@ -41,6 +41,7 @@ export default function SettingsConfigPage() {
 function SettingsConfigContent() {
   const t = useTranslations("settings");
   const tErrors = useTranslations("settings.errors");
+  const queryClient = useQueryClient();
   const settingsQuery = useQuery({
     queryKey: ["system-settings"],
     queryFn: getSystemSettings,
@@ -67,6 +68,7 @@ function SettingsConfigContent() {
         variant="default"
       >
         <SystemSettingsForm
+          onSaved={(saved) => queryClient.setQueryData(["system-settings"], saved)}
           initialSettings={{
             siteTitle: settings.siteTitle,
             allowGlobalUsageView: settings.allowGlobalUsageView,
