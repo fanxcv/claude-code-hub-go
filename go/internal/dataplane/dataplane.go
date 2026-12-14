@@ -153,6 +153,12 @@ type RequestState struct {
 	//
 	// 它只由交付出客户端字节的那条 goroutine 写（pumpStream 的 emit / writeForwardResult）。
 	responseCapture *session.ResponseCapture
+	// nonStream 是本请求非流式正文的**唯一**解析结果：结算写入（用量与上游模型名），
+	// 交付路径按字节复用（方言回译与响应损失）。nil 表示本请求还没解过。
+	//
+	// 与 responseCapture 同一纪律：只在请求 goroutine 读写（结算的 defer 与
+	// writeForwardResult 同属一次请求的同步路径），故不加锁；也绝无跨请求复用。
+	nonStream *nonStreamParse
 	// clientHeaders 是客户端请求头的**脱敏副本**（request.before 快照用）；nil 表示未采集。
 	clientHeaders map[string]string
 	// requestedEffort 是客户端请求侧的思考强度（守卫链之后采集），终态探针用它做对照。

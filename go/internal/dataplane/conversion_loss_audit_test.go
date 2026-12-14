@@ -1,11 +1,13 @@
 package dataplane
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/specialsettings"
 )
 
@@ -196,4 +198,80 @@ func entryTypes(entries []map[string]any) []any {
 		types = append(types, entry["type"])
 	}
 	return types
+}
+
+// TestResponseConversionLossEntryCoexistsWithRequestEntry 钉住响应侧损失条目的形状与独立性。
+//
+// 响应侧损失与请求侧同名（protocol_conversion_loss），靠 `direction` 区分：请求侧记「发出去的
+// 正文丢了什么」，响应侧记「回来的正文丢了什么」。两条必须并存：
+//   - 只写响应侧 ⇒ 请求侧的损失从审计里消失（回归到「只有一半可见」）；
+//   - 改写请求侧加 direction ⇒ 既有读侧（按无 direction 的历史条目写的界面与查询）失去依据。
+func TestResponseConversionLossEntryCoexistsWithRequestEntry(t *testing.T) {
+	plan := &forward.Plan{
+		Protocol: convert.ProtocolOpenAIChat,
+		Conversion: &convert.ConversionPlan{
+			ClientProtocol: convert.ProtocolAnthropicMessages,
+			TargetProtocol: convert.ProtocolOpenAIChat,
+		},
+		ConversionLoss: &convert.LossReport{Entries: []convert.LossEntry{
+			{Capability: convert.LossTopK, Direction: "request", Action: convert.LossDropped, Detail: "top_k"},
+		}},
+	}
+	var appended []byte
+	appends := 0
+	handler := &Handler{
+		options: Options{ResponseFix: ResponseFixWiring{
+			AppendSpecialSettings: func(_ context.Context, id int64, entries []byte) error {
+				if id != 4321 {
+					t.Errorf("审计应追加到本次请求行，收到 id=%d", id)
+				}
+				appends++
+				appended = entries
+				return nil
+			},
+		}},
+		logger: logx.New(nil),
+	}
+	state := requestStateWithRowID(t, 4321)
+	handler.recordResponseConversionLoss(context.Background(), state, plan.Conversion,
+		&convert.LossReport{Entries: []convert.LossEntry{
+			{Capability: convert.LossUnknownFieldContent, Direction: "response", Action: convert.LossDropped, Detail: "choices[0].logprobs"},
+		}})
+
+	if appends != 1 {
+		t.Fatalf("一次回译只该追加一次，实际 %d 次", appends)
+	}
+	entries := decodeEntries(t, appended)
+	if len(entries) != 1 {
+		t.Fatalf("响应侧应恰好一条条目，实际 %v", entryTypes(entries))
+	}
+	entry := entries[0]
+	for key, want := range map[string]any{
+		"type":           specialsettings.TypeProtocolConversionLoss,
+		"scope":          "request",
+		"direction":      "response",
+		"hit":            true,
+		"clientProtocol": "anthropic-messages",
+		"targetProtocol": "openai-chat",
+		"total":          float64(1),
+	} {
+		if entry[key] != want {
+			t.Errorf("字段 %s 应为 %v，实际 %v（全条目 %v）", key, want, entry[key], entry)
+		}
+	}
+	// 请求侧条目照旧（无 direction 字段），两条并存、互不覆盖。
+	requestEntry := findEntryOrNil(decodeEntries(t, specialSettingsAppendEntries(nil, plan)),
+		specialsettings.TypeProtocolConversionLoss)
+	if requestEntry == nil {
+		t.Fatalf("请求侧损失条目不得因响应侧新增而消失")
+	}
+	if _, ok := requestEntry["direction"]; ok {
+		t.Errorf("请求侧条目不得被改写成带 direction 的形状：%v", requestEntry)
+	}
+	// 零损失不写：与请求侧同一口径，不给每个转换请求白写一条空条目。
+	appended = nil
+	handler.recordResponseConversionLoss(context.Background(), state, plan.Conversion, &convert.LossReport{})
+	if appended != nil {
+		t.Fatalf("零损失不得追加条目，实际 %s", appended)
+	}
 }

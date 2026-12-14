@@ -1,11 +1,14 @@
 package dataplane
 
 import (
+	"bytes"
+	"context"
 	"net/http"
 	"strings"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/specialsettings"
 )
 
 // 响应侧方言回译：上游线 → 客户端线。
@@ -58,26 +61,133 @@ func newResponseConversion(
 
 // applyNonStream 把非流式正文回译成客户端方言。
 //
+// parse 是本请求正文的解析结果（见 parseNonStreamBody）：结算已经解过一次，这里直接复用。
+// 调用方只在「待回译字节与 parse.body 逐字节相同」时才可传它进来——修复器改过字节就必须重解
+// （见 RequestState.nonStreamParseFor）。
+//
 // 返回 false 表示保持上游正文原样（含转换失败与形状不可解两种情况）；调用方据此决定
-// 是否重写 content-type 与 content-length。
-func (c *responseConversion) applyNonStream(body []byte) ([]byte, bool) {
+// 是否重写 content-type 与 content-length。第三值是本次解码与编码的**合并损失**（两段都是
+// direction=response），调用方据此写协议转换损失审计。
+func (c *responseConversion) applyNonStream(body []byte, parse *nonStreamParse) ([]byte, bool, *convert.LossReport) {
 	if c == nil || len(body) == 0 {
-		return body, false
+		return body, false, nil
+	}
+	if parse == nil || !parse.object || parse.decoded == nil {
+		// 合法 JSON 但非对象（数组/标量）、非法 JSON 或协议无解码器：无形状可解，原样透传。
+		return body, false, nil
+	}
+	encoded, ok := convert.EncodeResponse(c.client, parse.decoded, c.ctx)
+	if !ok || encoded.Body == nil {
+		return body, false, nil
+	}
+	// 直接产字节：经 MarshalCompact 中转会多造一份全量 string 再为 []byte(...) 拷一次
+	// （同一份正文瞬时三份，见 convert.AppendCompact 的注释）。
+	return encoded.Body.AppendCompact(nil), true, mergeResponseLoss(parse.loss, encoded.Loss)
+}
+
+// nonStreamParse 是一次请求内对非流式上游正文的**唯一**解析结果。
+//
+// 为什么要有它：同一份字节此前被解两遍——结算要用量与上游模型名（nonStreamFacts），
+// 交付要枢纽响应做方言回译（applyNonStream），两处各自 ParseJSON + DecodeResponse 一遍；
+// 而回译那条路把 Decode/Encode 的损失集直接丢掉了（响应侧损失因此从未进过审计）。
+// 现在结算解一次并把结果留在请求状态上，交付按字节复用同一份（见 nonStreamParseFor）。
+//
+// 生命周期严格等于一次请求：它挂在 RequestState 上，绝不跨请求复用（否则会把上一份正文的
+// 用量或形状带到下一份上）。
+type nonStreamParse struct {
+	// body 是解析时的字节。复用判据是逐字节相同，不是「同一个请求」。
+	body []byte
+	// object 表示顶层是对象：非对象没有可回译的形状（与 applyNonStream 的判据同源）。
+	object bool
+	// decoded 是解码后的枢纽响应；nil 表示正文不可解（空正文、非法 JSON 或协议无解码器）。
+	decoded *convert.Response
+	// loss 是**解码侧**的损失（编码侧的损失在回译时另取，见 applyNonStream）。
+	loss convert.LossReport
+}
+
+// parseNonStreamBody 解一次非流式上游正文，返回结果恒非 nil（即使正文不可解）。
+//
+// 返回非 nil 是为了让「本请求还没解过」与「解过但不可解」可区分：前者要重解，后者不必。
+//
+// 解码 ctx 只带工具名还原钩子，**不带**模型兜底（ConvertCtx.Model）：账务要的是上游正文里的
+// 原值，客户端模型名不能替上游作答（见 facts）。工具名还原只影响响应里的工具名，不影响
+// 用量与模型，故同一份解码结果可以同时供账务与回译用。
+func parseNonStreamBody(plan *forward.Plan, body []byte) *nonStreamParse {
+	parse := &nonStreamParse{body: body}
+	if plan == nil || len(body) == 0 {
+		return parse
 	}
 	value, err := convert.ParseJSON(body)
-	if err != nil || value == nil || !value.IsObject() {
-		// 合法 JSON 但非对象（数组/标量）或非法 JSON：无形状可解，原样透传。
-		return body, false
+	if err != nil || value == nil {
+		return parse
 	}
-	decoded, ok := convert.DecodeResponse(c.upstream, value, c.ctx)
-	if !ok {
-		return body, false
+	parse.object = value.IsObject()
+	decoded, ok := convert.DecodeResponse(plan.Protocol, value, convert.ConvertCtx{
+		FromWireToolName: toolNameRestoreHook(plan.ToolNameRestore),
+	})
+	if !ok || decoded.Value == nil {
+		return parse
 	}
-	encoded, ok := convert.EncodeResponse(c.client, decoded.Value, c.ctx)
-	if !ok || encoded.Body == nil {
-		return body, false
+	parse.decoded = decoded.Value
+	parse.loss = decoded.Loss
+	return parse
+}
+
+// facts 给出账务口径的用量与上游实际模型名。
+//
+// 用量为空时返回 nil：绝不按 0 写行，否则「上游没报」与「真的零用量」会混成同一列。
+func (p *nonStreamParse) facts() (*convert.Usage, string) {
+	if p == nil || p.decoded == nil {
+		return nil, ""
 	}
-	return []byte(encoded.Body.MarshalCompact()), true
+	usage := p.decoded.Usage
+	if usage.IsEmpty() {
+		// 解码器对「无 usage 对象」与「usage 里全是 null」都给出非 nil 的空结构，
+		// 故以 IsEmpty 判定，而不是非 nil。
+		usage = nil
+	}
+	return usage, p.decoded.Model
+}
+
+// nonStreamParseFor 给出 body 这段字节的解析结果：本请求已经解过就复用，否则就地解一次。
+//
+// 修复器（fixNonStreamBody）在上游字节上改过内容之后，先前的解析结果描述的是另一份字节，
+// 拿它回译会把已修复的内容又写回客户端——故复用判据是逐字节相同。
+func (s *RequestState) nonStreamParseFor(plan *forward.Plan, body []byte) *nonStreamParse {
+	if s != nil && s.nonStream != nil && bytes.Equal(s.nonStream.body, body) {
+		return s.nonStream
+	}
+	return parseNonStreamBody(plan, body)
+}
+
+// mergeResponseLoss 合并响应回译两段（上游线解码 + 客户端线编码）的损失。
+//
+// 两段都记 direction=response：解码丢的是「上游回了但枢纽读不懂的东西」，编码丢的是
+// 「客户端线没有承载位的东西」，对使用者是同一件事——回来的正文有损失。
+func mergeResponseLoss(decoded, encoded convert.LossReport) *convert.LossReport {
+	entries := make([]convert.LossEntry, 0, len(decoded.Entries)+len(encoded.Entries))
+	entries = append(entries, decoded.Entries...)
+	entries = append(entries, encoded.Entries...)
+	return &convert.LossReport{Entries: entries}
+}
+
+// recordResponseConversionLoss 写响应侧回译的损失审计（只在真有损失时）。
+//
+// 与请求侧那条同名条目（specialsettings.ConversionLossEntry）靠 direction 区分：请求侧记
+// 「发出去的正文丢了什么」，本条记「回来的正文丢了什么」；同一个请求两段都可能丢东西，
+// 故两条并存、互不覆盖。detail 一律不进条目（聚合口径见 ConversionLossEntry）。
+func (h *Handler) recordResponseConversionLoss(
+	ctx context.Context,
+	state *RequestState,
+	plan *convert.ConversionPlan,
+	loss *convert.LossReport,
+) {
+	entry := specialsettings.ConversionLossEntry(plan, loss)
+	if entry == nil {
+		return
+	}
+	entry["direction"] = "response"
+	h.appendResponseAudit(ctx, state, entry)
 }
 
 // newStreamPipe 建逐帧回译管道；本层缺任一端编解码器时不转换（不猜、不降级）。

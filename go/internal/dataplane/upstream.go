@@ -331,7 +331,7 @@ func (s *storeSettler) NonStream(
 		// （`admin_leaderboard.go` 的 `first_byte_ms IS NOT NULL`）双双缺数。
 		settlement.FirstByteMS = settlement.DurationMS
 		settlement.TTFTMS = settlement.DurationMS
-		usage, actualModel := nonStreamFacts(result.Plan, result.Body)
+		usage, actualModel := s.nonStreamFacts(result.Plan, result.Body)
 		if usage != nil {
 			settlement.Usage = usageFromConvert(*usage, result.Plan.AppliedCacheTTL())
 		}
@@ -1005,25 +1005,23 @@ func (s *storeSettler) nonStreamDuration(result *forward.Result) *int {
 // 复用三线解码器里的 usageFrom* 与模型字段——口径与流式观测器同源，不另造一套判定。
 // 正文缺失、不是合法 JSON、或正文里没有用量对象时用量返回 nil：绝不按 0 写行，
 // 否则「上游没报」与「真的零用量」会混成同一列。
+//
+// 解析只有一处（见 parseNonStreamBody）：本函数只是无状态的账务口径，请求路径用
+// storeSettler.nonStreamFacts 把同一份结果留在请求状态上供交付路径复用。
 func nonStreamFacts(plan *forward.Plan, body []byte) (*convert.Usage, string) {
-	if plan == nil || len(body) == 0 {
-		return nil, ""
+	return parseNonStreamBody(plan, body).facts()
+}
+
+// nonStreamFacts 取本次请求的账务事实，并把解析结果留给交付路径复用。
+//
+// 为何解在这里：结算先于交付（forward 的结算 defer 早于 writeForwardResult），故「同一请求
+// 只解一次」只能发生在本侧；交付侧按字节比对后复用（见 RequestState.nonStreamParseFor）。
+func (s *storeSettler) nonStreamFacts(plan *forward.Plan, body []byte) (*convert.Usage, string) {
+	parse := parseNonStreamBody(plan, body)
+	if s.state != nil {
+		s.state.nonStream = parse
 	}
-	value, err := convert.ParseJSON(body)
-	if err != nil {
-		return nil, ""
-	}
-	decoded, ok := convert.DecodeResponse(plan.Protocol, value, convert.ConvertCtx{})
-	if !ok || decoded.Value == nil {
-		return nil, ""
-	}
-	usage := decoded.Value.Usage
-	if usage.IsEmpty() {
-		// 解码器对「无 usage 对象」与「usage 里全是 null」都给出非 nil 的空结构，
-		// 故以 IsEmpty 判定，而不是非 nil。
-		usage = nil
-	}
-	return usage, decoded.Value.Model
+	return parse.facts()
 }
 
 // usageFromConvert 把枢纽用量投影成落库口径。

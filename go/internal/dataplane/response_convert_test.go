@@ -18,6 +18,7 @@ import (
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/pctx"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/route"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/specialsettings"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/store"
 )
 
@@ -425,4 +426,169 @@ func TestCrossDialectNonStreamInjectsPlaceholderSignature(t *testing.T) {
 			t.Fatalf("开关关闭时不应出现占位签名：%s", body)
 		}
 	})
+}
+
+// chatNonStreamBody 是上游（openai-chat 方言）的非流式响应。
+//
+// `choices[0].logprobs` 刻意留着：它在 Anthropic 线没有承载位，回译时必须记一条
+// direction=response 的损失（见 TestResponseConversionPinsOutputBytesAndLoss）。
+const chatNonStreamBody = `{"id":"c1","object":"chat.completion","model":"gpt-5.6",` +
+	`"choices":[{"index":0,"message":{"role":"assistant","content":"你好"},` +
+	`"finish_reason":"stop","logprobs":{"content":[]}}],` +
+	`"usage":{"prompt_tokens":3,"completion_tokens":5}}`
+
+// chatAsAnthropicBody 是 chatNonStreamBody 回译成 Anthropic 线后的**逐字节**黄金样本。
+const chatAsAnthropicBody = `{"type":"message","id":"c1","role":"assistant","model":"gpt-5.6",` +
+	`"content":[{"type":"text","text":"你好"}],"stop_reason":"end_turn",` +
+	`"stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":5}}`
+
+// TestResponseConversionPinsOutputBytesAndLoss 钉住非流式回译的两件事：
+//
+//  1. 输出字节与黄金样本**逐字节**相同（正文由 AppendCompact 直出，不经 string 中转）；
+//  2. 回译的 Decode/Encode 损失进审计（direction=response），不再被丢弃。
+//
+// 为何要钉：此前结算与回译各解一遍同一份字节，而回译那条路把 `DecodeResult.Loss` 与
+// `EncodeResult.Loss` 直接扔了——响应侧丢了什么在生产上完全不可见。
+func TestResponseConversionPinsOutputBytesAndLoss(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, chatNonStreamBody)
+	}))
+	defer upstream.Close()
+
+	handler := newConversionHandler(t, upstream.URL, convert.ProviderOpenAICompatible, true).(*Handler)
+	var appended []byte
+	appends := 0
+	handler.options.ResponseFix.AppendSpecialSettings = func(_ context.Context, _ int64, entries []byte) error {
+		appends++
+		appended = entries
+		return nil
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"gpt-5.6","max_tokens":16,"messages":[{"role":"user","content":"x"}]}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Api-Key", "fake-client-key")
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("状态码应为 200，收到 %d（%s）", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Body.String(); got != chatAsAnthropicBody {
+		t.Fatalf("回译输出必须与黄金样本逐字节相同\n got: %s\nwant: %s", got, chatAsAnthropicBody)
+	}
+	if appends != 1 {
+		t.Fatalf("响应侧损失应恰好追加一次（不重复），实际 %d 次", appends)
+	}
+	entries := decodeEntries(t, appended)
+	if len(entries) != 1 {
+		t.Fatalf("一次回译只该落一条响应侧损失条目，实际 %v", entryTypes(entries))
+	}
+	entry := entries[0]
+	for key, want := range map[string]any{
+		"type":           specialsettings.TypeProtocolConversionLoss,
+		"scope":          "request",
+		"direction":      "response",
+		"hit":            true,
+		"clientProtocol": "anthropic-messages",
+		"targetProtocol": "openai-chat",
+		"total":          float64(1),
+	} {
+		if entry[key] != want {
+			t.Errorf("字段 %s 应为 %v，实际 %v（全条目 %v）", key, want, entry[key], entry)
+		}
+	}
+	groups, ok := entry["groups"].([]any)
+	if !ok || len(groups) != 1 {
+		t.Fatalf("应聚合成一组，实际 %v", entry["groups"])
+	}
+	group, _ := groups[0].(map[string]any)
+	if group["capability"] != convert.LossUnknownFieldContent || group["action"] != string(convert.LossDropped) {
+		t.Errorf("choices[0].logprobs 跨线应记为 %s/dropped，实际 %v", convert.LossUnknownFieldContent, group)
+	}
+	// detail 不进审计：逐条展开会把请求数据搬进审计列（见 specialsettings.ConversionLossEntry）。
+	if strings.Contains(string(appended), "logprobs") {
+		t.Errorf("detail 不得进审计条目：%s", appended)
+	}
+}
+
+// TestResponseConversionReParsesAfterFixerRewrite 钉住「修复器改过字节则重解」。
+//
+// 上游正文带 UTF-8 BOM：原始字节不是合法 JSON（解析必失败），修复器剥掉 BOM 之后才可解。
+// 若交付路径复用修复前那份解析结果，客户端会收到**未回译**的 chat 方言正文——这正是
+// 「原始字节计量、修复在转换前、改字节则重解」三条纪律的合流点。
+func TestResponseConversionReParsesAfterFixerRewrite(t *testing.T) {
+	raw := append([]byte{0xef, 0xbb, 0xbf}, []byte(chatNonStreamBody)...)
+	if parseNonStreamBody(&forward.Plan{Protocol: convert.ProtocolOpenAIChat}, raw).decoded != nil {
+		t.Fatal("前置不成立：带 BOM 的正文不应可解（否则本用例证明不了重解）")
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	}))
+	defer upstream.Close()
+
+	handler := newConversionHandler(t, upstream.URL, convert.ProviderOpenAICompatible, true).(*Handler)
+	handler.options.Base.Settings = conversionFixSettings{}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"gpt-5.6","max_tokens":16,"messages":[{"role":"user","content":"x"}]}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Api-Key", "fake-client-key")
+	handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("状态码应为 200，收到 %d（%s）", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Body.String(); got != chatAsAnthropicBody {
+		t.Fatalf("修复后的正文必须重解并回译\n got: %s\nwant: %s", got, chatAsAnthropicBody)
+	}
+}
+
+// conversionFixSettings 是「上游错误透传 + 响应修复器开启」的设置桩（生产默认口径）。
+type conversionFixSettings struct{}
+
+func (conversionFixSettings) FindSystemSettings(context.Context) (*store.SystemSettings, error) {
+	settings := enabledResponseFixSettings(`{}`)
+	settings.PassThroughUpstreamErrorMessage = true
+	return settings, nil
+}
+
+// TestNonStreamFactsIsReusedByResponseConversion 钉住「同一请求只解析一次」。
+//
+// 结算与交付此前各解一遍同一份字节（nonStreamFacts / applyNonStream）。本用例钉住三件事：
+//   - 结算写下的解析结果就是交付复用的那一份（同一指针，没有第二次解析）；
+//   - 账务口径取上游正文里的原值：客户端模型名不得兜底成「上游实际模型」；
+//   - 字节一旦不同（修复器改过正文）就必须重解，不得拿旧结果回译新字节。
+func TestNonStreamFactsIsReusedByResponseConversion(t *testing.T) {
+	plan := &forward.Plan{
+		Protocol: convert.ProtocolOpenAIChat,
+		Conversion: &convert.ConversionPlan{
+			ClientProtocol: convert.ProtocolAnthropicMessages,
+			TargetProtocol: convert.ProtocolOpenAIChat,
+		},
+	}
+	state := &RequestState{Model: "claude-sonnet-4-5"}
+	settler := &storeSettler{state: state, logger: logx.New(nil)}
+
+	usage, model := settler.nonStreamFacts(plan, []byte(chatNonStreamBody))
+	if usage == nil || model != "gpt-5.6" {
+		t.Fatalf("账务应取上游正文里的用量与模型名，收到 usage=%+v model=%q", usage, model)
+	}
+	if state.nonStream == nil {
+		t.Fatal("结算必须把解析结果留在请求状态上")
+	}
+	parse := state.nonStreamParseFor(plan, []byte(chatNonStreamBody))
+	if parse != state.nonStream {
+		t.Fatal("同一份字节必须复用结算的解析结果（不得为交付再解一次）")
+	}
+	if _, got := parse.facts(); got != model {
+		t.Errorf("复用同一份解析时模型名应一致：%q vs %q", got, model)
+	}
+	fixed := append([]byte(" "), []byte(chatNonStreamBody)...)
+	if state.nonStreamParseFor(plan, fixed) == state.nonStream {
+		t.Fatal("字节变了必须重解，否则会把修复前的内容回译出去")
+	}
 }

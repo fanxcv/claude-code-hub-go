@@ -84,6 +84,15 @@ func (h *Handler) recordResponseFixAudit(ctx context.Context, state *RequestStat
 	if !audit.Hit {
 		return
 	}
+	h.appendResponseAudit(ctx, state, audit.Entry())
+}
+
+// appendResponseAudit 把响应侧的审计条目追加到已建行的请求日志（终态之后的补写）。
+//
+// 响应侧两条审计（修复器 `response_fixer`、协议转换损失 `protocol_conversion_loss`）
+// 共用这一处：写入时机都在终态之后，落点都是 special_settings 的追加。未接线、没有行 id
+// 或条目为空时静默跳过——审计缺失比响应失败轻，故不阻断交付。
+func (h *Handler) appendResponseAudit(ctx context.Context, state *RequestState, entries ...map[string]any) {
 	if h.options.ResponseFix.AppendSpecialSettings == nil || state == nil || state.PC == nil {
 		return
 	}
@@ -91,12 +100,12 @@ func (h *Handler) recordResponseFixAudit(ctx context.Context, state *RequestStat
 	if !ok {
 		return
 	}
-	entries := specialsettings.AppendEntries(audit.Entry())
-	if len(entries) == 0 {
+	payload := specialsettings.AppendEntries(entries...)
+	if len(payload) == 0 {
 		return
 	}
-	if err := h.options.ResponseFix.AppendSpecialSettings(ctx, requestID, entries); err != nil {
-		h.logger.Warn("dataplane.response_fix_audit_failed", map[string]any{
+	if err := h.options.ResponseFix.AppendSpecialSettings(ctx, requestID, payload); err != nil {
+		h.logger.Warn("dataplane.response_audit_failed", map[string]any{
 			"request_id": requestID,
 			"error":      err.Error(),
 		})
