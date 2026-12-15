@@ -96,6 +96,10 @@ func (d Deps) sessionStep() Step {
 			"sessionId": result.SessionID,
 			"sequence":  result.Sequence,
 		})
+		// 可信稳定会话交给转发层做同会话隔离；网关逐请求生成的会话不算稳定会话。
+		if result.SessionID != "" && result.IdentitySource != SessionIdentityGenerated {
+			ctx.SetStableSession(result.SessionID)
+		}
 		// Claude metadata.user_id 注入：Node 在拿到会话 id **之后**注入（session-guard.ts:214-232），
 		// 写进去的就是本次请求绑定的那个会话 id；它同时早于请求过滤器，故过滤器看到的是注入后的正文。
 		warmupMaybeIntercepted := warmupInterceptEnabled && isWarmupRequest(ctx.Path(), body) &&

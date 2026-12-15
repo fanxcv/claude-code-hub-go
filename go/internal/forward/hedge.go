@@ -406,6 +406,8 @@ func (r *hedgeRace) runAttempt(c *Candidate, seq int, maxInFlight int) {
 		cancel:    cancel,
 		startedAt: r.now(),
 	}
+	attemptCtx = bindToolRecallHedge(attemptCtx, r.pc, r, attempt)
+	attempt.ctx = attemptCtx
 	// 取消权的归属：默认随本函数返回释放（失败与输家路径）。
 	// 胜者路径把它转交给正文生命周期（见 detachWinnerContext）：上游请求是用 attemptCtx
 	// 拨的，在这里取消会腰斩尚未读完的正文（下游表现为胜者流截断 + local_error）。

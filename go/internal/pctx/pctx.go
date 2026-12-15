@@ -148,6 +148,10 @@ type Context struct {
 	messageRequestID    int64
 	messageRequestIDSet bool
 
+	// stableSession 是本次请求的稳定会话标识（会话守卫步骤写入客户端携带/可恢复的会话，生成态不写入）。
+	// 仅用于进程内同会话隔离，不入日志、不落库。
+	stableSession string
+
 	persistDebug bool
 
 	log *logx.Logger

@@ -414,6 +414,7 @@ func forwardLoop(
 	execute attemptExecutor,
 	onSuccess onAttemptSuccess,
 ) (*Result, error) {
+	ctx = bindToolRecall(ctx, pc)
 	if deps.Dial == nil {
 		return nil, errors.New("forward: 未提供拨号器")
 	}
@@ -863,7 +864,11 @@ func (d Deps) dialAttempt(
 		release = acquired.Release
 	}
 
-	response, err := d.Dial.RoundTrip(attemptCtx, plan.Request())
+	dialPlan, recallReason := applyToolRecallPlan(ctx, plan, outcome)
+	if recallReason != "" {
+		d.logger().Debug("forward.tool_recall.skipped", map[string]any{"reason": recallReason})
+	}
+	response, err := d.Dial.RoundTrip(attemptCtx, dialPlan.Request())
 	if err != nil {
 		// 拨号失败没有 body 可挂：名额必须**就地**还回去，否则这条渠道的名额会被永久占住
 		// （只能等 TTL 过期）。这是本任务里最容易漏的一条泄漏路径。
@@ -878,6 +883,9 @@ func (d Deps) dialAttempt(
 		// 而关闭是**所有**结局（读完、读错、客户端中断、静默超时、竞速输家被取消）
 		// 唯一都会经过的动作。
 		response.Body = &providerInFlightBody{ReadCloser: response.Body, release: release}
+	}
+	if response.StatusCode/100 == 2 {
+		response.Body = wrapToolRecallResponseBody(ctx, plan, outcome, response.Header, response.Body, d.Limits.withDefaults().MaxResponseBytes)
 	}
 	return response, cancel, nil
 }
