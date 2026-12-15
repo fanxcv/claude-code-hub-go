@@ -302,14 +302,19 @@ func (d Deps) executeStreamAttempt(
 	// 上游 WS：资格全真时先试 WS。成功时返回的响应与 HTTP 同形（Body 是 SSE 字节流），
 	// 并按 WS 实际采用的临时计划继续后续处理；失败则继续走原 HTTP 计划，
 	// **不记失败、不计熔断**（见 wsAttempt 的回落语义）。
-	response, wsPlan, wsFailure := d.wsAttemptChecked(ctx, pc, provider, plan, outcome)
-	if wsFailure != nil {
-		return nil, wsFailure
-	}
-	if wsPlan != nil {
-		plan = wsPlan
-		if outcome != nil {
-			outcome.EndpointURL = plan.URL
+	var response *dial.Response
+	var wsPlan *Plan
+	if !plan.UnaryCompactBridge {
+		var wsFailure *Failure
+		response, wsPlan, wsFailure = d.wsAttemptChecked(ctx, pc, provider, plan, outcome)
+		if wsFailure != nil {
+			return nil, wsFailure
+		}
+		if wsPlan != nil {
+			plan = wsPlan
+			if outcome != nil {
+				outcome.EndpointURL = plan.URL
+			}
 		}
 	}
 	cancel := context.CancelFunc(func() {})
@@ -317,6 +322,9 @@ func (d Deps) executeStreamAttempt(
 		var failure *Failure
 		response, cancel, failure = d.dialAttempt(ctx, plan, outcome, true)
 		if failure != nil {
+			if plan.UnaryCompactBridge {
+				failure.NoReplay = true
+			}
 			return nil, failure
 		}
 	}
@@ -328,7 +336,19 @@ func (d Deps) executeStreamAttempt(
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		defer func() { _ = response.Body.Close() }()
-		return d.completeResponse(response, plan, outcome)
+		result, failure := d.completeResponse(response, plan, outcome)
+		if plan != nil && failure != nil {
+			if plan.UnaryCompactBridge {
+				failure.NoReplay = true
+			} else {
+				d.noteLegacyCompactUnsupported(plan, failure.StatusCode, failure.Body)
+			}
+		}
+		return result, failure
+	}
+	if plan.UnaryCompactBridge {
+		defer func() { _ = response.Body.Close() }()
+		return d.completeCompactBridgeResponse(ctx, response, plan, outcome)
 	}
 	// 跨协议 + 客户端要流，上游 Chat 线却回完整 JSON：先兼容成 Chat SSE，再进既有门控。
 	d.adaptChatJSONStream(response, plan, options.prebufferByteCap())

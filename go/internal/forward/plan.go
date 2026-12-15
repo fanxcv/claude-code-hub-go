@@ -259,6 +259,10 @@ type Plan struct {
 	// 它是流式路径判定「该不该按流处理」的一个依据：有些上游不声明 SSE Content-Type
 	// 却返回流，只看 MIME 会把它们误归为非流式。
 	ClientStream bool
+	// UnaryCompactBridge 表示旧 unary compact 已适配为同一上游的触发式 Responses 请求。
+	UnaryCompactBridge bool
+	// compactKept 是桥接响应还原时要保留的原始 user 消息。
+	compactKept []json.RawMessage
 	// RequestTimeout 是本次尝试的总超时；0 表示不限。
 	RequestTimeout time.Duration
 	// LimitConcurrentSessions 是本次尝试所用供应商的并发会话上限（0 表示不限）。
@@ -520,6 +524,28 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 	// 为什么只做 native：跨协议路在编解码器里（convert/codec_responses.go）已归一，重复处理无意义。
 	if plan.Conversion == nil && plan.Protocol == convert.ProtocolOpenAIResponses && body != nil {
 		body = rectify.NormalizeResponsesEmptyToolArgs(body)
+	}
+	// 旧 unary compact 的触发式桥接只在已确认能力时改写；其余情况保持原生透传。
+	if plan.Conversion == nil && unaryCompactBridgeEligible(in, plan, redirect) {
+		bridgeBody := body
+		if pendingModel {
+			rewritten, rewriteErr := rewriteModelField(body, redirect.Target)
+			if rewriteErr != nil {
+				return nil, rewriteErr
+			}
+			if rewritten != nil {
+				bridgeBody = rewritten.materialize()
+			}
+		}
+		if adapted, kept, ok := adaptUnaryCompactBridgeBody(bridgeBody); ok {
+			if bridgeURL, urlErr := dial.BuildUpstreamURLWithQuery(baseURL, "/v1/responses", in.Client.Query); urlErr == nil {
+				body = adapted
+				plan.URL = bridgeURL
+				plan.UnaryCompactBridge = true
+				plan.compactKept = kept
+				pendingModel = false
+			}
+		}
 	}
 	// 模型改写落到定稿正文上（分段，零拷贝）。走到这里意味着正文没被任何**重新序列化**的步骤
 	// 改过：空参数归一只做互不重叠的字节区间替换，与改写可交换，先后不影响出站字节。

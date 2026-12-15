@@ -408,6 +408,17 @@ func compactionResponseHasCheckpoint(body []byte) bool {
 	return payload.hasCheckpoint()
 }
 
+func compactionResponseHasCompletedCheckpoint(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	var payload compactionPayload
+	if json.Unmarshal(body, &payload) != nil {
+		return false
+	}
+	return payload.completed() && payload.hasCheckpoint()
+}
+
 // compactionStreamDetector 以有界 SSE 分帧器观察已交付的标准完整帧，不缓存整段响应。
 type compactionStreamDetector struct {
 	parser          *gate.Parser
@@ -545,10 +556,22 @@ func (h *Handler) recordCompactOutcome(state *RequestState, providerID int64, su
 }
 
 func (h *Handler) recordCompactForwardResult(state *RequestState, result *forward.StreamResult, err error) {
-	if state == nil || state.compactScope == nil || h == nil || h.compact == nil || result == nil {
+	if state == nil || h == nil || result == nil {
 		return
 	}
 	if len(result.Attempts) == 0 {
+		return
+	}
+	if err == nil {
+		status := result.StatusCode
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if isSuccessStatus(status) && compactionResponseHasCompletedCheckpoint(result.Body) {
+			forward.RememberCompactTriggerSuccess(result.Provider, result.Endpoint, result.Plan)
+		}
+	}
+	if state.compactScope == nil || h.compact == nil {
 		return
 	}
 	if err != nil {
@@ -590,18 +613,15 @@ func (h *Handler) recordCompactStreamOutcome(
 	found bool,
 	indeterminate bool,
 ) {
-	if state == nil || state.compactScope == nil || h == nil || h.compact == nil {
+	if h == nil {
 		return
 	}
 	if outcome.ClientAbort || outcome.Kind == forward.TerminalClientAborted {
 		return
 	}
-	providerID := outcome.Provider.ID
-	if providerID == 0 && result != nil {
-		providerID = result.Provider.ID
-	}
-	if providerID == 0 {
-		return
+	provider := outcome.Provider
+	if provider.ID == 0 && result != nil {
+		provider = result.Provider
 	}
 	status := outcome.StatusCode
 	if status == 0 && result != nil {
@@ -609,6 +629,20 @@ func (h *Handler) recordCompactStreamOutcome(
 	}
 	if status == 0 {
 		status = http.StatusOK
+	}
+	if outcome.Kind == forward.TerminalCompleted && found && !indeterminate && isSuccessStatus(status) {
+		endpoint := outcome.Endpoint
+		if endpoint.ID == 0 && endpoint.URL == "" && result != nil {
+			endpoint = result.Endpoint
+		}
+		forward.RememberCompactTriggerSuccess(provider, endpoint, outcome.Plan)
+	}
+	if state == nil || state.compactScope == nil || h.compact == nil {
+		return
+	}
+	providerID := provider.ID
+	if providerID == 0 {
+		return
 	}
 	if compactFailureStatusExcluded(status) {
 		return
