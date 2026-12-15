@@ -132,9 +132,13 @@ func (l *HTTPSessionLease) Context(ctx context.Context) context.Context {
 }
 
 // WrapBody 让响应体关闭时释放借用；内层 Close 先归还连接槽，再解除会话独占。
+// 上游 WS 响应体在读尽干净终态时会提前归还连接与租约，不再等 Close 时序。
 func (l *HTTPSessionLease) WrapBody(body io.ReadCloser) io.ReadCloser {
 	if l == nil || body == nil {
 		return body
+	}
+	if reader, ok := body.(*frameReader); ok {
+		reader.bindLease(l)
 	}
 	return &leaseReadCloser{ReadCloser: body, lease: l}
 }

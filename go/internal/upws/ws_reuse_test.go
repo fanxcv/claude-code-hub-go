@@ -2,9 +2,12 @@ package upws
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -440,6 +443,107 @@ func TestWSReuseRequiresCleanCompletedConsumption(t *testing.T) {
 		}
 		if got := upstream.upgrades.Load(); got != 2 {
 			t.Fatalf("提前关闭后应重新握手，握手数=%d", got)
+		}
+	})
+
+	t.Run("http_lease_releases_before_close", func(t *testing.T) {
+		upstream := newWSNativeDeltaUpstream(t, func(connID, seq int, _ map[string]any) []string {
+			return wsNativeDeltaEvents(fmt.Sprintf("resp_%d_%d", connID, seq), "reply-1")
+		})
+		dialer := newWSReuseTestDialer()
+		pool := NewHTTPSessionPool(HTTPSessionPoolOptions{MaxSessions: 2, IdleTTL: time.Minute})
+		key := "http-session-a"
+		user1 := wsNativeDeltaUser("turn 1")
+		firstBody := wsNativeDeltaBody(t, []json.RawMessage{user1}, nil)
+
+		lease1, ok := pool.Acquire(key)
+		if !ok {
+			t.Fatal("首轮应能借用会话槽")
+		}
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		first := dialer.DialWS(lease1.Context(ctx1), Request{
+			EndpointURL: upstream.server.URL + "/v1/responses",
+			Headers:     http.Header{"Authorization": []string{"Bearer sk-test"}},
+			Body:        firstBody,
+			SessionID:   "sess-http",
+			ProviderID:  1,
+			EndpointID:  10,
+			NativeDelta: true,
+		})
+		if first.Response == nil {
+			t.Fatalf("首轮建连应成功: %+v", first)
+		}
+		body1 := lease1.WrapBody(first.Response.Body)
+		payload1, err := io.ReadAll(body1)
+		if err != nil || !strings.Contains(string(payload1), `"type":"response.completed"`) {
+			t.Fatalf("首轮应读尽干净终态: err=%v payload=%s", err, payload1)
+		}
+		// 下游已收到终态但不先 Close：触发本轮取消后应立即能发出下一轮。
+		cancel1()
+
+		lease2, ok := pool.Acquire(key)
+		if !ok {
+			t.Fatal("读尽干净终态后应已归还独占租约")
+		}
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		assistant1 := wsNativeDeltaAssistant("resp_1_1", "reply-1")
+		secondBody := wsNativeDeltaBody(t, []json.RawMessage{user1, assistant1, wsNativeDeltaUser("turn 2")}, nil)
+		second := dialer.DialWS(lease2.Context(ctx2), Request{
+			EndpointURL: upstream.server.URL + "/v1/responses",
+			Headers:     http.Header{"Authorization": []string{"Bearer sk-test"}},
+			Body:        secondBody,
+			SessionID:   "sess-http",
+			ProviderID:  1,
+			EndpointID:  10,
+			NativeDelta: true,
+		})
+		if second.Response == nil {
+			t.Fatalf("本轮取消后下一轮应能建连: %+v", second)
+		}
+		if !second.Reused {
+			t.Fatalf("读尽干净终态后应复用同一上游 WS: %+v", second)
+		}
+
+		// 新租约仍在使用中时关闭旧 body：必须幂等且不误关已复用的连接或新租约。
+		if err := body1.Close(); err != nil {
+			t.Fatalf("旧 body 关闭失败: %v", err)
+		}
+		if err := body1.Close(); err != nil {
+			t.Fatalf("旧 body 重复关闭应幂等: %v", err)
+		}
+		if _, err := body1.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("旧 body 关闭后继续读取应返回 EOF，得到 %v", err)
+		}
+		if extra, ok := pool.Acquire(key); ok {
+			extra.Release()
+			t.Fatal("新租约使用期间关闭旧 body 不得释放新租约")
+		}
+
+		body2 := lease2.WrapBody(second.Response.Body)
+		payload2, err := io.ReadAll(body2)
+		if err != nil || !strings.Contains(string(payload2), `"type":"response.completed"`) {
+			t.Fatalf("旧 body 关闭后新租约应能读尽干净终态: err=%v payload=%s", err, payload2)
+		}
+		if err := body2.Close(); err != nil {
+			t.Fatalf("关闭新 body 失败: %v", err)
+		}
+
+		conns, frames := upstream.snapshot()
+		if conns != 1 || len(frames) != 2 {
+			t.Fatalf("两轮应复用同一连接，conns=%d frames=%d", conns, len(frames))
+		}
+		firstFields, _ := wsNativeDeltaFrame(t, frames[0])
+		if _, has := firstFields["previous_response_id"]; has {
+			t.Fatalf("首轮必须全量发送: %s", frames[0])
+		}
+		secondFields, _ := wsNativeDeltaFrame(t, frames[1])
+		if got := wsNativeDeltaFrameString(t, secondFields, "previous_response_id"); got != "resp_1_1" {
+			t.Fatalf("次轮应带 previous_response_id=resp_1_1，实得 %q: %s", got, frames[1])
+		}
+		if items := wsNativeDeltaFrameInput(t, secondFields); len(items) != 1 {
+			t.Fatalf("次轮增量 input 应只有 1 项，实际 %d: %s", len(items), frames[1])
 		}
 	})
 }

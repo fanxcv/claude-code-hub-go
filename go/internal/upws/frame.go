@@ -113,6 +113,8 @@ type frameReader struct {
 	nativeFullOnly  bool
 	completedID     string
 	completedOutput json.RawMessage
+	// lease 仅 HTTP 会话池包装的响应体非空：读尽干净终态时提前归还连接与独占租约。
+	lease *HTTPSessionLease
 
 	// headersTimeout 是「发出首帧到首事件」的上限（FETCH_HEADERS_TIMEOUT 语义），prime 用一次。
 	headersTimeout time.Duration
@@ -133,6 +135,8 @@ type frameReader struct {
 	eofRead bool
 	// readFailed 表示读侧出现过错误或请求上下文已取消。
 	readFailed bool
+	// returned 表示连接与独占租约已在本轮读尽干净终态时提前归还。
+	returned bool
 	// closed 记录响应体是否已关闭（Close 幂等）。
 	closed bool
 
@@ -148,11 +152,17 @@ func (r *frameReader) setStop(stop func() bool) {
 	r.mu.Unlock()
 }
 
-func (r *frameReader) disarm() bool {
+func (r *frameReader) bindLease(lease *HTTPSessionLease) {
+	r.mu.Lock()
+	if r.lease == nil {
+		r.lease = lease
+	}
+	r.mu.Unlock()
+}
+
+func (r *frameReader) disarmLocked() bool {
 	r.disarmOnce.Do(func() {
-		r.mu.Lock()
 		stop := r.stop
-		r.mu.Unlock()
 		if stop == nil {
 			r.disarmOK = true
 			return
@@ -160,6 +170,12 @@ func (r *frameReader) disarm() bool {
 		r.disarmOK = stop()
 	})
 	return r.disarmOK
+}
+
+func (r *frameReader) disarm() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.disarmLocked()
 }
 
 func (r *frameReader) closeNow() error {
@@ -191,9 +207,14 @@ func (r *frameReader) Read(p []byte) (int, error) {
 			r.pending = r.pending[n:]
 			if len(r.pending) == 0 && r.done {
 				r.eofRead = true
+				r.returnLeaseIfCleanLocked()
 			}
 			r.mu.Unlock()
 			return n, nil
+		}
+		if r.returned {
+			r.mu.Unlock()
+			return 0, io.EOF
 		}
 		if r.closed {
 			r.mu.Unlock()
@@ -224,6 +245,26 @@ func (r *frameReader) Read(p []byte) (int, error) {
 		r.appendFrameLocked(frame)
 		r.mu.Unlock()
 	}
+}
+
+// returnLeaseIfCleanLocked 在 HTTP 池租约包装的响应体读尽干净终态时，于最后一段
+// bytes 交给下游前撤销本轮取消清理，并归还连接与会话槽独占；失败或非干净终态留给 Close。
+// 调用方须持有 r.mu。
+func (r *frameReader) returnLeaseIfCleanLocked() {
+	if r.lease == nil || r.slot == nil || r.returned || r.closed || r.readFailed ||
+		r.terminal != "response.completed" || r.errorSeen {
+		return
+	}
+	if !r.disarmLocked() {
+		return
+	}
+	r.returned = true
+	var history *nativeSnapshot
+	if !r.nativeFullOnly && r.native != nil && r.completedID != "" {
+		history = newNativeSnapshot(r.native, r.completedID, r.completedOutput)
+	}
+	r.slot.put(r.key, r.conn, history, r.nativeFullOnly)
+	r.lease.Release()
 }
 
 // appendFrameLocked 追加一帧 SSE 并更新终态与完成响应事实；调用方须持有 r.mu。
@@ -304,15 +345,24 @@ func (r *frameReader) readFrame(timeout time.Duration) ([]byte, error) {
 }
 
 // Close 关闭响应体：只有干净消费完 response.completed 才把连接归还会话槽，
-// 其余路径立即关闭上游连接。
+// 其余路径立即关闭上游连接。HTTP 池租约包装的响应体已在读尽时提前归还，Close 保持幂等且
+// 不得再关闭可能已被下一轮租出的连接。
 func (r *frameReader) Close() error {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return nil
 	}
+	if r.returned {
+		r.closed = true
+		r.mu.Unlock()
+		return nil
+	}
 	r.closed = true
 	clean := r.terminal == "response.completed" && r.eofRead && !r.readFailed
+	if r.lease != nil && r.errorSeen {
+		clean = false
+	}
 	slot := r.slot
 	key := r.key
 	conn := r.conn
