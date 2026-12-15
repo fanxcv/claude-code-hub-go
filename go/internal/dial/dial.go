@@ -74,6 +74,8 @@ type Request struct {
 	// *strings.Reader 自动设置 GetBody，自实现的 reader 必须显式给出，否则重定向会退化成
 	// 「原样返回 307/308」而不是带体跟随。
 	GetBody func() (io.ReadCloser, error)
+	// TurnState 是 Codex 同轮工具调用的隔离键；非 nil 时记录成功响应里的可信轮次状态。
+	TurnState *TurnStateBinding
 }
 
 // Response 是上游返回的原始响应。调用方负责关闭 Body。
@@ -176,6 +178,7 @@ func (c *Client) RoundTrip(ctx context.Context, request Request) (*Response, err
 		return nil, classifyTransportError(attemptErr, c.options)
 	}
 
+	RecordTurnState(request.TurnState, httpResponse)
 	idle := resolve(c.options.BodyIdleTimeout, DefaultBodyIdleTimeout)
 	return &Response{
 		StatusCode: httpResponse.StatusCode,

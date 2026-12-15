@@ -135,6 +135,8 @@ type Request struct {
 	// 仅在本轮复用同一入口连接上的同一上游 WS 时尝试原生 previous_response_id 增量，
 	// 上游明确不支持时由本包自动降级为全量。
 	NativeDelta bool
+	// TurnState 是 Codex 轮次状态隔离键；仅在新建握手时携带可信值，复用既有 socket 不重握手。
+	TurnState *dial.TurnStateBinding
 }
 
 // Outcome 是一次上游 WS 尝试的结论。
@@ -266,8 +268,16 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 	if sock == nil {
 		dialStartedAt := time.Now()
 		connectCtx, cancelConnect := context.WithTimeout(ctx, d.resolveConnectTimeout())
+		dialHeader := headers
+		if value, ok := dial.LookupTurnState(req.TurnState); ok {
+			dialHeader = headers.Clone()
+			if dialHeader == nil {
+				dialHeader = http.Header{}
+			}
+			dialHeader.Set(dial.CodexTurnStateHeader, value)
+		}
 		dialed, resp, err := websocket.Dial(connectCtx, target, &websocket.DialOptions{
-			HTTPHeader: headers,
+			HTTPHeader: dialHeader,
 		})
 		cancelConnect()
 		elapsedMS := int(time.Since(dialStartedAt).Milliseconds())
@@ -287,6 +297,7 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 			d.logDowngrade("upws.ws_handshake_rejected", req.EndpointURL, reason, err)
 			return Outcome{Attempted: true, Reason: reason, Err: err, ConnectMS: connectMS}
 		}
+		dial.RecordTurnState(req.TurnState, resp)
 		sock = newWSSocket(dialed, d.options.Now)
 	}
 	conn := sock.conn
@@ -396,6 +407,11 @@ func (d *Dialer) handshakeHeaders(req Request) http.Header {
 	}
 	for _, name := range wsHandshakeHeaderStrips {
 		header.Del(name)
+	}
+	for name := range header {
+		if strings.EqualFold(name, dial.CodexTurnStateHeader) {
+			delete(header, name)
+		}
 	}
 	header.Set(betaHeaderName, betaHeaderValue)
 	if header.Get("originator") == "" {

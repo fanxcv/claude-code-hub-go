@@ -159,6 +159,9 @@ func (d Deps) wsAttemptChecked(
 
 	dialCtx := ctx
 	dialHeaders := attemptPlan.Headers
+	if wsClient {
+		dialHeaders = stripTurnStateHeader(dialHeaders)
+	}
 	sessionID := wsSessionID(pc)
 	clientTransport := wsClientTransportValue
 	var lease *upws.HTTPSessionLease
@@ -189,6 +192,7 @@ func (d Deps) wsAttemptChecked(
 		SessionID:   sessionID,
 		ProviderID:  provider.ID,
 		EndpointID:  outcome.EndpointID,
+		TurnState:   attemptPlan.turnState,
 		NativeDelta: true,
 	})
 	facts := &AttemptWSFacts{ClientTransport: clientTransport}

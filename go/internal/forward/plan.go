@@ -138,6 +138,11 @@ type ClientRequest struct {
 	// 跨线转换会把它们当成客户端声明的约束逐条记进损失台账，而客户端压根没给过这些字段
 	// （见 pctx.AddGatewayInjectedBodyField 与 convert.ConvertCtx.GatewayInjectedBodyFields）。
 	GatewayInjectedBodyFields []string
+	// UserID / KeyID 是轮次状态隔离所需的归属事实；仅用于内存摘要，不落盘、不输出。
+	UserID int64
+	KeyID  int64
+	// Turn 是客户端显式声明的 thread/turn 标识；仅用于轮次状态隔离，不输出。
+	Turn ClientTurnMetadata
 }
 
 // PlanInput 是编译一次上游请求的全部输入。
@@ -267,6 +272,8 @@ type Plan struct {
 	// 它与整流器条目走同一条终态追加通道（见 dataplane 的 specialSettingsAppendEntries）：
 	// 产生在尝试循环里（每次尝试重算），但只有到终态才落库。
 	OverrideSpecialSettings []map[string]any
+	// turnState 是 Codex 轮次状态的隔离键；nil 表示本计划不启用该状态。
+	turnState *dial.TurnStateBinding
 }
 
 // Request 把计划转换为拨号层请求。
@@ -274,11 +281,22 @@ type Plan struct {
 // 正文以 reader 形式交出：分段形态给一个可 Seek 的分段 reader（dial 的 rewindBody 要求
 // 可回放），单切片形态仍是同一份切片，都不复制第二份正文。
 func (p *Plan) Request() dial.Request {
+	headers := p.Headers
+	if p.turnState != nil {
+		if state, ok := dial.LookupTurnState(p.turnState); ok {
+			headers = headers.Clone()
+			if headers == nil {
+				headers = http.Header{}
+			}
+			headers.Set(dial.CodexTurnStateHeader, state)
+		}
+	}
 	req := dial.Request{
 		Method:        p.Method,
 		URL:           p.URL,
-		Headers:       p.Headers,
+		Headers:       headers,
 		ContentLength: p.ContentLength,
+		TurnState:     p.turnState,
 	}
 	switch {
 	case p.parts != nil:
@@ -531,6 +549,10 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 		FilteredUserAgent: in.FilteredUserAgent,
 		UserAgentModified: in.UserAgentModified,
 	})
+	if provider.Type == convert.ProviderCodex {
+		plan.Headers = stripTurnStateHeader(plan.Headers)
+		plan.turnState = newCodexTurnStateBinding(in.Client, provider, plan.URL)
+	}
 	return plan, nil
 }
 
