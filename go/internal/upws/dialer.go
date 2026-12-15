@@ -443,9 +443,7 @@ func (d *Dialer) resolveConnectTimeout() time.Duration {
 }
 
 func (d *Dialer) writeWSFrame(ctx context.Context, conn *websocket.Conn, frame []byte) error {
-	writeCtx, cancelWrite := context.WithTimeout(ctx, d.resolveHeadersTimeout())
-	defer cancelWrite()
-	return conn.Write(writeCtx, websocket.MessageText, frame)
+	return writeWSMessage(ctx, conn, frame, d.resolveHeadersTimeout(), defaultWSWritePolicy())
 }
 
 func (d *Dialer) recoverNativeDeltaFull(ctx context.Context, conn *websocket.Conn, reader *frameReader, body []byte) error {
