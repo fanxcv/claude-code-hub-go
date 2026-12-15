@@ -324,7 +324,7 @@ func (d Deps) executeStreamAttempt(
 	// 跨协议 + 客户端要流，上游 Chat 线却回完整 JSON：先兼容成 Chat SSE，再进既有门控。
 	d.adaptChatJSONStream(response, plan, options.prebufferByteCap())
 
-	family, gated := options.gateFamily(provider)
+	family, gated := options.gateFamilyFor(provider, plan)
 	if !gated || !options.shouldGate(response.Header, plan) {
 		// 不做门控：要么这不是流（按非流式读回），要么我们认不出协议家族（fail-open 透传）。
 		if !options.isStreamShaped(response.Header, plan) && !options.ForceGate {
@@ -581,10 +581,16 @@ func inferStatusFromFrameData(frameData string) (int, bool) {
 // 模式语义（Node forwarder.ts:2034/5334）：只有 enforce 或强制门控的请求才跑门控；
 // off 不门控，但**仍返回家族**。
 func (o StreamOptions) gateFamily(provider Provider) (gate.Family, bool) {
+	return o.gateFamilyFor(provider, nil)
+}
+
+// gateFamilyFor 按本次计划的实际出站协议线解家族：ws-prefer 的 openai-compatible
+// 在 WS 入站轮次走 Responses 原始协议，不能按 provider.Type 误判为 Chat 家族。
+func (o StreamOptions) gateFamilyFor(provider Provider, plan *Plan) (gate.Family, bool) {
 	if o.SkipGate {
 		return "", false
 	}
-	family, ok := o.resolveGateFamily(provider)
+	family, ok := o.resolveGateFamilyFor(provider, plan)
 	if !ok {
 		return "", false
 	}
@@ -593,6 +599,21 @@ func (o StreamOptions) gateFamily(provider Provider) (gate.Family, bool) {
 		return family, false
 	}
 	return family, true
+}
+
+// resolveGateFamilyFor 优先按计划协议线映射家族，其余回落供应商类型。
+func (o StreamOptions) resolveGateFamilyFor(provider Provider, plan *Plan) (gate.Family, bool) {
+	if !o.FamilyResolved && plan != nil {
+		switch plan.Protocol {
+		case convert.ProtocolOpenAIResponses:
+			return gate.FamilyOpenAIResponses, true
+		case convert.ProtocolOpenAIChat:
+			return gate.FamilyOpenAIChat, true
+		case convert.ProtocolAnthropicMessages:
+			return gate.FamilyAnthropic, true
+		}
+	}
+	return o.resolveGateFamily(provider)
 }
 
 // resolveGateFamily 只解家族归属，不管模式。

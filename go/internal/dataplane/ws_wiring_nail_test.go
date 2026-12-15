@@ -16,9 +16,10 @@ import (
 
 var (
 	// 三处接线：字面量的键名与取值都必须精确，值被换成别的实现即报错。
-	wsDialerWiring   = regexp.MustCompile(`(?m)^\s*WS:\s+wsDialer,\s*$`)
-	wsEligibleWiring = regexp.MustCompile(`(?m)^\s*WSEligible:\s+wsEligibility\(adapters\.Settings\),\s*$`)
-	wsNoticeWiring   = regexp.MustCompile(`(?m)^\s*WSNotice:\s+newWSNotice\(logger\),\s*$`)
+	wsDialerWiring       = regexp.MustCompile(`(?m)^\s*WS:\s+wsDialer,\s*$`)
+	wsEligibleWiring     = regexp.MustCompile(`(?m)^\s*WSEligible:\s+wsEligibility\(adapters\.Settings, options\.ResponsesTransports\),\s*$`)
+	wsRawResponsesWiring = regexp.MustCompile(`(?m)^\s*WSRawResponses:\s+wsResponsesRawFor\(options\.ResponsesTransports\),\s*$`)
+	wsNoticeWiring       = regexp.MustCompile(`(?m)^\s*WSNotice:\s+newWSNotice\(logger\),\s*$`)
 )
 
 func TestUpstreamWSProductionWiringNail(t *testing.T) {
@@ -27,9 +28,10 @@ func TestUpstreamWSProductionWiringNail(t *testing.T) {
 		t.Fatalf("读 assemble.go 失败: %v", err)
 	}
 	for name, pattern := range map[string]*regexp.Regexp{
-		"WS 拨号器": wsDialerWiring,
-		"资格判定":   wsEligibleWiring,
-		"跳过上报缝":  wsNoticeWiring,
+		"WS 拨号器":    wsDialerWiring,
+		"资格判定":      wsEligibleWiring,
+		"WS 原始协议计划": wsRawResponsesWiring,
+		"跳过上报缝":     wsNoticeWiring,
 	} {
 		if !pattern.Match(source) {
 			t.Fatalf("生产装配里找不到「%s」的接线（assemble.go 的 forward.Deps 字面量）："+

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/fanxcv/claude-code-hub-go/go/internal/config"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/dial"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
@@ -24,22 +25,65 @@ import (
 // wsEligibleFunc 是上游 WS 的资格判定缝（与 forward.Deps.WSEligible 同签名）。
 type wsEligibleFunc func(ctx context.Context, pc *pctx.Context, provider forward.Provider) bool
 
-// wsEligibility 构造资格判定：逐条对齐 Node 的三条件。
+// wsEligibility 构造资格判定：逐条对齐 Node 的三条件，再叠加 CCH_RESPONSES_TRANSPORTS
+// 给出的渠道级传输偏好。
 //
 // 每请求判定而不是构造期一次：设置开关读的是快照（cfgsync，60s + 失效广播），
 // 供应商类型来自本次候选。
 //
-// 三条全真才走上游 WS；任一条不真即回落 HTTP SSE 隧道，客户端可见协议不变。
-func wsEligibility(settings guard.SettingsSource) wsEligibleFunc {
+// 四条全真才走上游 WS；任一条不真即回落 HTTP SSE 隧道，客户端可见协议不变。
+// 全局开关是否决档：关闭时任何偏好都不发起握手。
+func wsEligibility(settings guard.SettingsSource, transports ...map[int64]config.ResponsesTransport) wsEligibleFunc {
+	var policy map[int64]config.ResponsesTransport
+	if len(transports) > 0 {
+		policy = transports[0]
+	}
 	return func(ctx context.Context, pc *pctx.Context, provider forward.Provider) bool {
 		if !forward.IsWebSocketClientRequest(pc) {
 			return false
 		}
-		if provider.Type != convert.ProviderCodex {
+		snapshot, err := settings.FindSystemSettings(ctx)
+		if err != nil || snapshot == nil || !snapshot.EnableOpenAIResponsesWebsocket {
 			return false
 		}
-		snapshot, err := settings.FindSystemSettings(ctx)
-		return err == nil && snapshot != nil && snapshot.EnableOpenAIResponsesWebsocket
+		switch responsesTransportFor(provider, policy) {
+		case config.ResponsesTransportHTTP:
+			return false
+		case config.ResponsesTransportWSPrefer:
+			return wsProviderSupportsResponses(provider.Type)
+		case config.ResponsesTransportAuto, "":
+			return provider.Type == convert.ProviderCodex
+		default:
+			// 未识别的策略一律不启用手动配置兜底的 WS（正常装载阶段已拒绝）。
+			return false
+		}
+	}
+}
+
+// responsesTransportFor 取某供应商的传输偏好；未配置与空值均为 auto。
+func responsesTransportFor(provider forward.Provider, transports map[int64]config.ResponsesTransport) config.ResponsesTransport {
+	if policy, ok := transports[provider.ID]; ok && policy != "" {
+		return policy
+	}
+	return config.ResponsesTransportAuto
+}
+
+// wsProviderSupportsResponses 报告供应商类型是否能承载 Responses 协议线。
+//
+// codex 原生支持 Responses；openai-compatible 只有在 CCH_RESPONSES_TRANSPORTS 显式声明
+// ws-prefer 时才由该配置同时声明支持 /v1/responses 的 WS 与 HTTP SSE（见 wsResponsesRawFor）。
+func wsProviderSupportsResponses(providerType convert.ProviderType) bool {
+	return providerType == convert.ProviderCodex || providerType == convert.ProviderOpenAICompatible
+}
+
+// wsResponsesRawFor 报告某供应商在 WS 入站轮次是否按 Responses 原始协议计划发送。
+//
+// 只有显式 ws-prefer 的 openai-compatible 为真：该配置同时声明渠道支持 /v1/responses
+// 的 WS 与 HTTP SSE；未声明的 auto/http 保持原有转换语义。
+func wsResponsesRawFor(transports map[int64]config.ResponsesTransport) func(forward.Provider) bool {
+	return func(provider forward.Provider) bool {
+		return provider.Type == convert.ProviderOpenAICompatible &&
+			responsesTransportFor(provider, transports) == config.ResponsesTransportWSPrefer
 	}
 }
 

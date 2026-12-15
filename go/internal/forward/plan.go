@@ -158,6 +158,11 @@ type PlanInput struct {
 	//
 	// 只有竞速会传它：一路请求的多个 attempt 才会同时需要同一份产物。
 	Shared *PlanShared
+	// WSRawResponses 为真表示接线层已声明：本次是 WS 入站轮次，该供应商应按 Responses
+	// 原始协议发送（显式 ws-prefer 的 openai-compatible）。仅当客户端为 Responses 协议、
+	// 开启协议转换准入且供应商类型为 openai-compatible 时生效：跳过 Responses→Chat 转换，
+	// 握手失败回落 HTTP 时仍使用同一份 Responses SSE 计划。
+	WSRawResponses bool
 }
 
 // Target 是本次尝试的目标（供应商 + 端点）。
@@ -335,6 +340,11 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrUnsupportedProviderType, provider.Type)
 	}
+	rawResponses := in.WSRawResponses && in.ConversionEnabled && !in.Client.MultipartBody &&
+		in.Client.Format == convert.FormatResponse && provider.Type == convert.ProviderOpenAICompatible
+	if rawResponses {
+		targetProtocol = convert.ProtocolOpenAIResponses
+	}
 
 	plan := &Plan{
 		Method:       strings.ToUpper(in.Client.Method),
@@ -348,8 +358,9 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 		plan.RequestTimeout = time.Duration(provider.RequestTimeoutNonStreamingMS) * time.Millisecond
 	}
 
-	// 1) 转换计划：multipart 图片请求与未开启转换的供应商一律原生直通（对齐 Node 的拒绝语义）。
-	if in.ConversionEnabled && !in.Client.MultipartBody {
+	// 1) 转换计划：multipart 图片请求、未开启转换的供应商与 ws-prefer 的 WS 原始 Responses
+	// 轮次一律原生直通（对齐 Node 的拒绝语义）。
+	if in.ConversionEnabled && !in.Client.MultipartBody && !rawResponses {
 		plan.Conversion = convert.PlanConversion(in.Client.Format, provider.Type, true)
 	}
 

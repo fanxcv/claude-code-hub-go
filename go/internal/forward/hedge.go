@@ -425,6 +425,8 @@ func (r *hedgeRace) runAttempt(c *Candidate, seq int, maxInFlight int) {
 		Client:            r.deps.Facts.Client,
 		Target:            Target{Provider: c.Provider, Endpoint: endpoint},
 		ConversionEnabled: c.ConversionEnabled,
+		WSRawResponses: r.deps.WSRawResponses != nil && r.deps.WSRawResponses(c.Provider) &&
+			IsWebSocketClientRequest(r.pc),
 		Overrides:         r.deps.Facts.Overrides,
 		CacheTTL1h:        r.deps.Facts.CacheTTL1h,
 		ClientUserAgent:   r.deps.Facts.ClientUserAgent,
@@ -639,7 +641,7 @@ func (r *hedgeRace) runGateOrFirstChunk(
 	plan *Plan,
 	outcome *AttemptOutcome,
 ) (*streamAttempt, *Failure) {
-	family, gated := r.options.gateFamily(attempt.provider)
+	family, gated := r.options.gateFamilyFor(attempt.provider, plan)
 	if gated && r.options.shouldGate(response.Header, plan) {
 		var firstByteAt time.Time
 		result, err := r.runGate(attemptCtx, response, plan, outcome, family, &firstByteAt)

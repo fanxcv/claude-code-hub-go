@@ -13,6 +13,7 @@ import (
 	"github.com/fanxcv/claude-code-hub-go/go/internal/appversion"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/cfgsync"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/clientver"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/config"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/dial"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/gate"
@@ -150,6 +151,9 @@ type StoreOptions struct {
 	// MaxStreams 是进程级流式响应并发上限（CCH_GO_MAX_STREAMS，见 config.Config.MaxStreams）；
 	// <=0 表示不限制。只记名额不记字节：正文驻留由 MaxInflightBytes 那份预算约束。
 	MaxStreams int
+	// ResponsesTransports 是 CCH_RESPONSES_TRANSPORTS 的解析结果（供应商 ID → 上游
+	// Responses 传输偏好）；nil 与 auto 完全保持现状。
+	ResponsesTransports map[int64]config.ResponsesTransport
 	// ClientIP 覆盖客户端 IP 解析；nil 时用数据面的保守取值。
 	ClientIP func(*http.Request) string
 	// EndpointCircuitBreakerEnabled 取自 ENABLE_ENDPOINT_CIRCUIT_BREAKER：关闭时端点级与
@@ -617,13 +621,15 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 			Limits: options.Limits,
 			Logger: logger,
 			Now:    options.Now,
-			// 上游 WS：资格判定逐条对齐 Node 的四条件，且**每请求**判定（设置开关读快照，不是构造期一次）。
+			// 上游 WS：资格判定在 Node 既有条件上叠加 CCH_RESPONSES_TRANSPORTS 渠道偏好，且**每请求**判定
+			// （设置开关读快照，不是构造期一次）。
 			//
 			// 缺任何一条都维持现状走 HTTP 隧道、且不留任何降级痕迹；但不留痕迹不等于不可观测：
 			// 每次跳过经 WSNotice 上报一条（见 ws_wiring.go 的 newWSNotice）。
-			WS:         wsDialer,
-			WSEligible: wsEligibility(adapters.Settings),
-			WSNotice:   newWSNotice(logger),
+			WS:             wsDialer,
+			WSEligible:     wsEligibility(adapters.Settings, options.ResponsesTransports),
+			WSRawResponses: wsResponsesRawFor(options.ResponsesTransports),
+			WSNotice:       newWSNotice(logger),
 			// 占位思考签名的主动剥离开关：发往 ANTHROPIC 供应商前剥掉客户端回传的自家占位签名。
 			PlaceholderThinkingSignature: options.PlaceholderThinkingSignature,
 			// 错误规则与假 200 检测共用守卫侧的快照（同一个 cfgsync 通道，避免两套真相）。

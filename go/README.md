@@ -86,6 +86,7 @@ go build ./cmd/cchd
 | `CCH_SAME_PROTOCOL_WEIGHT_K` | `2` | 同协议候选的权重倍率（选路偏好）；`1` 即关闭 |
 | `CCH_GO_MAX_INFLIGHT_BYTES` | `167772160` | 在途请求正文的记账成本预算（正文 × 系数） |
 | `CCH_GO_MAX_STREAMS` | `64` | 同时存在的流式响应数上限 |
+| `CCH_RESPONSES_TRANSPORTS` | 空（全部 `auto`） | 按供应商 ID 声明 Responses 上游传输偏好（`http` / `ws-prefer` / `auto`），见 [docs/responses-transport.md](../docs/responses-transport.md) |
 | `CCH_PATROL_*` | 见 `.env.example` | 未落终态行的自愈巡检 |
 | `CCH_PPROF_*` | 关闭 | 剖析面（开启后只应绑回环） |
 | `GOMEMLIMIT` | 未设 | 未设时启动日志会告警：超限应表现为拒绝而不是 OOM 退出 |
