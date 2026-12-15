@@ -14,10 +14,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
 )
 
 // DefaultTimeout 是 Options 各超时字段为 0 时使用的兜底值，与 Node 侧环境变量默认值一致。
@@ -54,6 +57,8 @@ type Options struct {
 	// 每次转发前读一遍设置缓存快照（forwarder.ts:3954）。若改成构造期读一次，改开关就必须重启，
 	// 与 Node 行为分叉。
 	HTTP2Enabled func(ctx context.Context) bool
+	// Logger 用于记录真实出站 HTTP 的传输观测；nil 时不记录。
+	Logger *logx.Logger
 }
 
 // Request 是一次上游调用的输入。Body 为 nil 表示无请求体。
@@ -216,7 +221,73 @@ func (c *Client) attempt(ctx context.Context, request Request, client *http.Clie
 	applyHeaders(httpRequest.Header, request.Headers)
 	ForceIdentityEncoding(httpRequest.Header)
 
-	return client.Do(httpRequest)
+	facts := &httpTransportFacts{}
+	httpRequest = httpRequest.WithContext(httptrace.WithClientTrace(httpRequest.Context(), facts.trace()))
+	response, err := client.Do(httpRequest)
+	if err != nil || response == nil {
+		return response, err
+	}
+	c.logHTTPTransport(response, facts)
+	return response, nil
+}
+
+func (c *Client) logHTTPTransport(response *http.Response, facts *httpTransportFacts) {
+	if c.options.Logger == nil {
+		return
+	}
+	fields := map[string]any{}
+	if response.Proto != "" {
+		fields["protocol"] = response.Proto
+	}
+	facts.appendFields(fields)
+	if len(fields) == 0 {
+		return
+	}
+	c.options.Logger.Debug("dial.http_transport", fields)
+}
+
+// httpTransportFacts 汇总一次 HTTP 出站最后一次取连接的结果；缺失的观测不写成 false/0。
+type httpTransportFacts struct {
+	mu               sync.Mutex
+	gotConn          bool
+	reused           bool
+	getConnAt        time.Time
+	connectWait      time.Duration
+	connectWaitKnown bool
+}
+
+func (f *httpTransportFacts) trace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GetConn: func(string) {
+			f.mu.Lock()
+			f.getConnAt = time.Now()
+			f.mu.Unlock()
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			f.mu.Lock()
+			f.gotConn = true
+			f.reused = info.Reused
+			if !f.getConnAt.IsZero() {
+				f.connectWait = time.Since(f.getConnAt)
+				f.connectWaitKnown = true
+			} else {
+				f.connectWaitKnown = false
+			}
+			f.mu.Unlock()
+		},
+	}
+}
+
+func (f *httpTransportFacts) appendFields(fields map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.gotConn {
+		return
+	}
+	fields["reused"] = f.reused
+	if f.connectWaitKnown {
+		fields["connectWaitMs"] = f.connectWait.Milliseconds()
+	}
 }
 
 // Close 关闭空闲连接。在途响应不受影响。

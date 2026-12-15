@@ -501,6 +501,9 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 	if options.MaxUpstreamConnections > 0 {
 		dialOptions.MaxUpstreamConnections = options.MaxUpstreamConnections
 	}
+	if dialOptions.Logger == nil {
+		dialOptions.Logger = logger
+	}
 	if dialOptions.HTTP2Enabled == nil {
 		// system_settings.enable_http2（建表默认 false）决定是否对该上游尝试 HTTP/2，
 		// 语义对齐 Node 的 forwarder.ts:3954：**每请求**读一遍设置快照。这里取的是

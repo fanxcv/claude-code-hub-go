@@ -74,6 +74,17 @@ go build ./cmd/cchd
 `forward` 重试/竞速与流式泵 → `gate` 门控 → `convert` 互转 → `terminal` 终态结算 → `store` 落库，
 整体由 [internal/dataplane](internal/dataplane) 装配。守卫链的步骤顺序**即契约**，改动顺序属语义变更。
 
+## 出站 HTTP 传输日志
+
+真实走 HTTP 的上游请求（不含 WS 通道）在 `LOG_LEVEL=debug`（或 `trace`）时，每次收到响应记录一条
+`dial.http_transport` 结构化日志，默认 `info` 级别下静默：
+
+- `protocol`：上游响应的原始协议（`http.Response.Proto`），如 HTTP/1.1 或 HTTP/2.0；
+- `reused`：本次是否复用底层 TCP 连接；仅在 `GotConn` 有观测时出现，缺失不会写成 `false`；
+- `connectWaitMs`：从开始取连接到拿到连接的等待耗时（毫秒，含新建或等待复用）。
+
+重定向或多跳取连接时只记录最后一次；日志不含 URL、请求 ID 或请求头。
+
 ## 环境变量
 
 沿用上游既有变量，[.env.example](../.env.example) 是唯一真源；Go 侧只新增下面这组（不进 env 契约，
