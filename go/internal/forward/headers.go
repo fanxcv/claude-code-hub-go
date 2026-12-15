@@ -196,7 +196,7 @@ func BuildUpstreamHeaders(in HeaderInput) http.Header {
 		PreserveClientIp: in.Provider.PreserveClientIP,
 		Headers:          in.ClientHeaders,
 	})
-	return out
+	return stripTurnStateHeader(out)
 }
 
 // applyProviderCustomHeaders 把供应商自定义头合并进 overrides。

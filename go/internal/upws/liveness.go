@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/fanxcv/claude-code-hub-go/go/internal/dial"
 )
 
 // defaultWSQuiet / defaultWSPongWait 是上游 WS 静默探活的默认节奏：
@@ -43,6 +45,8 @@ type wsSocket struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	now    func() time.Time
+	// turnStateBinding 仅当握手实际注入了轮次状态时非空：连接只可在同一绑定内复用。
+	turnStateBinding *dial.TurnStateBinding
 
 	mu        sync.Mutex
 	closed    bool

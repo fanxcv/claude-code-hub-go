@@ -43,6 +43,14 @@ type TurnStateBinding struct {
 	key string
 }
 
+// SameBinding 报告两个隔离键是否代表同一组隔离事实；nil 或空键不匹配任何键。
+func (b *TurnStateBinding) SameBinding(other *TurnStateBinding) bool {
+	if b == nil || other == nil || b.key == "" {
+		return false
+	}
+	return b.key == other.key
+}
+
 // NewTurnStateBinding 构造轮次状态隔离键；任一隔离事实缺失或不合法时返回 nil（无操作）。
 func NewTurnStateBinding(in TurnStateInput) *TurnStateBinding {
 	if in.UserID <= 0 || in.KeyID <= 0 || in.ProviderID <= 0 {

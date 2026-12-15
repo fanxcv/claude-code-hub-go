@@ -72,9 +72,17 @@ func codexTurnStateTestDial(t *testing.T) *dial.Client {
 
 func codexTurnStateTestForward(t *testing.T, request ClientRequest, provider Provider) {
 	t.Helper()
+	method := request.Method
+	if method == "" {
+		method = http.MethodPost
+	}
+	path := request.Path
+	if path == "" {
+		path = "/v1/responses"
+	}
 	pc, err := pctx.New(pctx.Init{
-		Method:  http.MethodPost,
-		Path:    "/v1/responses",
+		Method:  method,
+		Path:    path,
 		Headers: request.Headers,
 		Body:    http.NoBody,
 	})
@@ -507,6 +515,149 @@ func TestCodexTurnStateWSHandshakeReconnectAndFallback(t *testing.T) {
 		}
 		if value := last.Get(dial.CodexTurnStateHeader); value != "http-state-1" {
 			t.Fatalf("WS 回落 HTTP 请求头 = %q，期望 %q", value, "http-state-1")
+		}
+	})
+}
+
+func TestCodexTurnState(t *testing.T) {
+	t.Run("chat_http_path_strips_untrusted_turn_state", func(t *testing.T) {
+		var mu sync.Mutex
+		var seen http.Header
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			mu.Lock()
+			seen = request.Header.Clone()
+			mu.Unlock()
+			writer.Header().Set("content-type", "application/json")
+			writer.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(writer, `{"id":"chatcmpl_1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+		}))
+		defer server.Close()
+		headers := http.Header{}
+		headers.Set("content-type", "application/json")
+		headers.Set(dial.CodexTurnStateHeader, "client-leak")
+		headers.Set("x-custom-keep", "keep-me")
+		body := []byte(`{"model":"gpt-4o-mini","stream":false,"messages":[{"role":"user","content":"ping"}]}`)
+		request := ClientRequest{
+			Method:  http.MethodPost,
+			Path:    "/v1/chat/completions",
+			Headers: headers,
+			Format:  convert.FormatOpenAI,
+			Model:   "gpt-4o-mini",
+			Body:    body,
+			HasBody: true,
+			UserID:  9701,
+			KeyID:   9802,
+		}
+		provider := Provider{
+			ID:   8401,
+			Name: "chat",
+			Type: convert.ProviderOpenAICompatible,
+			Key:  "sk-chat",
+			URL:  server.URL,
+			CustomHeaders: map[string]string{
+				"x-codex-turn-state": "custom-leak",
+				"x-provider-keep":    "provider-ok",
+			},
+		}
+		codexTurnStateTestForward(t, request, provider)
+		mu.Lock()
+		gotState := seen.Get(dial.CodexTurnStateHeader)
+		gotKeep := seen.Get("X-Custom-Keep")
+		gotProviderKeep := seen.Get("X-Provider-Keep")
+		mu.Unlock()
+		if gotState != "" {
+			t.Fatalf("非 Codex HTTP 出站不得透传未验证的 %s: %q", dial.CodexTurnStateHeader, gotState)
+		}
+		if gotKeep != "keep-me" || gotProviderKeep != "provider-ok" {
+			t.Fatalf("其他客户端/供应商头不应受影响: client=%q provider=%q", gotKeep, gotProviderKeep)
+		}
+	})
+
+	t.Run("all_plans_strip_untrusted_turn_state", func(t *testing.T) {
+		headers := http.Header{}
+		headers.Set("content-type", "application/json")
+		headers["x-codex-turn-state"] = []string{"client-leak"}
+		headers.Set("x-custom-keep", "keep-me")
+		cases := []struct {
+			name     string
+			client   ClientRequest
+			provider Provider
+		}{
+			{
+				name: "claude",
+				client: ClientRequest{
+					Method: http.MethodPost, Path: "/v1/messages", Headers: headers,
+					Format: convert.FormatClaude, Model: "claude-sonnet-4-5-20250929",
+					Body: []byte(claudeRequestBody), HasBody: true,
+				},
+				provider: Provider{ID: 8402, Type: convert.ProviderClaude, Key: "sk-claude", URL: "https://claude.example.com"},
+			},
+			{
+				name: "openai_chat",
+				client: ClientRequest{
+					Method: http.MethodPost, Path: "/v1/chat/completions", Headers: headers,
+					Format: convert.FormatOpenAI, Model: "gpt-4o-mini",
+					Body: []byte(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"ping"}]}`), HasBody: true,
+				},
+				provider: Provider{ID: 8403, Type: convert.ProviderOpenAICompatible, Key: "sk-chat", URL: "https://chat.example.com"},
+			},
+			{
+				name: "gemini_passthrough",
+				client: ClientRequest{
+					Method: http.MethodPost, Path: "/v1beta/models/gemini-2.5-flash:generateContent", Headers: headers,
+					Format: convert.FormatGemini, Model: "gemini-2.5-flash",
+					Body: []byte(`{"contents":[]}`), HasBody: true,
+				},
+				provider: Provider{ID: 8404, Type: convert.ProviderGemini, Key: "sk-gemini", URL: "https://gemini.example.com"},
+			},
+		}
+		for _, testCase := range cases {
+			t.Run(testCase.name, func(t *testing.T) {
+				plan, err := BuildPlan(PlanInput{Client: testCase.client, Target: Target{Provider: testCase.provider}})
+				if err != nil {
+					t.Fatalf("BuildPlan 失败: %v", err)
+				}
+				request := plan.Request()
+				for _, outbound := range []http.Header{plan.Headers, request.Headers} {
+					if got := outbound.Get(dial.CodexTurnStateHeader); got != "" {
+						t.Fatalf("%s 出站计划透传了客户端 %s: %q", testCase.name, dial.CodexTurnStateHeader, got)
+					}
+					if got := outbound.Get("X-Custom-Keep"); got != "keep-me" {
+						t.Fatalf("%s 出站计划丢了其他头: %q", testCase.name, got)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("codex_trusted_state_still_injected", func(t *testing.T) {
+		var mu sync.Mutex
+		var seen []http.Header
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			mu.Lock()
+			seen = append(seen, request.Header.Clone())
+			mu.Unlock()
+			writer.Header().Set("content-type", "text/event-stream")
+			writer.Header().Set(dial.CodexTurnStateHeader, "trusted-state")
+			writer.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(writer, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n")
+		}))
+		defer server.Close()
+		provider := codexTurnStateTestProvider(8405, "sk-codex-keep", "acct-keep", server.URL)
+		request := codexTurnStateClientRequest(t, 9901, 9912, "thread-keep", "turn-keep", "client-leak")
+		codexTurnStateTestForward(t, request, provider)
+		codexTurnStateTestForward(t, request, provider)
+		mu.Lock()
+		got := append([]http.Header(nil), seen...)
+		mu.Unlock()
+		if len(got) != 2 {
+			t.Fatalf("上游请求数 = %d，期望 2", len(got))
+		}
+		if value := got[0].Get(dial.CodexTurnStateHeader); value != "" {
+			t.Fatalf("首次请求不应带客户端原始状态: %q", value)
+		}
+		if value := got[1].Get(dial.CodexTurnStateHeader); value != "trusted-state" {
+			t.Fatalf("同一轮重试应注入可信状态 trusted-state，得到 %q", value)
 		}
 	})
 }

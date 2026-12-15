@@ -550,7 +550,6 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 		UserAgentModified: in.UserAgentModified,
 	})
 	if provider.Type == convert.ProviderCodex {
-		plan.Headers = stripTurnStateHeader(plan.Headers)
 		plan.turnState = newCodexTurnStateBinding(in.Client, provider, plan.URL)
 	}
 	return plan, nil

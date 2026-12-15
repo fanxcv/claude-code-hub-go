@@ -136,6 +136,7 @@ type Request struct {
 	// 上游明确不支持时由本包自动降级为全量。
 	NativeDelta bool
 	// TurnState 是 Codex 轮次状态隔离键；仅在新建握手时携带可信值，复用既有 socket 不重握手。
+	// 实际注入状态的握手只允许在同一绑定内复用，否则发帧前关闭旧连接换新并发送全量。
 	TurnState *dial.TurnStateBinding
 }
 
@@ -241,7 +242,9 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 	alive := d.resolveAlive()
 	if slot != nil {
 		if taken, ok := slot.take(key); ok {
-			if taken.idleFor >= alive.quiet && alive.quiet > 0 {
+			if taken.sock.turnStateBinding != nil && !taken.sock.turnStateBinding.SameBinding(req.TurnState) {
+				_ = taken.sock.closeNow()
+			} else if taken.idleFor >= alive.quiet && alive.quiet > 0 {
 				if ctx.Err() != nil {
 					_ = taken.sock.closeNow()
 					return Outcome{Attempted: true, Reason: DowngradeErrorPreFirstEvent, Err: ctx.Err()}
@@ -269,12 +272,14 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 		dialStartedAt := time.Now()
 		connectCtx, cancelConnect := context.WithTimeout(ctx, d.resolveConnectTimeout())
 		dialHeader := headers
+		var handshakeBinding *dial.TurnStateBinding
 		if value, ok := dial.LookupTurnState(req.TurnState); ok {
 			dialHeader = headers.Clone()
 			if dialHeader == nil {
 				dialHeader = http.Header{}
 			}
 			dialHeader.Set(dial.CodexTurnStateHeader, value)
+			handshakeBinding = req.TurnState
 		}
 		dialed, resp, err := websocket.Dial(connectCtx, target, &websocket.DialOptions{
 			HTTPHeader: dialHeader,
@@ -299,6 +304,7 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 		}
 		dial.RecordTurnState(req.TurnState, resp)
 		sock = newWSSocket(dialed, d.options.Now)
+		sock.turnStateBinding = handshakeBinding
 	}
 	conn := sock.conn
 	conn.SetReadLimit(defaultReadLimit)
