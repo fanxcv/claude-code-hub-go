@@ -50,6 +50,8 @@ type TelemetryFacts struct {
 	ClientTransport string
 	// ClientMetadata 是标准 client_metadata 白名单标识的不可逆摘要。
 	ClientMetadata session.ClientMetadataDigests
+	// RequestBytes 是入口解码后的请求正文字节数（解压后、过滤改写前）；0 表示无正文数据。
+	RequestBytes int64
 }
 
 // RequestArtifactInput 是请求侧工件的输入。
@@ -340,6 +342,9 @@ func (h *Handler) telemetryFacts(
 					HasMessages: hasMessages,
 				}
 			}
+		}
+		if _, decoded := body.counts(); decoded > 0 {
+			facts.RequestBytes = decoded
 		}
 	}
 	return facts

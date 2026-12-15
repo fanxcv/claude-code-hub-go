@@ -93,6 +93,7 @@
     "slow_rate_cooldown": "低速冷却（本会话）",
     "provider_error_cooldown": "故障冷却（本会话 60 秒）",
     "upstream_stream_cut_cooldown": "断流冷却（本会话 60 秒）",
+    "checkpoint_origin_mismatch": "检查点来源不匹配",
     "no_alternative_fail_open": "无替代候选，已回退使用"
   },
   "filterDetails": {
@@ -109,6 +110,7 @@
     "slow_rate_cooldown": "本会话刚在该渠道上遇到低速响应，冷却期内跳过",
     "provider_error_cooldown": "本会话刚在该渠道上发生供应商侧失败（如上游 5xx、静默超时），60 秒内先绕开；冷却过后仍粘回该渠道",
     "upstream_stream_cut_cooldown": "本会话刚在该渠道上遇到上游中途断流（正文未完、无协议终止标记），60 秒内先绕开；这是上游偶发收尾瑕疵而非渠道故障，没有替代候选时仍会继续使用它",
+    "checkpoint_origin_mismatch": "供应商不在加密检查点的已知兼容来源内，无法读取该检查点",
     "no_alternative_fail_open": "本会话对该渠道正在冷却，但没有替代候选可逃，故仍然使用它"
   },
   "details": {

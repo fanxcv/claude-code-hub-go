@@ -551,6 +551,9 @@ func TestSessionActivityRouteToReadSide(t *testing.T) {
 	if waiting.ProviderID != 7 || waiting.ProviderName != "假供应商" {
 		t.Fatalf("等待上游阶段应记录选中供应商，收到 %+v", waiting)
 	}
+	if waiting.RequestBytes != int64(len(body)) {
+		t.Fatalf("等待上游阶段应记录入口请求正文字节数 %d，收到 %+v", len(body), waiting)
+	}
 	if waiting.CallKind != session.SessionActivityCallNormal || waiting.ClientTransport != "http" {
 		t.Fatalf("活动应标明普通调用与 HTTP 传输，收到 %+v", waiting)
 	}
@@ -599,6 +602,9 @@ func TestSessionActivityRouteToReadSide(t *testing.T) {
 	if finished.ResponseBytes <= 0 {
 		t.Fatalf("完成态应记录响应字节数，收到 %+v", finished)
 	}
+	if finished.RequestBytes != int64(len(body)) {
+		t.Fatalf("完成态应记录入口请求正文字节数 %d，收到 %+v", len(body), finished)
+	}
 	if finished.ThreadID != waiting.ThreadID || finished.ParentThreadID != waiting.ParentThreadID ||
 		finished.ForkedFromThreadID != waiting.ForkedFromThreadID || finished.TurnID != waiting.TurnID {
 		t.Fatalf("完成态应保留同一请求的关联摘要: %+v", finished)
@@ -627,8 +633,8 @@ func TestSessionActivityWithoutMetadataStaysCompatible(t *testing.T) {
 
 	handler := newActivityTestHandler(t, upstream.URL, telemetry, sessionID, 1)
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
-		`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`))
+	body := `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("x-api-key", "fake-client-key")
 	handler.ServeHTTP(recorder, request)
@@ -645,6 +651,9 @@ func TestSessionActivityWithoutMetadataStaysCompatible(t *testing.T) {
 	}
 	if activity.DurationMS <= 0 || activity.ResponseBytes <= 0 {
 		t.Fatalf("完成态应记录真实耗时与响应字节: %+v", activity)
+	}
+	if activity.RequestBytes != int64(len(body)) {
+		t.Fatalf("完成态应记录入口请求正文字节数 %d，收到 %+v", len(body), activity)
 	}
 	encoded, err := json.Marshal(activity)
 	if err != nil {
@@ -759,5 +768,12 @@ func TestSessionActivityIgnoresStaleOlderRequest(t *testing.T) {
 	got := activities[identity]
 	if got.Stage != session.SessionActivityStageStreaming || got.ProviderID != 8 {
 		t.Fatalf("同会话并发/旧轮迟到写入不得覆盖新一轮活动，收到 %+v", got)
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("序列化活动失败: %v", err)
+	}
+	if strings.Contains(string(encoded), `"requestBytes"`) {
+		t.Fatalf("无请求字节数据时不得写出 requestBytes: %s", encoded)
 	}
 }

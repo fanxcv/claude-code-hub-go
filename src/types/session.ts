@@ -34,6 +34,7 @@ export interface SessionActivity {
   durationMs?: number;
   outputTokens?: number;
   tokensPerSecond?: number;
+  requestBytes?: number;
   responseBytes?: number;
   threadId?: string;
   parentThreadId?: string;

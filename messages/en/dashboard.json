@@ -930,6 +930,7 @@
         "duration": "Request duration",
         "outputTokens": "Output tokens",
         "tps": "TPS",
+        "requestBytes": "Request size",
         "responseBytes": "Response size",
         "cost": "Cost"
       },

@@ -60,6 +60,7 @@ type SessionActivity struct {
 	DurationMS      int64    `json:"durationMs,omitempty"`
 	OutputTokens    int64    `json:"outputTokens,omitempty"`
 	TokensPerSecond *float64 `json:"tokensPerSecond,omitempty"`
+	RequestBytes    int64    `json:"requestBytes,omitempty"`
 	ResponseBytes   int64    `json:"responseBytes,omitempty"`
 
 	ThreadID           string `json:"threadId,omitempty"`

@@ -930,6 +930,7 @@
         "duration": "本次耗时",
         "outputTokens": "输出 Tokens",
         "tps": "TPS",
+        "requestBytes": "请求大小",
         "responseBytes": "响应大小",
         "cost": "成本"
       },

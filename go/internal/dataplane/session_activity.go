@@ -36,6 +36,7 @@ func newSessionActivityState(facts TelemetryFacts, now time.Time) *sessionActivi
 		CallKind:           facts.CallKind,
 		StartedAt:          started.UnixMilli(),
 		UpdatedAt:          now.UnixMilli(),
+		RequestBytes:       facts.RequestBytes,
 		Model:              facts.Model,
 		ClientTransport:    facts.ClientTransport,
 		ThreadID:           facts.ClientMetadata.ThreadID,

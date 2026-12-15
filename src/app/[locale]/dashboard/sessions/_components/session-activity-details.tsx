@@ -209,6 +209,7 @@ export function SessionActivityDetails({
     activity.durationMs,
     activity.tokensPerSecond,
     activity.outputTokens,
+    activity.requestBytes,
     activity.responseBytes,
   ].some((value) => value != null);
 
@@ -310,6 +311,13 @@ export function SessionActivityDetails({
             <ActivityFact
               label={t("activity.fields.outputTokens")}
               value={activity.outputTokens.toLocaleString()}
+              mono
+            />
+          ) : null}
+          {activity.requestBytes != null ? (
+            <ActivityFact
+              label={t("activity.fields.requestBytes")}
+              value={formatByteSize(activity.requestBytes)}
               mono
             />
           ) : null}

@@ -229,6 +229,7 @@ describe("ActiveSessionsClient", () => {
           durationMs: 3500,
           outputTokens: 500,
           tokensPerSecond: 100,
+          requestBytes: 1024,
           responseBytes: 2048,
           threadId: "th1_child_digest",
           parentThreadId: "th1_parent_digest",
@@ -289,6 +290,8 @@ describe("ActiveSessionsClient", () => {
     expect(childActivity).toContain("100.0 tok/s");
     expect(childActivity).toContain("Output tokens");
     expect(childActivity).toContain("500");
+    expect(childActivity).toContain("Request size");
+    expect(childActivity).toContain("1.0 KB");
     expect(childActivity).toContain("Response size");
     expect(childActivity).toContain("2.0 KB");
     expect(childActivity).toContain("Parent");
@@ -309,6 +312,7 @@ describe("ActiveSessionsClient", () => {
     expect(partialActivity).not.toContain("TTFT");
     expect(partialActivity).not.toContain("First byte");
     expect(partialActivity).not.toContain("Request duration");
+    expect(partialActivity).not.toContain("Request size");
     expect(partialActivity).not.toContain("Response size");
     expect(partialActivity).not.toContain("Handshake");
     expect(partialActivity).not.toContain("0ms");
