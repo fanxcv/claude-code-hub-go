@@ -2,8 +2,10 @@ package dataplane
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -917,6 +919,201 @@ func TestCheckpointOriginStreamObserverLimitIsIndeterminate(t *testing.T) {
 	detector.push([]byte("event: response.created\ndata: {\"type\":\"response.created\",\"pad\":\"" + pad + "\"}\n\n"))
 	if !detector.isIndeterminate() {
 		t.Fatal("超过解析上限的流观察器应标记为无法确定")
+	}
+}
+
+type checkpointTerminalWriter struct {
+	mu        sync.Mutex
+	header    http.Header
+	status    int
+	body      bytes.Buffer
+	terminal  bool
+	blocked   chan struct{}
+	release   chan struct{}
+	once      sync.Once
+	failWrite bool
+}
+
+func newCheckpointTerminalWriter(failWrite bool) *checkpointTerminalWriter {
+	return &checkpointTerminalWriter{
+		header:    http.Header{},
+		blocked:   make(chan struct{}),
+		release:   make(chan struct{}),
+		failWrite: failWrite,
+	}
+}
+
+func (w *checkpointTerminalWriter) Header() http.Header { return w.header }
+
+func (w *checkpointTerminalWriter) WriteHeader(status int) {
+	w.mu.Lock()
+	if w.status == 0 {
+		w.status = status
+	}
+	w.mu.Unlock()
+}
+
+func (w *checkpointTerminalWriter) Write(payload []byte) (int, error) {
+	if bytes.Contains(payload, []byte(`"type":"response.completed"`)) {
+		w.mu.Lock()
+		w.terminal = true
+		w.mu.Unlock()
+		if w.failWrite {
+			return 0, errors.New("checkpoint test write failure")
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.body.Write(payload)
+}
+
+func (w *checkpointTerminalWriter) Flush() {
+	w.mu.Lock()
+	terminal := w.terminal
+	w.mu.Unlock()
+	if !terminal {
+		return
+	}
+	w.once.Do(func() {
+		close(w.blocked)
+		<-w.release
+	})
+}
+
+func (w *checkpointTerminalWriter) releaseFlush() { close(w.release) }
+
+func (w *checkpointTerminalWriter) bodyString() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.body.String()
+}
+
+func (w *checkpointTerminalWriter) statusCode() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.status
+}
+
+func TestCheckpointOriginTerminalConstrainsBeforeDelivery(t *testing.T) {
+	upstreamA := newCompactTestUpstream(t, compactTestNormalChatSuccess(), compactTestSSE(
+		`{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`,
+		`{"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","encrypted_content":"sealed-race"}}`,
+		`{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}`,
+	))
+	upstreamB := newCompactTestUpstream(t, compactTestNormalChatSuccess())
+	source := &checkpointTestSource{}
+	source.set(
+		checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1),
+	)
+	candidates := newCheckpointTestCandidateSource(nil)
+	candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+	candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+	handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+	writer := newCheckpointTerminalWriter(false)
+	released := false
+	defer func() {
+		if !released {
+			writer.releaseFlush()
+		}
+	}()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(checkpointTestStreamCompactionBody()))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("x-api-key", checkpointTestClientKey)
+		handler.ServeHTTP(writer, request)
+	}()
+	select {
+	case <-writer.blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("终态帧 flush 未到达阻塞屏障")
+	}
+	if !strings.Contains(writer.bodyString(), "sealed-race") {
+		t.Fatal("客户端此时应已收到检查点终态")
+	}
+
+	source.set(
+		checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 1),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0),
+	)
+	carried := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-race"), checkpointTestClientKey)
+	if carried.Code != http.StatusOK {
+		t.Fatalf("携带检查点请求应成功，实际 %d：%s", carried.Code, carried.Body.String())
+	}
+	if upstreamA.hitCount() != 2 || upstreamB.hitCount() != 0 {
+		t.Fatalf("终态交付后旧流结束前，下一请求必须已受候选约束回 A，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+
+	writer.releaseFlush()
+	released = true
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("释放后旧请求未在 5s 内结束")
+	}
+	if writer.statusCode() != http.StatusOK {
+		t.Fatalf("旧请求状态应为 200，实际 %d", writer.statusCode())
+	}
+	later := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-race"), checkpointTestClientKey)
+	if later.Code != http.StatusOK {
+		t.Fatalf("终态成功后续请求应成功，实际 %d：%s", later.Code, later.Body.String())
+	}
+	if upstreamA.hitCount() != 3 || upstreamB.hitCount() != 0 {
+		t.Fatalf("成功登记的旧归属不得被清理，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+}
+
+func TestCheckpointOriginFailedDeliveryDiscardsProvisional(t *testing.T) {
+	upstreamA := newCompactTestUpstream(t, compactTestNormalChatSuccess(),
+		checkpointTestCompactionJSON("sealed-old"),
+		checkpointTestCompactionSSE("sealed-fail"),
+		checkpointTestCompactionSSE("sealed-old"),
+	)
+	upstreamB := newCompactTestUpstream(t, compactTestNormalChatSuccess())
+	source := &checkpointTestSource{}
+	source.set(
+		checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1),
+	)
+	candidates := newCheckpointTestCandidateSource(nil)
+	candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+	candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+	handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+	if recorder := checkpointTestPost(t, handler, "/v1/responses/compact", checkpointTestCompactEndpointBody(), checkpointTestClientKey); recorder.Code != http.StatusOK {
+		t.Fatalf("压缩应成功，实际 %d：%s", recorder.Code, recorder.Body.String())
+	}
+	for index := range []string{"sealed-fail", "sealed-old"} {
+		writer := newCheckpointTerminalWriter(true)
+		request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(checkpointTestStreamCompactionBody()))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("x-api-key", checkpointTestClientKey)
+		handler.ServeHTTP(writer, request)
+		if upstreamA.hitCount() != index+2 {
+			t.Fatalf("第 %d 次写失败流应落到 A，实际 A=%d", index+1, upstreamA.hitCount())
+		}
+	}
+
+	source.set(
+		checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 1),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0),
+	)
+	failed := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-fail"), checkpointTestClientKey)
+	if failed.Code != http.StatusOK {
+		t.Fatalf("写失败后的携带请求应沿原路径成功，实际 %d：%s", failed.Code, failed.Body.String())
+	}
+	if upstreamB.hitCount() != 1 || upstreamA.hitCount() != 3 {
+		t.Fatalf("写失败不得留下新归属，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+	kept := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-old"), checkpointTestClientKey)
+	if kept.Code != http.StatusOK {
+		t.Fatalf("旧归属的携带请求应成功，实际 %d：%s", kept.Code, kept.Body.String())
+	}
+	if upstreamA.hitCount() != 4 || upstreamB.hitCount() != 1 {
+		t.Fatalf("写失败不得误删已成功登记的旧归属，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
 	}
 }
 

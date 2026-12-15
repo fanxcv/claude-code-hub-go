@@ -13,6 +13,7 @@ import (
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/egress"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/gate"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/guard"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/route"
 )
@@ -56,19 +57,30 @@ type checkpointOriginEntry struct {
 	expires time.Time
 }
 
+type checkpointOriginPending struct {
+	entry checkpointOriginEntry
+	token uint64
+}
+
 type checkpointOriginKey [32]byte
 
 type checkpointOriginCache struct {
-	mu      sync.Mutex
-	entries map[checkpointOriginKey]checkpointOriginEntry
-	now     func() time.Time
+	mu       sync.Mutex
+	entries  map[checkpointOriginKey]checkpointOriginEntry
+	pending  map[checkpointOriginKey]checkpointOriginPending
+	tokenSeq uint64
+	now      func() time.Time
 }
 
 func newCheckpointOriginCache(now func() time.Time) *checkpointOriginCache {
 	if now == nil {
 		now = time.Now
 	}
-	return &checkpointOriginCache{entries: map[checkpointOriginKey]checkpointOriginEntry{}, now: now}
+	return &checkpointOriginCache{
+		entries: map[checkpointOriginKey]checkpointOriginEntry{},
+		pending: map[checkpointOriginKey]checkpointOriginPending{},
+		now:     now,
+	}
 }
 
 func checkpointOriginCacheKey(userID, keyID int64, digest checkpointDigest) checkpointOriginKey {
@@ -99,6 +111,55 @@ func (c *checkpointOriginCache) put(userID, keyID int64, digest checkpointDigest
 		model:   model,
 		expires: now.Add(checkpointOriginTTL),
 	}
+	delete(c.pending, key)
+}
+
+func (c *checkpointOriginCache) newToken() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.tokenSeq++
+	if c.tokenSeq == 0 {
+		c.tokenSeq++
+	}
+	return c.tokenSeq
+}
+
+func (c *checkpointOriginCache) putPending(key checkpointOriginKey, origin checkpointOrigin, model string, token uint64) bool {
+	if c == nil || token == 0 || model == "" {
+		return false
+	}
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(now)
+	if _, exists := c.entries[key]; exists {
+		return false
+	}
+	if _, exists := c.pending[key]; exists {
+		return false
+	}
+	if len(c.pending) >= checkpointOriginMaxEntries {
+		c.evictOldestPendingLocked()
+	}
+	c.pending[key] = checkpointOriginPending{
+		entry: checkpointOriginEntry{origin: origin, model: model, expires: now.Add(checkpointOriginTTL)},
+		token: token,
+	}
+	return true
+}
+
+func (c *checkpointOriginCache) dropPending(key checkpointOriginKey, token uint64) {
+	if c == nil || token == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pending, ok := c.pending[key]; ok && pending.token == token {
+		delete(c.pending, key)
+	}
 }
 
 func (c *checkpointOriginCache) lookup(userID, keyID int64, digest checkpointDigest) (checkpointOriginEntry, bool) {
@@ -109,21 +170,31 @@ func (c *checkpointOriginCache) lookup(userID, keyID int64, digest checkpointDig
 	key := checkpointOriginCacheKey(userID, keyID, digest)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, ok := c.entries[key]
-	if !ok {
-		return checkpointOriginEntry{}, false
+	if entry, ok := c.entries[key]; ok {
+		if !now.Before(entry.expires) {
+			delete(c.entries, key)
+		} else {
+			return entry, true
+		}
 	}
-	if !now.Before(entry.expires) {
-		delete(c.entries, key)
-		return checkpointOriginEntry{}, false
+	if pending, ok := c.pending[key]; ok {
+		if now.Before(pending.entry.expires) {
+			return pending.entry, true
+		}
+		delete(c.pending, key)
 	}
-	return entry, true
+	return checkpointOriginEntry{}, false
 }
 
 func (c *checkpointOriginCache) pruneLocked(now time.Time) {
 	for key, entry := range c.entries {
 		if !now.Before(entry.expires) {
 			delete(c.entries, key)
+		}
+	}
+	for key, pending := range c.pending {
+		if !now.Before(pending.entry.expires) {
+			delete(c.pending, key)
 		}
 	}
 }
@@ -139,6 +210,20 @@ func (c *checkpointOriginCache) evictOldestLocked() {
 	}
 	if !first {
 		delete(c.entries, oldestKey)
+	}
+}
+
+func (c *checkpointOriginCache) evictOldestPendingLocked() {
+	var oldestKey checkpointOriginKey
+	var oldest time.Time
+	first := true
+	for key, pending := range c.pending {
+		if first || pending.entry.expires.Before(oldest) {
+			oldestKey, oldest, first = key, pending.entry.expires, false
+		}
+	}
+	if !first {
+		delete(c.pending, oldestKey)
 	}
 }
 
@@ -228,6 +313,51 @@ func checkpointFrameEventType(data string) string {
 		}
 	}
 	return ""
+}
+
+// pushBeforeDelivery 在交付前推进流观察器：若本块完成有效终态，返回当前累计的检查点摘要，
+// 供调用方在客户端可见终态帧之前登记在途约束。
+func (d *compactionStreamDetector) pushBeforeDelivery(chunk []byte) ([]checkpointDigest, bool) {
+	if d == nil || d.indeterminate || len(chunk) == 0 {
+		return nil, false
+	}
+	terminated := false
+	if _, err := d.parser.Visit(chunk, func(frame gate.Frame) bool {
+		if !d.visit(frame) {
+			return false
+		}
+		if checkpointFrameCompletesTerminal(frame) {
+			terminated = true
+		}
+		return true
+	}); err != nil {
+		d.indeterminate = true
+		return nil, false
+	}
+	if !terminated || d.invalidTerminal {
+		return nil, false
+	}
+	digests := d.checkpointDigests()
+	if len(digests) == 0 {
+		return nil, false
+	}
+	return digests, true
+}
+
+func checkpointFrameCompletesTerminal(frame gate.Frame) bool {
+	data := strings.TrimSpace(frame.Data)
+	if data == "" || data == "[DONE]" {
+		return false
+	}
+	event := strings.TrimSpace(frame.Event)
+	if event == "" {
+		event = checkpointFrameEventType(data)
+	}
+	if event != "response.completed" && event != "response.done" {
+		return false
+	}
+	var payload compactionPayload
+	return json.Unmarshal([]byte(data), &payload) == nil && payload.completed()
 }
 
 func extractRequestCheckpointDigests(tree map[string]any) []checkpointDigest {
@@ -447,6 +577,76 @@ func (h *Handler) rejectCheckpointConstraint(
 	h.writeGuardResponse(writer, state, guard.BuildError(http.StatusBadRequest, message, ""))
 }
 
+// checkpointStreamOrigin 保存一条在途流的检查点归属：终态交付前先以在途约束供下一请求
+// 使用，流确认成功后才转正；失败、取消、不可判断或写失败时只撤销自己登记的在途项。
+type checkpointStreamOrigin struct {
+	cache  *checkpointOriginCache
+	token  uint64
+	userID int64
+	keyID  int64
+	model  string
+	origin checkpointOrigin
+	owned  []checkpointOriginKey
+}
+
+func (h *Handler) newCheckpointStreamOrigin(state *RequestState, result *forward.StreamResult) *checkpointStreamOrigin {
+	if h == nil || h.checkpoints == nil || state == nil || state.PC == nil || result == nil {
+		return nil
+	}
+	if !isCheckpointResponsesPath(state.PC.Path()) {
+		return nil
+	}
+	if result.StatusCode != 0 && !isSuccessStatus(result.StatusCode) {
+		return nil
+	}
+	auth, ok := state.PC.Auth()
+	if !ok || auth.UserID <= 0 || auth.KeyID <= 0 {
+		return nil
+	}
+	model := strings.TrimSpace(state.Model)
+	if model == "" {
+		return nil
+	}
+	origin, ok := checkpointOriginFromAnswer(result.Provider, result.Endpoint)
+	if !ok {
+		return nil
+	}
+	token := h.checkpoints.newToken()
+	if token == 0 {
+		return nil
+	}
+	return &checkpointStreamOrigin{
+		cache:  h.checkpoints,
+		token:  token,
+		userID: auth.UserID,
+		keyID:  auth.KeyID,
+		model:  model,
+		origin: origin,
+	}
+}
+
+func (s *checkpointStreamOrigin) publish(digests []checkpointDigest) {
+	if s == nil {
+		return
+	}
+	for _, digest := range digests {
+		key := checkpointOriginCacheKey(s.userID, s.keyID, digest)
+		if s.cache.putPending(key, s.origin, s.model, s.token) {
+			s.owned = append(s.owned, key)
+		}
+	}
+}
+
+func (s *checkpointStreamOrigin) discard() {
+	if s == nil {
+		return
+	}
+	for _, key := range s.owned {
+		s.cache.dropPending(key, s.token)
+	}
+	s.owned = nil
+}
+
 func (h *Handler) registerCheckpointOrigin(
 	state *RequestState,
 	provider forward.Provider,
@@ -494,7 +694,11 @@ func (h *Handler) recordCheckpointOriginStream(
 	state *RequestState,
 	outcome forward.StreamOutcome,
 	detector *compactionStreamDetector,
+	lease *checkpointStreamOrigin,
 ) {
+	if lease != nil {
+		defer lease.discard()
+	}
 	if h == nil || state == nil || state.PC == nil || detector == nil {
 		return
 	}
@@ -504,7 +708,7 @@ func (h *Handler) recordCheckpointOriginStream(
 	if outcome.ClientAbort || outcome.Kind != forward.TerminalCompleted {
 		return
 	}
-	if detector.hasInvalidTerminal() {
+	if detector.hasInvalidTerminal() || detector.isIndeterminate() {
 		return
 	}
 	if outcome.StatusCode != 0 && !isSuccessStatus(outcome.StatusCode) {

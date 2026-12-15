@@ -89,10 +89,14 @@ func (h *Handler) pumpStream(
 	// 要的是「已落库」，而不是「已交给队列」（barrier 为 nil 时这次等待不存在）。
 	rowID, hasRowID := settlementRowID(state)
 	var compactDetector *compactionStreamDetector
+	var checkpointLease *checkpointStreamOrigin
 	var compactReady chan struct{}
 	if state != nil && state.PC != nil && (state.compactScope != nil || isCheckpointResponsesPath(state.PC.Path())) {
 		compactDetector = newCompactionStreamDetector()
 		compactReady = make(chan struct{})
+		if isCheckpointResponsesPath(state.PC.Path()) {
+			checkpointLease = h.newCheckpointStreamOrigin(state, result)
+		}
 	}
 	pending := h.settlements.begin(func() {
 		outcome := stream.Completion()
@@ -101,7 +105,7 @@ func (h *Handler) pumpStream(
 			h.recordCompactStreamOutcome(
 				state, result, outcome, compactDetector.hasCheckpoint(), compactDetector.isIndeterminate(),
 			)
-			h.recordCheckpointOriginStream(state, outcome, compactDetector)
+			h.recordCheckpointOriginStream(state, outcome, compactDetector, checkpointLease)
 		}
 		h.awaitSettlementFlush(request, rowID, hasRowID)
 	})
@@ -152,17 +156,24 @@ func (h *Handler) pumpStream(
 		if len(payload) == 0 {
 			return true
 		}
+		if compactDetector != nil {
+			if checkpointLease != nil {
+				if digests, ok := compactDetector.pushBeforeDelivery(payload); ok {
+					checkpointLease.publish(digests)
+				}
+			} else {
+				compactDetector.push(payload)
+			}
+		}
 		if _, writeErr := writer.Write(payload); writeErr != nil {
 			// 写失败即客户端已断：交给流的引流预算决定「继续计量」还是「立刻取消上游」。
+			checkpointLease.discard()
 			stream.ClientCancel(writeErr)
 			h.logger.Debug("dataplane.stream_write_failed", map[string]any{"error": writeErr.Error()})
 			return false
 		}
 		if canFlush {
 			flusher.Flush()
-		}
-		if compactDetector != nil {
-			compactDetector.push(payload)
 		}
 		// 喂给 spool 的是「已写给客户端的字节」，与 Node 的客户端可见文本同一口径：
 		// 门控前缀、转换与修正器都已包含在该字节流里。
@@ -224,6 +235,7 @@ func (h *Handler) pumpStream(
 			return
 		}
 		if request.Context().Err() != nil {
+			checkpointLease.discard()
 			stream.ClientCancel(request.Context().Err())
 			return
 		}
