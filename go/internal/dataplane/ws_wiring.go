@@ -24,8 +24,9 @@ import (
 // wsEligibleFunc 是上游 WS 的资格判定缝（与 forward.Deps.WSEligible 同签名）。
 type wsEligibleFunc func(ctx context.Context, pc *pctx.Context, provider forward.Provider) bool
 
-// wsEligibility 构造资格判定：真实 WS 客户端 + 管理员全局开关允许 + 可承载 Responses 的
-// 供应商类型（codex / openai-compatible）自动具备尝试资格，不再依赖渠道名单。
+// wsEligibility 构造资格判定：真实 WS 客户端，或已认证且具完整会话隔离的流式 HTTP
+// /v1/responses，加上管理员全局开关允许与可承载 Responses 的供应商类型（codex /
+// openai-compatible）才具备尝试资格，不再依赖渠道名单。
 //
 // 每请求判定而不是构造期一次：设置开关读的是快照（cfgsync，60s + 失效广播），
 // 供应商类型来自本次候选。openai-compatible 的转换准入由转发层派生 WS 计划时按原计划
@@ -33,8 +34,13 @@ type wsEligibleFunc func(ctx context.Context, pc *pctx.Context, provider forward
 // 全局开关是否决档：关闭时不发起任何握手。
 func wsEligibility(settings guard.SettingsSource) wsEligibleFunc {
 	return func(ctx context.Context, pc *pctx.Context, provider forward.Provider) bool {
-		if !forward.IsWebSocketClientRequest(pc) {
+		if pc == nil {
 			return false
+		}
+		if !forward.IsWebSocketClientRequest(pc) {
+			if _, ok := forward.HTTPResponsesSessionFor(pc); !ok {
+				return false
+			}
 		}
 		snapshot, err := settings.FindSystemSettings(ctx)
 		if err != nil || snapshot == nil || !snapshot.EnableOpenAIResponsesWebsocket {

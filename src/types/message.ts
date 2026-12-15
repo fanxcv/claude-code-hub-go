@@ -306,14 +306,15 @@ export interface ProviderChainItem {
     excludedProviderIds?: number[]; // 已排除的供应商 ID 列表
     retryReason?: string; // 重试原因
 
-    // --- OpenAI Responses WebSocket 特有（clientTransport==="websocket" 时相关） ---
-    // 客户端进入本次请求使用的传输层
+    // --- OpenAI Responses WebSocket 相关（真实客户端传输层以 clientTransport 为准） ---
+    // 客户端进入本次请求使用的传输层（http 表示普通 HTTP 入口，不伪称 WebSocket）
     clientTransport?: "http" | "websocket";
-    // 是否尝试了上游 WebSocket 建连（仅当 clientTransport==="websocket" 且供应商为 codex 且全局开关开启时才会为 true）
+    // 是否尝试了上游 WebSocket 建连（WS 入站通道，或已认证且具完整会话隔离的流式 HTTP /v1/responses，
+    // 在可承载 Responses 的供应商且全局开关开启时才会为 true）
     upstreamWsAttempted?: boolean;
     // 上游 WebSocket 是否至少建连并收到一个事件
     upstreamWsConnected?: boolean;
-    // 本轮是否复用了本入口连接上已建立的上游 WebSocket 连接
+    // 本轮是否复用了同一入口连接或同一 HTTP 会话槽上已建立的上游 WebSocket 连接
     upstreamWsReused?: boolean;
     // 本轮新建上游 WebSocket 连接的实际握手耗时（毫秒，复用或未发起握手时省略）
     upstreamWsConnectMs?: number;

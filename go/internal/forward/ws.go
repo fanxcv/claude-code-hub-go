@@ -3,12 +3,16 @@ package forward
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/dial"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/egress"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/pctx"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/upws"
 )
@@ -110,6 +114,18 @@ func (d Deps) wsAttemptChecked(
 	if plan == nil || outcome == nil {
 		return nil, nil, nil
 	}
+	wsClient := IsWebSocketClientRequest(pc)
+	var httpSession HTTPResponsesSessionInfo
+	if !wsClient {
+		if !plan.ClientStream {
+			return nil, nil, nil
+		}
+		session, ok := HTTPResponsesSessionFor(pc)
+		if !ok || d.WSHTTPSessions == nil {
+			return nil, nil, nil
+		}
+		httpSession = session
+	}
 	if d.WS == nil || d.WSEligible == nil {
 		d.noticeWSSkip(pc, WSSkipCauseNotWired, provider, plan.URL)
 		return nil, nil, nil
@@ -141,17 +157,41 @@ func (d Deps) wsAttemptChecked(
 	}
 	// 走到这里即为「真的尝试」：链上的 WS 事实由下面的 result 分支写。
 
+	dialCtx := ctx
+	dialHeaders := attemptPlan.Headers
+	sessionID := wsSessionID(pc)
+	clientTransport := wsClientTransportValue
+	var lease *upws.HTTPSessionLease
+	if !wsClient {
+		clientTransport = "http"
+		sessionID = httpSession.SessionID
+		dialHeaders = normalizeHTTPWSHeaders(attemptPlan.Headers)
+		acquired, ok := d.WSHTTPSessions.Acquire(httpWSSessionPoolKey(
+			pc, provider, outcome.EndpointID, attemptPlan.URL, dialHeaders, httpSession.Identity,
+		))
+		if !ok {
+			return nil, nil, nil
+		}
+		lease = acquired
+		dialCtx = lease.Context(ctx)
+		defer func() {
+			if lease != nil {
+				lease.Release()
+			}
+		}()
+	}
+
 	// WS 帧正文要一整片字节：分段正文在这里落地（仅 Responses 通道）。
-	result := d.WS.DialWS(ctx, upws.Request{
+	result := d.WS.DialWS(dialCtx, upws.Request{
 		EndpointURL: attemptPlan.URL,
-		Headers:     attemptPlan.Headers,
+		Headers:     dialHeaders,
 		Body:        attemptPlan.MaterializedBody(),
-		SessionID:   wsSessionID(pc),
+		SessionID:   sessionID,
 		ProviderID:  provider.ID,
 		EndpointID:  outcome.EndpointID,
 		NativeDelta: true,
 	})
-	facts := &AttemptWSFacts{ClientTransport: wsClientTransportValue}
+	facts := &AttemptWSFacts{ClientTransport: clientTransport}
 	switch {
 	case result.Response != nil:
 		facts.Attempted = true
@@ -159,8 +199,12 @@ func (d Deps) wsAttemptChecked(
 		facts.Reused = result.Reused
 		facts.ConnectMS = result.ConnectMS
 		outcome.WS = facts
+		if lease != nil {
+			result.Response.Body = lease.WrapBody(result.Response.Body)
+			lease = nil
+		}
 		return result.Response, attemptPlan, nil
-	case result.Uncertain && ctx.Err() == nil:
+	case result.Uncertain:
 		// 请求帧已开始发出但结果不确定：既不能重试新连接，也不能降级 HTTP 重放。
 		facts.Attempted = true
 		facts.Reused = result.Reused
@@ -232,6 +276,160 @@ func wsSessionID(pc *pctx.Context) string {
 		}
 	}
 	return newUUIDv4()
+}
+
+// HTTPResponsesSessionInfo 是已认证流式 HTTP /v1/responses 的稳定会话标识。
+// SessionID 用于上游 WS 握手头，Identity 纳入所有标准会话头的组合值以严格隔离。
+type HTTPResponsesSessionInfo struct {
+	SessionID string
+	Identity  string
+}
+
+var httpResponsesSessionHeaderNames = []string{
+	"session-id",
+	"thread-id",
+	"session_id",
+	"thread_id",
+	"x-session-id",
+}
+
+var httpWSVolatileHeaders = map[string]struct{}{
+	"x-client-request-id":                {},
+	"x-codex-turn-metadata":              {},
+	"x-codex-turn-state":                 {},
+	"x-codex-window-id":                  {},
+	"x-codex-ws-stream-request-start-ms": {},
+	"session-id":                         {},
+	"thread-id":                          {},
+	"session_id":                         {},
+	"thread_id":                          {},
+	"x-session-id":                       {},
+}
+
+// HTTPResponsesSessionFor 判定请求是否具备 HTTP 入口上游 WS 复用所需的完整隔离条件：
+// 已认证且 UserID/KeyID 非零、显式 POST /v1/responses、非 WS、非 multipart、
+// 带 Codex 标准会话头。任一条件不成立即不触发。
+func HTTPResponsesSessionFor(pc *pctx.Context) (HTTPResponsesSessionInfo, bool) {
+	if pc == nil || pc.Method() != http.MethodPost {
+		return HTTPResponsesSessionInfo{}, false
+	}
+	if egress.NormalizePath(pc.Path()) != "/v1/responses" {
+		return HTTPResponsesSessionInfo{}, false
+	}
+	if IsWebSocketClientRequest(pc) {
+		return HTTPResponsesSessionInfo{}, false
+	}
+	headers := pc.Headers()
+	contentType := strings.ToLower(strings.TrimSpace(headerValueFold(headers, "content-type")))
+	if strings.HasPrefix(contentType, "multipart/") {
+		return HTTPResponsesSessionInfo{}, false
+	}
+	if strings.EqualFold(strings.TrimSpace(headerValueFold(headers, "upgrade")), "websocket") {
+		return HTTPResponsesSessionInfo{}, false
+	}
+	auth, ok := pc.Auth()
+	if !ok || auth.UserID == 0 || auth.KeyID == 0 {
+		return HTTPResponsesSessionInfo{}, false
+	}
+	var parts []string
+	sessionID := ""
+	for _, name := range httpResponsesSessionHeaderNames {
+		value := headerValueFold(headers, name)
+		if value == "" {
+			continue
+		}
+		if !validHTTPSessionValue(value) {
+			return HTTPResponsesSessionInfo{}, false
+		}
+		parts = append(parts, name+"="+value)
+		if sessionID == "" {
+			sessionID = value
+		}
+	}
+	if sessionID == "" || len(parts) == 0 {
+		return HTTPResponsesSessionInfo{}, false
+	}
+	return HTTPResponsesSessionInfo{SessionID: sessionID, Identity: strings.Join(parts, "\x1f")}, true
+}
+
+func headerValueFold(headers pctx.HeaderView, name string) string {
+	if value := strings.TrimSpace(headers.Get(name)); value != "" {
+		return value
+	}
+	for _, key := range headers.Keys() {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		for _, value := range headers.Values(key) {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func validHTTPSessionValue(value string) bool {
+	if value == "" || len(value) > 256 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		switch c := value[i]; {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '-', c == '_', c == '.', c == ':':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeHTTPWSHeaders(headers http.Header) http.Header {
+	out := headers.Clone()
+	if out == nil {
+		out = http.Header{}
+	}
+	for name := range out {
+		if _, drop := httpWSVolatileHeaders[strings.ToLower(name)]; drop {
+			delete(out, name)
+		}
+	}
+	return out
+}
+
+func httpWSSessionPoolKey(
+	pc *pctx.Context,
+	provider Provider,
+	endpointID int64,
+	target string,
+	headers http.Header,
+	sessionIdentity string,
+) string {
+	auth, _ := pc.Auth()
+	sum := sha256.New()
+	fmt.Fprintf(sum, "user=%d\nkey=%d\nsession=%s\nprovider=%d\nendpoint=%d\ntarget=%s\n",
+		auth.UserID, auth.KeyID, sessionIdentity, provider.ID, endpointID, target)
+	names := make([]string, 0, len(headers))
+	for name := range headers {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		left, right := strings.ToLower(names[i]), strings.ToLower(names[j])
+		if left != right {
+			return left < right
+		}
+		return names[i] < names[j]
+	})
+	for _, name := range names {
+		values := append([]string(nil), headers[name]...)
+		sort.Strings(values)
+		fmt.Fprintf(sum, "%s:", strings.ToLower(name))
+		for _, value := range values {
+			fmt.Fprintf(sum, "%s\x1f", value)
+		}
+		sum.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(sum.Sum(nil))
 }
 
 // newUUIDv4 生成 RFC 4122 版本 4 UUID（16 字节随机 + 版本/变体位）。

@@ -516,8 +516,9 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 
 	// 上游 WebSocket 拨号器（codex 类供应商专用）。
 	//
-	// 它只被「客户端本身走 WS + 候选是 codex + 设置开关开 + 端点未命中不支持缓存」四条全真的
-	// 请求用到；其余请求连构造它的代价都不付（只多一个空结构体与一个 map）。
+	// 它只被「客户端走 WS，或已认证的流式 HTTP /v1/responses 具完整会话隔离 + 候选是 codex /
+	// openai-compatible + 设置开关开 + 端点未命中不支持缓存」全真的请求用到；
+	// 其余请求连构造它的代价都不付（只多一个空结构体与一个 map）。
 	//
 	// ClientVersion 取进程真实版本：上游会把 version / User-Agent 当身份头校验，
 	// 写死一个假版本会在对端改校验规则时静默失败。
@@ -529,6 +530,9 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 		Logger:          logger,
 		Now:             options.Now,
 	})
+	// HTTP 会话级复用池与拨号器同生命周期（进程/装配实例范围，无全局长期池）；
+	// 每个 HTTP 会话槽仍走 upws 既有 identityKey 与空闲 TTL。
+	wsHTTPSessions := upws.NewHTTPSessionPool(upws.HTTPSessionPoolOptions{})
 
 	// 故障转移用的选路器：Source 由本函数固定为真实快照面，避免「测试用假源、生产用真源」的分叉。
 	gates, providerCostUnwired := buildGates(options)
@@ -620,14 +624,16 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 			Limits: options.Limits,
 			Logger: logger,
 			Now:    options.Now,
-			// 上游 WS：资格判定为真实 WS 客户端 + 全局开关允许 + 可承载 Responses 的供应商类型，
-			// 且**每请求**判定（设置开关读快照，不是构造期一次）。
+			// 上游 WS：资格判定为真实 WS 客户端或具完整会话隔离的已认证流式 HTTP
+			// /v1/responses + 全局开关允许 + 可承载 Responses 的供应商类型，且**每请求**
+			// 判定（设置开关读快照，不是构造期一次）。
 			//
 			// 缺任何一条都维持现状走 HTTP 隧道、且不留任何降级痕迹；但不留痕迹不等于不可观测：
 			// 每次跳过经 WSNotice 上报一条（见 ws_wiring.go 的 newWSNotice）。
-			WS:         wsDialer,
-			WSEligible: wsEligibility(adapters.Settings),
-			WSNotice:   newWSNotice(logger),
+			WS:             wsDialer,
+			WSHTTPSessions: wsHTTPSessions,
+			WSEligible:     wsEligibility(adapters.Settings),
+			WSNotice:       newWSNotice(logger),
 			// 占位思考签名的主动剥离开关：发往 ANTHROPIC 供应商前剥掉客户端回传的自家占位签名。
 			PlaceholderThinkingSignature: options.PlaceholderThinkingSignature,
 			// 错误规则与假 200 检测共用守卫侧的快照（同一个 cfgsync 通道，避免两套真相）。

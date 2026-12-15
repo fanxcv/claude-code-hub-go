@@ -106,4 +106,6 @@ go build ./cmd/cchd
 
 `DSN`、`REDIS_URL`、`ADMIN_TOKEN` 等凭据不进任何日志或错误信息；需要表达「已配置」时只写布尔。
 
-上游 Responses WebSocket 的自动择优无需环境变量（见 [docs/responses-transport.md](../docs/responses-transport.md)）。
+上游 Responses WebSocket 的自动择优无需环境变量：真实入站 WS 与已认证且具完整会话隔离的流式
+HTTP `POST /v1/responses` 均可在开关允许时尝试上游 WS 并安全回落原 HTTP（见
+[docs/responses-transport.md](../docs/responses-transport.md)）。

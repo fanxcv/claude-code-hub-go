@@ -1,14 +1,21 @@
 # Responses 上游传输（自动 WebSocket 与协议计划）
 
-Responses 上游 WebSocket 不再需要环境变量或供应商名单：对合规 Responses WS 客户端，网关
-自动在支持的供应商上尝试上游 Responses WS；不支持或握手失败时安全回落到原本的 HTTP 计划。
+Responses 上游 WebSocket 不再需要环境变量或供应商名单：对合规 Responses WS 客户端，以及
+已认证且具备完整会话隔离的流式 HTTP `POST /v1/responses` 客户端，网关自动在支持的供应商上
+尝试上游 Responses WS；不支持或握手失败时安全回落到原本的 HTTP 计划，HTTP 客户端仍收到 SSE。
 不新增环境变量，也不按供应商 ID 强制指定传输方式。
 
 ## 自动资格
 
 以下条件全部成立才尝试上游 WS：
 
-- 入口是真实 Responses WebSocket 客户端（`internal/ws` 隧道标记，外部无法伪造）。
+- 入口是真实 Responses WebSocket 客户端（`internal/ws` 隧道标记，外部无法伪造）；或已认证的
+  流式 HTTP `POST /v1/responses`（非 WS、非 multipart、非 `/v1/responses/compact`）。HTTP 入口
+  还必须同时满足：
+  - `pc.Auth()` 的 UserID 与 KeyID 均为非零；
+  - 请求带 Codex 标准稳定会话头（`Session-Id` / `Thread-Id`，兼容 `session_id` / `thread_id` /
+    `x-session-id`），且不依赖客户可伪造的 `x-cch-*` 头；
+  - 正文显式 `stream:true`（由转发层按 `plan.ClientStream` 判定）。
 - 管理员全局开关 `system_settings.enable_openai_responses_websocket` 开启。它是**否决档**，
   关闭时任何供应商、任何请求都不发起 WS 握手。
 - 供应商类型为 `codex`（原生 Responses）或 `openai-compatible`，且仍在既有路由/协议转换
@@ -17,7 +24,9 @@ Responses 上游 WebSocket 不再需要环境变量或供应商名单：对合�
   类型，不绕过鉴权、路由过滤或转换准入。
 - 上游端点未命中「不支持 WS」的短期失败缓存。
 
-普通 HTTP 请求、其他客户端协议/供应商类型与其他家族维持原有行为；WS 资格判定不改写它们。
+普通 HTTP 非流式请求、Chat / Messages / Gemini 入口、其他客户端协议/供应商类型与其他家族
+维持原有行为；WS 资格判定不改写它们。HTTP 入口的流式请求走成上游 WS 时，链事实里的
+`clientTransport` 仍据实写 `http`，不伪称 `websocket`。
 
 ## 协议计划与回落边界
 
@@ -64,25 +73,38 @@ debug 级诊断，不记录请求正文或凭据。
 
 ## 上游 WS 连接复用与生命周期
 
-只把同一条真实入站 WS 连接上的上游 Responses WS 连接留作复用（每个入口连接槽至多保留一条
-空闲连接）；槽绑定入口连接的生命周期上下文，不按 `session_id` 或请求头跨连接共享。供应商 ID、
-端点 ID、目标 URL、最终握手头（含鉴权与自定义头）或代理环境任一变化都不会复用旧连接。
+真实入站 WS 连接与已认证 HTTP 会话各自独立，不互相共享连接或槽位。
 
+- **WS 入口**：只把同一条真实入站 WS 连接上的上游 Responses WS 连接留作复用（每个入口连接槽
+  至多保留一条空闲连接）；槽绑定入口连接的生命周期上下文，不按 `session_id` 或请求头跨连接共享。
+- **HTTP 入口**：按「UserID + KeyID + 标准会话头组合 + 供应商/端点/目标 URL/最终握手头」计算
+  哈希隔离键，映射到装配实例内的小有界会话池（默认上限 128 个会话，不落全局长期池）；每个
+  会话槽复用既有 `upws.sessionSlot` 的 `identityKey`、并发独占与空闲计时器。池内不保存请求
+  上下文或凭据明文，也不为请求启动额外 goroutine。标准 Codex 的每轮元数据/请求标识头（如
+  `x-codex-turn-metadata`、`x-client-request-id`、`x-codex-window-id`）不参与会话归属，但鉴权、
+  身份、端点、会话与语义头均参与隔离；无标准会话头、鉴权身份不完整或无法确认会话时不触发。
+- 任一身份维度（供应商 ID、端点 ID、目标 URL、最终握手头含鉴权与自定义头、代理环境）变化
+  都不会复用旧连接。
 - 仅当一轮干净消费完 `response.completed` 并关闭响应体后，连接才归还为空闲并开始计空闲上限
-  **30 秒**；超过上限只关闭这条到期的空闲连接。
+  **30 秒**；超过上限只关闭这条到期的空闲连接。HTTP 会话槽按同一空闲上限淘汰并关闭，池满时
+  先淘汰最久未用的空闲会话；正被借用的槽不会被淘汰或误关。
+- 同一 HTTP 会话的并发请求不能交错使用同一 socket：后到的并发请求拿不到独占槽时回落原 HTTP
+  路线；槽的关闭不随单个 POST 的 `ctx.Cancel` 结束，本轮取消/超时仍按原请求 context 处理。
 - 下一轮取走连接、身份不匹配或入口连接断开时立即撤销空闲计时并关闭对应空闲连接；旧计时器
   不会影响已经租出的连接或之后新归还的连接。活跃请求不挂空闲计时器，慢而正常的响应不受影响。
 - 本版不做探活：空闲期间不发送 ping 或心跳；若上游已在空闲期断开连接，槽内仍可能保留至下一轮
-  取走或 30 秒到期。取走后发送首帧失败按「请求帧已开始发出、结果不确定」处理。
-- 增量续写由入口与上游各自按连接局部快照展开/收缩，不跨 socket 共享，也不在服务端落库；
-  跨连接、换身份或原生状态请求不重用历史。
+  取走或 30 秒到期。取走后发送首帧失败按「请求帧已开始发出、结果不确定」处理，不回落 HTTP 二次生成。
+- 增量续写由入口与上游各自按连接局部快照展开/收缩，不跨 socket/会话共享，也不在服务端落库；
+  跨连接、换身份、换会话或原生状态请求不重用历史。
 
-本版只实现上游 Responses WS 复用；不包含 HTTP 入站连接池。
+本版上游 Responses WS 复用覆盖真实入站 WS 连接级槽与已认证 HTTP 流式会话级有界池；不包含
+HTTP 入站 TCP 连接池。
 
 ## 验证
 
 最小验证用例（只跑定向前缀）：
 
 ```bash
+cd go && go test -mod=readonly -count=1 -timeout 90s -run '^(TestWSHTTPAuto|TestUpstreamWSProductionWiringNail|TestWSAutoEligibility)' ./internal/dataplane ./internal/forward ./internal/upws
 cd go && go test -mod=readonly -count=1 -timeout 90s -run '^(TestWSAuto|TestWSNativeDelta|TestResponsesTransport|TestUpstreamWSProductionWiringNail)' ./internal/config ./internal/forward ./internal/dataplane
 ```

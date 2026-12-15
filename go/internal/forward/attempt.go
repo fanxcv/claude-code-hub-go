@@ -101,16 +101,19 @@ type Deps struct {
 	Detector BodyErrorDetector
 	// WS 是上游 WebSocket 拨号器（codex / openai-compatible 供应商）；nil 表示不尝试上游 WS。
 	//
-	// 何时会用到它：客户端本身走 WS + 候选是可承载 Responses 的供应商类型 +
-	// 系统设置开关开 + 端点未命中不支持缓存，四条全真（前三条由 WSEligible 判，
-	// 第四条由 upws.Dialer.EndpointEligible 判）。
+	// 何时会用到它：客户端本身走 WS（或已认证的流式 HTTP /v1/responses 具备稳定会话隔离）+
+	// 候选是可承载 Responses 的供应商类型 + 系统设置开关开 + 端点未命中不支持缓存，
+	// 四条全真（前三条由 WSEligible 判，第四条由 upws.Dialer.EndpointEligible 判）。
 	// 任一条不真都维持现状：走 HTTP 隧道，**不记任何降级痕迹**（与当前行为逐字一致）。
 	WS *upws.Dialer
+	// WSHTTPSessions 是 HTTP 会话级上游 WS 复用池；nil 时 HTTP 入口不尝试上游 WS，
+	// 已有入站 WS 连接语义不受影响。
+	WSHTTPSessions *upws.HTTPSessionPool
 	// WSEligible 判定本次尝试是否具备走上游 WS 的资格（客户端传输层 / 供应商类型 / 全局开关）。
 	// nil 表示永远不走 WS。
 	//
-	// 为什么带上 *pctx.Context：这三条判定的事实分别来自入口 headers（隧道标记）、候选供应商
-	// 与系统设置快照，而 Deps 是跨请求共享的——判定必须是**每请求**的函数，不能烘进构造期。
+	// 为什么带上 *pctx.Context：这三条判定的事实分别来自入口 headers（隧道标记或 HTTP 会话头）、
+	// 候选供应商与系统设置快照，而 Deps 是跨请求共享的——判定必须是**每请求**的函数，不能烘进构造期。
 	WSEligible func(ctx context.Context, pc *pctx.Context, provider Provider) bool
 	// WSNotice 是「本该走上游 WS 却没走」的上报缝（见 WSSkip 与 WSSkipCause）；
 	// nil 表示不上报。
@@ -250,7 +253,7 @@ type AttemptOutcome struct {
 	// SkippedRetryAndSwitch 为真表示该端点策略禁止重试与切换。
 	SkippedRetryAndSwitch bool
 	// WS 是本次尝试上的上游 WebSocket 事实；nil 表示本次尝试与上游 WS 无关
-	// （客户端不是 WS / 供应商不是 codex / 开关关闭 / 端点命中不支持缓存）。
+	// （客户端不具备资格 / 供应商类型不支持 / 开关关闭 / 端点命中不支持缓存）。
 	WS *AttemptWSFacts
 }
 
@@ -261,7 +264,8 @@ type AttemptOutcome struct {
 // 为什么这些事实必须落链而不是只写日志：它们是**跨语言数据契约**——仪表盘的链路弹窗按这些键
 // 渲染「这次到底走没走上游 WS、为什么没走成」，只进日志就查不出「我的 key 为什么没吃到 WS」。
 type AttemptWSFacts struct {
-	// ClientTransport 恒为 websocket：只有该传输层才可能走上游 WS。
+	// ClientTransport 是本次客户端实际使用的传输层：websocket 或 http。
+	// 流式 HTTP /v1/responses 也可能走上游 WS，此字段不得伪称 websocket。
 	ClientTransport string
 	// Attempted 为真表示真的发起过握手。
 	Attempted bool
@@ -271,7 +275,7 @@ type AttemptWSFacts struct {
 	DowngradedToHTTP bool
 	// DowngradeReason 取 Node 的 downgradeReason 取值域（upws.Downgrade）。
 	DowngradeReason string
-	// Reused 为真表示本次确实复用了本入口连接上已建立的上游 WS。
+	// Reused 为真表示本次确实复用了同一入口连接或同一 HTTP 会话槽上已建立的上游 WS。
 	Reused bool
 	// ConnectMS 是本次新建上游 WS 握手的实测耗时（毫秒）；复用或未发起握手时为 nil
 	// （不杜撰 0）。
