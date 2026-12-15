@@ -7,10 +7,9 @@ import (
 	"strings"
 )
 
-// 续写协议只认顶层布尔标志；首轮与全量轮替也必须带它，才启用连接局部历史展开。
 const (
-	continuationField     = "cch_continuation"
 	previousResponseField = "previous_response_id"
+	conversationField     = "conversation"
 
 	// 快照同时按字节与条目数设限：超限时不保存并丢弃旧链，避免单连接无限增长。
 	maxContinuationSnapshotBytes = 4 * 1024 * 1024
@@ -22,7 +21,6 @@ type decodedFrame struct {
 	fields                map[string]json.RawMessage
 	model                 string
 	hasPreviousResponseID bool
-	continuation          bool
 }
 
 // continuationTurn 记录本轮展开后的完整输入，供成功终态后生成新快照。
@@ -69,10 +67,18 @@ func (h *continuationHistory) commit(snapshot *continuationSnapshot) {
 	h.latest = snapshot
 }
 
-// prepareTurn 处理续写标志并返回最终交给既有数据面的帧正文。
+// prepareTurn 仅对显式 store:false 的无状态轮次做连接局部历史还原。
+// 原生存储轮次与带显式会话状态的轮次一律直通并重置快照，避免改写原生语义。
 func (c *connection) prepareTurn(frame decodedFrame) ([]byte, *continuationTurn, *frameFailure) {
-	if !frame.continuation {
+	storeRaw, storePresent := frame.fields["store"]
+	if !storePresent || !bytes.Equal(bytes.TrimSpace(storeRaw), []byte("false")) {
 		c.history.clear()
+		c.logContinuation("passthrough", "store_not_false", 0, 0)
+		return encodeFrameFields(frame.fields, nil)
+	}
+	if conversationRaw, ok := frame.fields[conversationField]; ok && isMeaningfulRaw(conversationRaw) {
+		c.history.clear()
+		c.logContinuation("passthrough", "explicit_state", 0, 0)
 		return encodeFrameFields(frame.fields, nil)
 	}
 
@@ -107,12 +113,12 @@ func (c *connection) prepareTurn(frame decodedFrame) ([]byte, *continuationTurn,
 		c.logContinuation("miss", reason, 0, 0)
 		return nil, nil, previousNotFoundFailure()
 	}
-	if !inputPresent || !isInputArray(inputRaw) {
+	if !inputPresent || !isContinuationInput(inputRaw) {
 		c.history.clear()
 		c.logContinuation("invalid", "invalid_input", 0, 0)
 		return nil, nil, &frameFailure{
-			code:    "invalid_continuation",
-			message: "Continuation input must be an array",
+			code:    "invalid_request_error",
+			message: "Continuation input must be a string or array of input items",
 		}
 	}
 
@@ -121,7 +127,7 @@ func (c *connection) prepareTurn(frame decodedFrame) ([]byte, *continuationTurn,
 		c.history.clear()
 		c.logContinuation("invalid", "expand_failed", 0, 0)
 		return nil, nil, &frameFailure{
-			code:    "invalid_continuation",
+			code:    "invalid_request_error",
 			message: "Failed to expand continuation input",
 		}
 	}
@@ -256,42 +262,68 @@ func newContinuationSnapshot(responseID, model string, input, output json.RawMes
 }
 
 func expandContinuationInput(snapshot *continuationSnapshot, delta json.RawMessage) (json.RawMessage, int, error) {
-	deltaItems, ok := parseRawArray(delta)
-	if !ok {
-		return nil, 0, fmt.Errorf("continuation input is not an array")
-	}
-	items := make([]json.RawMessage, 0, snapshot.items+len(deltaItems))
-	if isJSONString(snapshot.input) {
-		var text string
-		if err := json.Unmarshal(snapshot.input, &text); err != nil {
-			return nil, 0, err
-		}
-		message, err := json.Marshal(struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
-		}{Role: "user", Content: text})
-		if err != nil {
-			return nil, 0, err
-		}
-		items = append(items, message)
-	} else {
-		previous, ok := parseRawArray(snapshot.input)
-		if !ok {
-			return nil, 0, fmt.Errorf("stored continuation input is not an array")
-		}
-		items = append(items, previous...)
+	items := make([]json.RawMessage, 0, snapshot.items)
+	var err error
+	items, err = appendContinuationItems(items, snapshot.input)
+	if err != nil {
+		return nil, 0, err
 	}
 	output, ok := parseRawArray(snapshot.output)
 	if !ok {
 		return nil, 0, fmt.Errorf("stored continuation output is not an array")
 	}
 	items = append(items, output...)
-	items = append(items, deltaItems...)
+	items, err = appendContinuationItems(items, delta)
+	if err != nil {
+		return nil, 0, err
+	}
 	encoded, err := json.Marshal(items)
 	if err != nil {
 		return nil, 0, err
 	}
 	return encoded, len(items), nil
+}
+
+func appendContinuationItems(items []json.RawMessage, raw json.RawMessage) ([]json.RawMessage, error) {
+	if isJSONString(raw) {
+		var text string
+		if err := json.Unmarshal(raw, &text); err != nil {
+			return nil, err
+		}
+		message, err := json.Marshal(struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}{Role: "user", Content: text})
+		if err != nil {
+			return nil, err
+		}
+		return append(items, message), nil
+	}
+	parsed, ok := parseRawArray(raw)
+	if !ok {
+		return nil, fmt.Errorf("continuation input is not a string or array")
+	}
+	return append(items, parsed...), nil
+}
+
+func isMeaningfulRaw(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	switch trimmed[0] {
+	case '"':
+		var text string
+		return json.Unmarshal(trimmed, &text) == nil && text != ""
+	case '[':
+		items, ok := parseRawArray(trimmed)
+		return !ok || len(items) > 0
+	case '{':
+		var object map[string]json.RawMessage
+		return json.Unmarshal(trimmed, &object) != nil || len(object) > 0
+	default:
+		return true
+	}
 }
 
 func isJSONNull(raw json.RawMessage) bool {

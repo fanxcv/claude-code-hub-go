@@ -106,21 +106,6 @@ func decodeCreateFrame(data []byte, queryModel string) (decodedFrame, *frameFail
 
 	delete(fields, "type")
 
-	continuation := false
-	if raw, ok := fields[continuationField]; ok {
-		switch {
-		case bytes.Equal(bytes.TrimSpace(raw), []byte("true")):
-			continuation = true
-		case bytes.Equal(bytes.TrimSpace(raw), []byte("false")):
-		default:
-			return decodedFrame{}, &frameFailure{
-				code:    "invalid_frame",
-				message: "Frame field cch_continuation must be a boolean",
-			}
-		}
-		delete(fields, continuationField)
-	}
-
 	if queryModel != "" && isAbsentOrEmptyString(fields["model"]) {
 		encoded, err := json.Marshal(queryModel)
 		if err == nil {
@@ -142,7 +127,6 @@ func decodeCreateFrame(data []byte, queryModel string) (decodedFrame, *frameFail
 		fields:                fields,
 		model:                 model,
 		hasPreviousResponseID: hasPreviousResponseID,
-		continuation:          continuation,
 	}, nil
 }
 
@@ -236,7 +220,7 @@ type turnWriter struct {
 	terminalType string
 	// failed 表示本轮已因致命原因收口（错误帧已发），后续写入一律忽略。
 	failed bool
-	// continuation 非空表示本轮带续写标志；成功终态后据此提交下一轮前序快照。
+	// continuation 非空表示本轮可保存连接局部快照；仅成功终态提交。
 	continuation *continuationTurn
 	candidate    *continuationSnapshot
 }
@@ -410,6 +394,7 @@ func (t *turnWriter) fail(code, message string) {
 		return
 	}
 	t.failed = true
+	t.conn.history.clear()
 	t.conn.emitError(code, message)
 	t.conn.log.Info("ws_turn_failed", map[string]any{"sessionId": t.sessionID, "code": code})
 	t.conn.closeWith(websocket.StatusInternalError, code)
