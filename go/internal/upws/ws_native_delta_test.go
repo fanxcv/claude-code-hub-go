@@ -637,3 +637,85 @@ func TestWSNativeDeltaSnapshotBounds(t *testing.T) {
 		t.Fatal("限额内历史应生成快照")
 	}
 }
+
+func TestWSAutoPreviousResponseIDRejectedStaysFull(t *testing.T) {
+	rejection := `{"type":"error","error":{"type":"invalid_request_error","code":"unsupported_parameter","param":"previous_response_id","message":"Unsupported parameter: 'previous_response_id'."}}`
+	upstream := newWSNativeDeltaUpstream(t, func(connID, seq int, frame map[string]any) []string {
+		if _, hasPrevious := frame["previous_response_id"]; hasPrevious {
+			return []string{rejection}
+		}
+		return wsNativeDeltaEvents(fmt.Sprintf("resp_%d_%d", connID, seq), fmt.Sprintf("reply-%d", seq))
+	})
+	dialer := newWSReuseTestDialer()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := WithSession(ctx)
+	headers := http.Header{"Authorization": []string{"Bearer sk-test"}}
+
+	user1 := wsNativeDeltaUser("turn 1")
+	wsNativeDeltaDialRequest(t, dialer, session, Request{
+		EndpointURL: upstream.server.URL + "/v1/responses",
+		Headers:     headers,
+		Body:        wsNativeDeltaBody(t, []json.RawMessage{user1}, nil),
+		SessionID:   "sess-auto-reject",
+		ProviderID:  1,
+		EndpointID:  10,
+		NativeDelta: true,
+	})
+
+	assistant1 := wsNativeDeltaAssistant("resp_1_1", "reply-1")
+	user2 := wsNativeDeltaUser("turn 2")
+	secondOutcome, secondPayload := wsNativeDeltaDialRequest(t, dialer, session, Request{
+		EndpointURL: upstream.server.URL + "/v1/responses",
+		Headers:     headers,
+		Body:        wsNativeDeltaBody(t, []json.RawMessage{user1, assistant1, user2}, nil),
+		SessionID:   "sess-auto-reject",
+		ProviderID:  1,
+		EndpointID:  10,
+		NativeDelta: true,
+	})
+	if !secondOutcome.Reused {
+		t.Fatalf("参数拒绝后的全量恢复应复用原连接: %+v", secondOutcome)
+	}
+	if strings.Contains(secondPayload, "unsupported_parameter") || strings.Contains(secondPayload, `"type":"error"`) {
+		t.Fatalf("明确拒绝帧不得下传: %s", secondPayload)
+	}
+	if !strings.Contains(secondPayload, "reply-3") || !strings.Contains(secondPayload, "resp_1_3") {
+		t.Fatalf("下游应收到同连接全量恢复后的完整流: %s", secondPayload)
+	}
+
+	assistantRecovered := wsNativeDeltaAssistant("resp_1_3", "reply-3")
+	user3 := wsNativeDeltaUser("turn 3")
+	wsNativeDeltaDialRequest(t, dialer, session, Request{
+		EndpointURL: upstream.server.URL + "/v1/responses",
+		Headers:     headers,
+		Body:        wsNativeDeltaBody(t, []json.RawMessage{user1, assistant1, user2, assistantRecovered, user3}, nil),
+		SessionID:   "sess-auto-reject",
+		ProviderID:  1,
+		EndpointID:  10,
+		NativeDelta: true,
+	})
+
+	conns, frames := upstream.snapshot()
+	if conns != 1 || len(frames) != 4 {
+		t.Fatalf("拒绝恢复后应同连接共 4 帧（首轮 full + 增量 + 恢复 full + 下轮直接 full），得到 conns=%d frames=%d", conns, len(frames))
+	}
+	deltaFields, _ := wsNativeDeltaFrame(t, frames[1])
+	if got := wsNativeDeltaFrameString(t, deltaFields, "previous_response_id"); got != "resp_1_1" {
+		t.Fatalf("第二轮应先尝试基于 resp_1_1 的增量，得到 %q", got)
+	}
+	recoveryFields, _ := wsNativeDeltaFrame(t, frames[2])
+	if _, has := recoveryFields["previous_response_id"]; has {
+		t.Fatalf("拒绝后恢复帧必须是 full: %s", frames[2])
+	}
+	if items := wsNativeDeltaFrameInput(t, recoveryFields); len(items) != 3 {
+		t.Fatalf("恢复 full 应带完整 3 项 input，得到 %d", len(items))
+	}
+	thirdFields, _ := wsNativeDeltaFrame(t, frames[3])
+	if _, has := thirdFields["previous_response_id"]; has {
+		t.Fatalf("明确不支持后后续轮不得再试增量: %s", frames[3])
+	}
+	if items := wsNativeDeltaFrameInput(t, thirdFields); len(items) != 5 {
+		t.Fatalf("后续 full 应带完整 5 项 input，得到 %d", len(items))
+	}
+}

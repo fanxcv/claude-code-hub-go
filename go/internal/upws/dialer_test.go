@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -245,6 +246,35 @@ func TestDialWSDowngradesWhenUpgradeRejected(t *testing.T) {
 	now = now.Add(2 * time.Minute)
 	if !dialer.EndpointEligible(server.URL + "/v1/responses") {
 		t.Fatal("缓存过期后应恢复尝试")
+	}
+
+	// 端点级负缓存有容量上界。
+	for index := 0; index < maxUnsupportedEntries+8; index++ {
+		dialer.markUnsupported("http://example.com/v1/responses/" + strconv.Itoa(index))
+	}
+	dialer.mu.Lock()
+	size := len(dialer.unsupported)
+	dialer.mu.Unlock()
+	if size > maxUnsupportedEntries {
+		t.Fatalf("负缓存应有界，实得 %d 条（上界 %d）", size, maxUnsupportedEntries)
+	}
+
+	// 本地请求头非法只属于本次请求，不应把端点记成不支持而污染其他渠道。
+	localDialer := New(Options{
+		ConnectTimeout:  2 * time.Second,
+		HeadersTimeout:  2 * time.Second,
+		BodyIdleTimeout: 2 * time.Second,
+	})
+	localURL := server.URL + "/v1/responses"
+	localOutcome := localDialer.DialWS(context.Background(), Request{
+		EndpointURL: localURL,
+		Headers:     http.Header{"Authorization": []string{"Bearer sk-test\nbad"}},
+	})
+	if localOutcome.Response != nil {
+		t.Fatal("本地请求头非法时不应返回可用响应")
+	}
+	if !localDialer.EndpointEligible(localURL) {
+		t.Fatal("本地认证头错误不应污染端点级负缓存")
 	}
 }
 

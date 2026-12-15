@@ -107,7 +107,10 @@ type frameReader struct {
 	slot *sessionSlot
 	key  string
 	// native 记录本轮真实全量出站信息，用于干净终态后生成连接局部历史快照。
-	native          *nativeBase
+	native *nativeBase
+	// nativeFullOnly 为真表示该上游连接已明确拒绝 previous_response_id 参数，
+	// 连接余下生命周期内只发全量。
+	nativeFullOnly  bool
 	completedID     string
 	completedOutput json.RawMessage
 
@@ -172,6 +175,12 @@ func (r *frameReader) fail() {
 	r.readFailed = true
 	r.mu.Unlock()
 	_ = r.closeNow()
+}
+
+func (r *frameReader) markNativeFullOnly() {
+	r.mu.Lock()
+	r.nativeFullOnly = true
+	r.mu.Unlock()
 }
 
 func (r *frameReader) Read(p []byte) (int, error) {
@@ -308,6 +317,7 @@ func (r *frameReader) Close() error {
 	key := r.key
 	conn := r.conn
 	native := r.native
+	fullOnly := r.nativeFullOnly
 	completedID := r.completedID
 	completedOutput := r.completedOutput
 	errorSeen := r.errorSeen
@@ -318,10 +328,10 @@ func (r *frameReader) Close() error {
 	}
 	if clean && slot != nil {
 		var history *nativeSnapshot
-		if native != nil && completedID != "" && !errorSeen {
+		if !fullOnly && native != nil && completedID != "" && !errorSeen {
 			history = newNativeSnapshot(native, completedID, completedOutput)
 		}
-		slot.put(key, conn, history)
+		slot.put(key, conn, history, fullOnly)
 		return nil
 	}
 	return r.closeNow()

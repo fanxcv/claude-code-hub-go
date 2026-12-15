@@ -44,6 +44,8 @@ const (
 	defaultOriginator = "codex_cli_rs"
 	// defaultUnsupportedTTL 是「端点不支持」短期缓存的出厂 TTL，对齐 Node 的 unsupported-cache。
 	defaultUnsupportedTTL = 5 * time.Minute
+	// maxUnsupportedEntries 是端点级短期缓存的容量上界：满载时淘汰最早到期项，避免长跑进程无限增长。
+	maxUnsupportedEntries = 1024
 	// defaultReadLimit 是单帧上限。coder/websocket 的默认读上限只有 32 KiB，远小于
 	// 一个含思考增量的事件，不显式抬高会在长回答上静默截断连接。
 	defaultReadLimit = 32 << 20
@@ -91,7 +93,7 @@ type Dialer struct {
 
 	mu sync.Mutex
 	// unsupported 是「端点最近失败」的短期缓存：命中即不再尝试 WS（未发起握手）。
-	// 条目按需过期（读时判定），条目数上界是去重后的端点 URL 数。
+	// 条目按需过期（读时判定），容量有界；满载时先清过期再淘汰最早到期项。
 	unsupported map[string]time.Time
 }
 
@@ -127,8 +129,9 @@ type Request struct {
 	// 鉴权头相同，也不复用同一条上游连接。
 	ProviderID int64
 	EndpointID int64
-	// NativeDelta 由接线层按供应商实际 ID 的 ws-delta 显式配置传入（不经请求头）；
-	// 仅在本轮复用同一入口连接上的同一上游 WS 时尝试原生 previous_response_id 增量。
+	// NativeDelta 是接线层传入的内部分层信号（非环境开关、不经请求头）：
+	// 仅在本轮复用同一入口连接上的同一上游 WS 时尝试原生 previous_response_id 增量，
+	// 上游明确不支持时由本包自动降级为全量。
 	NativeDelta bool
 }
 
@@ -174,14 +177,32 @@ func (d *Dialer) EndpointEligible(endpointURL string) bool {
 	return true
 }
 
-// markUnsupported 把端点记入短期缓存。
+// markUnsupported 把端点记入短期缓存（容量有界，过期项先清理）。
 func (d *Dialer) markUnsupported(endpointURL string) {
 	key := endpointKey(endpointURL)
 	if key == "" {
 		return
 	}
 	d.mu.Lock()
-	d.unsupported[key] = d.options.Now().Add(d.options.UnsupportedTTL)
+	now := d.options.Now()
+	for staleKey, until := range d.unsupported {
+		if !now.Before(until) {
+			delete(d.unsupported, staleKey)
+		}
+	}
+	if _, exists := d.unsupported[key]; !exists && len(d.unsupported) >= maxUnsupportedEntries {
+		oldestKey := ""
+		var oldestUntil time.Time
+		for candidateKey, until := range d.unsupported {
+			if oldestKey == "" || until.Before(oldestUntil) {
+				oldestKey, oldestUntil = candidateKey, until
+			}
+		}
+		if oldestKey != "" {
+			delete(d.unsupported, oldestKey)
+		}
+	}
+	d.unsupported[key] = now.Add(d.options.UnsupportedTTL)
 	d.mu.Unlock()
 }
 
@@ -212,10 +233,12 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 	var connectMS *int
 	var history *nativeSnapshot
 	reused := false
+	fullOnly := false
 	if slot != nil {
-		if taken, prior, ok := slot.take(key); ok {
+		if taken, prior, priorFullOnly, ok := slot.take(key); ok {
 			conn = taken
 			history = prior
+			fullOnly = priorFullOnly
 			reused = true
 		}
 	}
@@ -237,7 +260,9 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			d.markUnsupported(req.EndpointURL)
+			if !isLocalHandshakeError(err) {
+				d.markUnsupported(req.EndpointURL)
+			}
 			d.logDowngrade("upws.ws_handshake_rejected", req.EndpointURL, reason, err)
 			return Outcome{Attempted: true, Reason: reason, Err: err, ConnectMS: connectMS}
 		}
@@ -252,6 +277,7 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 		bodyIdleTimeout: d.resolveBodyIdleTimeout(),
 		slot:            slot,
 		key:             key,
+		nativeFullOnly:  fullOnly,
 	}
 	reader.setStop(context.AfterFunc(ctx, func() {
 		reader.mu.Lock()
@@ -263,7 +289,7 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 	effectiveBody := req.Body
 	deltaAttempted := false
 	if req.NativeDelta {
-		if reused && history != nil {
+		if reused && history != nil && !fullOnly {
 			delta, base, used, reason := buildNativeDelta(req.Body, history)
 			reader.native = base
 			if used {
@@ -273,6 +299,8 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 			} else {
 				d.logNativeDelta("full", reason, len(req.Body), req.ProviderID)
 			}
+		} else if fullOnly {
+			d.logNativeDelta("full", "previous_response_id_unsupported", len(req.Body), req.ProviderID)
 		} else {
 			base, reason := parseNativeBase(req.Body)
 			reader.native = base
@@ -284,6 +312,7 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 	}
 
 	frame, err := createFrame(effectiveBody)
+	localFrameError := err != nil
 	sent := false
 	if err == nil {
 		sent = true
@@ -292,17 +321,13 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 	if err == nil {
 		var first []byte
 		first, err = reader.prime()
-		if err == nil && deltaAttempted && isPreviousResponseNotFoundFrame(first) {
-			d.logNativeDelta("miss", "previous_response_not_found", len(req.Body), req.ProviderID)
-			reader.resetBeforeFirstEvent()
-			fullFrame, fullErr := createFrame(req.Body)
-			if fullErr == nil {
-				fullErr = d.writeWSFrame(ctx, conn, fullFrame)
-			}
-			if fullErr != nil {
-				err = fullErr
-			} else {
-				_, err = reader.prime()
+		if err == nil && deltaAttempted {
+			if reason, unsupported := nativeDeltaRejectionReason(first); reason != "" {
+				if unsupported {
+					reader.markNativeFullOnly()
+				}
+				d.logNativeDelta("miss", reason, len(req.Body), req.ProviderID)
+				err = d.recoverNativeDeltaFull(ctx, conn, reader, req.Body)
 			}
 		}
 	}
@@ -319,7 +344,9 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 			reason = DowngradeClosedBeforeFirstEvent
 		}
 		if !reused {
-			d.markUnsupported(req.EndpointURL)
+			if !localFrameError {
+				d.markUnsupported(req.EndpointURL)
+			}
 			d.logDowngrade("upws.ws_failed_before_first_event", req.EndpointURL, reason, err)
 		}
 		return Outcome{
@@ -384,6 +411,19 @@ func (d *Dialer) writeWSFrame(ctx context.Context, conn *websocket.Conn, frame [
 	writeCtx, cancelWrite := context.WithTimeout(ctx, d.resolveHeadersTimeout())
 	defer cancelWrite()
 	return conn.Write(writeCtx, websocket.MessageText, frame)
+}
+
+func (d *Dialer) recoverNativeDeltaFull(ctx context.Context, conn *websocket.Conn, reader *frameReader, body []byte) error {
+	reader.resetBeforeFirstEvent()
+	fullFrame, err := createFrame(body)
+	if err != nil {
+		return err
+	}
+	if err := d.writeWSFrame(ctx, conn, fullFrame); err != nil {
+		return err
+	}
+	_, err = reader.prime()
+	return err
 }
 
 func (d *Dialer) logNativeDelta(outcome, reason string, size int, providerID int64) {
@@ -479,4 +519,13 @@ func isCleanClose(err error) bool {
 		return false
 	}
 	return closeErr.Code == websocket.StatusNormalClosure || closeErr.Code == websocket.StatusGoingAway
+}
+
+// isLocalHandshakeError 判定握手前的本地请求构造错误（例如鉴权头含非法字符）：
+// 它只说明本次请求的头不合法，不代表端点不支持 WS，不能写入端点级负缓存污染其他渠道。
+func isLocalHandshakeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "invalid header")
 }

@@ -346,14 +346,116 @@ func isPreviousResponseNotFoundFrame(frame []byte) bool {
 	if !ok {
 		return false
 	}
-	var eventType string
-	if raw, present := fields["type"]; present {
-		_ = json.Unmarshal(raw, &eventType)
-	}
+	eventType := rawJSONStringField(fields, "type")
 	if eventType != "error" && eventType != "response.failed" {
 		return false
 	}
-	return errorCodeEquals(fields, "previous_response_not_found")
+	if errorCodeEquals(fields, "previous_response_not_found") {
+		return true
+	}
+	return matchErrorObject(fields, objectHasPreviousResponseNotFoundMessage)
+}
+
+// nativeDeltaRejectionReason 判定增量的首帧是否是可安全全量恢复的明确拒绝。
+// 第二个返回值标记该连接是否应短期降级为始终全量（参数明确不支持）。
+func nativeDeltaRejectionReason(frame []byte) (string, bool) {
+	if isPreviousResponseNotFoundFrame(frame) {
+		return "previous_response_not_found", false
+	}
+	if isPreviousResponseIDRejectedFrame(frame) {
+		return "previous_response_id_rejected", true
+	}
+	return "", false
+}
+
+func isPreviousResponseIDRejectedFrame(frame []byte) bool {
+	fields, ok := parseJSONObject(frame)
+	if !ok {
+		return false
+	}
+	eventType := rawJSONStringField(fields, "type")
+	if eventType != "error" && eventType != "response.failed" {
+		return false
+	}
+	return matchErrorObject(fields, objectRejectsPreviousResponseID)
+}
+
+func matchErrorObject(fields map[string]json.RawMessage, match func(map[string]json.RawMessage) bool) bool {
+	if match(fields) {
+		return true
+	}
+	if raw, present := fields["error"]; present {
+		if nested, ok := parseJSONObject(raw); ok && matchErrorObject(nested, match) {
+			return true
+		}
+	}
+	if raw, present := fields["response"]; present {
+		if response, ok := parseJSONObject(raw); ok {
+			if rawError, has := response["error"]; has {
+				if nested, ok := parseJSONObject(rawError); ok && matchErrorObject(nested, match) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func objectHasPreviousResponseNotFoundMessage(fields map[string]json.RawMessage) bool {
+	message := strings.ToLower(rawJSONStringField(fields, "message"))
+	if message == "" {
+		return false
+	}
+	namesResponse := strings.Contains(message, "previous_response_id") || strings.Contains(message, "previous response")
+	return namesResponse && (strings.Contains(message, "not found") || strings.Contains(message, "does not exist"))
+}
+
+func objectRejectsPreviousResponseID(fields map[string]json.RawMessage) bool {
+	param := strings.ToLower(strings.TrimSpace(rawJSONStringField(fields, "param")))
+	code := strings.ToLower(strings.TrimSpace(rawJSONStringField(fields, "code")))
+	message := strings.ToLower(rawJSONStringField(fields, "message"))
+	namesParameter := param == "previous_response_id" ||
+		strings.Contains(message, "previous_response_id") ||
+		strings.Contains(code, "previous_response_id")
+	if !namesParameter {
+		return false
+	}
+	return rejectionText(code) || rejectionText(message)
+}
+
+func rejectionText(text string) bool {
+	if text == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"unsupported",
+		"not support",
+		"n't support",
+		"unknown",
+		"unrecognized",
+		"unexpected",
+		"not permit",
+		"not allow",
+		"extra inputs are not permitted",
+		"invalid parameter",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func rawJSONStringField(fields map[string]json.RawMessage, key string) string {
+	raw, present := fields[key]
+	if !present {
+		return ""
+	}
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	return value
 }
 
 func errorCodeEquals(fields map[string]json.RawMessage, want string) bool {
