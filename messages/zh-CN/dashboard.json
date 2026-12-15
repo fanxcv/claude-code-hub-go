@@ -904,6 +904,66 @@
       "refreshing": "刷新中...",
       "noActiveSessions": "暂无活跃 Session"
     },
+    "activity": {
+      "label": "本次请求",
+      "stage": {
+        "routing": "选路中",
+        "waiting_upstream": "等待上游",
+        "streaming": "流式接收",
+        "completed": "已完成",
+        "error": "失败"
+      },
+      "callKind": {
+        "normal": "普通调用",
+        "compaction": "压缩调用"
+      },
+      "fields": {
+        "provider": "实际供应商",
+        "model": "当前模型",
+        "client": "客户端",
+        "upstream": "上游",
+        "handshake": "握手",
+        "attempts": "尝试",
+        "retries": "重试",
+        "firstByte": "首字节",
+        "ttft": "首 Token",
+        "duration": "本次耗时",
+        "outputTokens": "输出 Tokens",
+        "tps": "TPS",
+        "responseBytes": "响应大小",
+        "cost": "成本"
+      },
+      "transports": {
+        "http": "HTTP",
+        "websocket": "WebSocket"
+      },
+      "upstream": {
+        "reused": "复用 WS",
+        "connected": "WS 已连接",
+        "attempted": "已尝试 WS",
+        "notAttempted": "未尝试 WS",
+        "downgraded": "HTTP（WS 已降级）"
+      },
+      "downgradeReasons": {
+        "setting_disabled": "WebSocket 未启用",
+        "provider_not_codex": "供应商不支持 WebSocket",
+        "endpoint_ws_unsupported_cached": "端点不支持 WebSocket（已缓存）",
+        "ws_upgrade_rejected": "WebSocket 升级被拒绝",
+        "ws_closed_before_first_event": "WebSocket 在首事件前关闭",
+        "ws_module_unavailable": "WebSocket 模块不可用",
+        "ws_not_yet_implemented": "WebSocket 尚未实现",
+        "ws_error_pre_first_event": "WebSocket 在首事件前出错"
+      },
+      "relations": {
+        "parent": "父会话",
+        "forkedFrom": "分叉自",
+        "child": "子会话",
+        "fork": "分叉"
+      },
+      "values": {
+        "tps": "{value} tok/s"
+      }
+    },
     "pagination": {
       "total": "个"
     },

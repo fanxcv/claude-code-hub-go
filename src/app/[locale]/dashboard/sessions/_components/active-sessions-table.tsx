@@ -2,7 +2,7 @@
 
 import { Circle, Eye, XCircle } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertDialog,
@@ -38,6 +38,7 @@ import type { CurrencyCode } from "@/lib/utils/currency";
 import { formatCurrency } from "@/lib/utils/currency";
 import { formatSessionDuration } from "@/lib/utils/performance-formatter";
 import type { ActiveSessionInfo } from "@/types/session";
+import { SessionActivityDetails } from "./session-activity-details";
 
 interface ActiveSessionsTableProps {
   sessions: ActiveSessionInfo[];
@@ -354,78 +355,94 @@ export function ActiveSessionsTable({
               </TableRow>
             ) : (
               sortedSessions.map((session) => (
-                <TableRow key={session.sessionId}>
-                  {showSelection && (
-                    <TableCell>
-                      <Checkbox
-                        aria-label={t("actions.selectSessionLabel")}
-                        checked={selectedIdsSet.has(session.sessionId)}
-                        onCheckedChange={(checked) =>
-                          toggleSelection(session.sessionId, Boolean(checked))
-                        }
-                        disabled={isBatchTerminating}
-                      />
+                <Fragment key={session.sessionId}>
+                  <TableRow id={session.activity ? `session-${session.sessionId}` : undefined}>
+                    {showSelection && (
+                      <TableCell>
+                        <Checkbox
+                          aria-label={t("actions.selectSessionLabel")}
+                          checked={selectedIdsSet.has(session.sessionId)}
+                          onCheckedChange={(checked) =>
+                            toggleSelection(session.sessionId, Boolean(checked))
+                          }
+                          disabled={isBatchTerminating}
+                        />
+                      </TableCell>
+                    )}
+                    <TableCell className="font-mono text-xs">
+                      {(session.sessionFingerprint ?? session.sessionId).substring(0, 16)}...
                     </TableCell>
-                  )}
-                  <TableCell className="font-mono text-xs">
-                    {(session.sessionFingerprint ?? session.sessionId).substring(0, 16)}...
-                  </TableCell>
-                  <TableCell className="text-center">
-                    <SessionStatusCell session={session} inactive={inactive} />
-                  </TableCell>
-                  <TableCell>{session.userName}</TableCell>
-                  <TableCell className="font-mono text-xs">{session.keyName}</TableCell>
-                  <TableCell
-                    className="max-w-[120px] truncate"
-                    title={session.providerName || undefined}
-                  >
-                    {session.providerName || "-"}
-                  </TableCell>
-                  <TableCell
-                    className="font-mono text-xs max-w-[150px] truncate"
-                    title={session.model || undefined}
-                  >
-                    {session.model || "-"}
-                  </TableCell>
-                  <TableCell className="text-center">
-                    <Badge variant="secondary" className="font-mono">
-                      {session.requestCount || 1}
-                    </Badge>
-                  </TableCell>
-                  <TableCell className="text-right font-mono text-xs">
-                    {session.inputTokens?.toLocaleString() || "-"}
-                  </TableCell>
-                  <TableCell className="text-right font-mono text-xs">
-                    {session.outputTokens?.toLocaleString() || "-"}
-                  </TableCell>
-                  <TableCell className="text-right font-mono text-xs">
-                    {session.costUsd ? formatCurrency(session.costUsd, currencyCode, 6) : "-"}
-                  </TableCell>
-                  <TableCell className="text-right font-mono text-xs">
-                    {formatSessionDuration(session.durationMs)}
-                  </TableCell>
-                  <TableCell className="text-center">
-                    <div className="flex items-center gap-2 justify-center">
-                      <Link href={`/dashboard/sessions/${session.sessionId}/messages`}>
-                        <Button variant="ghost" size="sm">
-                          <Eye className="h-4 w-4 mr-1" />
-                          {t("actions.view")}
-                        </Button>
-                      </Link>
-                      {!inactive && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setSessionToTerminate(session.sessionId)}
-                          disabled={isTerminatingSingle}
-                        >
-                          <XCircle className="h-4 w-4 mr-1" />
-                          {t("actions.terminate")}
-                        </Button>
-                      )}
-                    </div>
-                  </TableCell>
-                </TableRow>
+                    <TableCell className="text-center">
+                      <SessionStatusCell session={session} inactive={inactive} />
+                    </TableCell>
+                    <TableCell>{session.userName}</TableCell>
+                    <TableCell className="font-mono text-xs">{session.keyName}</TableCell>
+                    <TableCell
+                      className="max-w-[120px] truncate"
+                      title={session.providerName || undefined}
+                    >
+                      {session.providerName || "-"}
+                    </TableCell>
+                    <TableCell
+                      className="font-mono text-xs max-w-[150px] truncate"
+                      title={session.model || undefined}
+                    >
+                      {session.model || "-"}
+                    </TableCell>
+                    <TableCell className="text-center">
+                      <Badge variant="secondary" className="font-mono">
+                        {session.requestCount || 1}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      {session.inputTokens?.toLocaleString() || "-"}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      {session.outputTokens?.toLocaleString() || "-"}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      {session.costUsd ? formatCurrency(session.costUsd, currencyCode, 6) : "-"}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      {formatSessionDuration(session.durationMs)}
+                    </TableCell>
+                    <TableCell className="text-center">
+                      <div className="flex items-center gap-2 justify-center">
+                        <Link href={`/dashboard/sessions/${session.sessionId}/messages`}>
+                          <Button variant="ghost" size="sm">
+                            <Eye className="h-4 w-4 mr-1" />
+                            {t("actions.view")}
+                          </Button>
+                        </Link>
+                        {!inactive && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setSessionToTerminate(session.sessionId)}
+                            disabled={isTerminatingSingle}
+                          >
+                            <XCircle className="h-4 w-4 mr-1" />
+                            {t("actions.terminate")}
+                          </Button>
+                        )}
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                  {session.activity ? (
+                    <TableRow className="bg-muted/20 hover:bg-muted/20">
+                      <TableCell
+                        colSpan={totalColumns}
+                        className="px-3 py-2 align-top whitespace-normal"
+                      >
+                        <SessionActivityDetails
+                          session={session}
+                          sessions={sortedSessions}
+                          currencyCode={currencyCode}
+                        />
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </Fragment>
               ))
             )}
           </TableBody>

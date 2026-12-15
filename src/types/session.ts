@@ -1,3 +1,46 @@
+export type SessionActivityStage =
+  | "routing"
+  | "waiting_upstream"
+  | "streaming"
+  | "completed"
+  | "error";
+
+export type SessionActivityCallKind = "normal" | "compaction";
+
+export type SessionActivityClientTransport = "http" | "websocket";
+
+/**
+ * 当前/最近一次请求的活动轨迹（列表行上的可选字段；缺数据时字段省略，不输出假 0）
+ */
+export interface SessionActivity {
+  stage: SessionActivityStage;
+  callKind?: SessionActivityCallKind;
+  startedAt?: number;
+  updatedAt?: number;
+  providerId?: number;
+  providerName?: string;
+  model?: string;
+  clientTransport?: SessionActivityClientTransport;
+  upstreamWsAttempted?: boolean;
+  upstreamWsConnected?: boolean;
+  upstreamWsReused?: boolean;
+  upstreamWsConnectMs?: number;
+  downgradedToHttp?: boolean;
+  downgradeReason?: string;
+  attempts?: number;
+  retries?: number;
+  ttftMs?: number;
+  firstByteMs?: number;
+  durationMs?: number;
+  outputTokens?: number;
+  tokensPerSecond?: number;
+  responseBytes?: number;
+  threadId?: string;
+  parentThreadId?: string;
+  forkedFromThreadId?: string;
+  turnId?: string;
+}
+
 /**
  * 活跃 Session 详细信息
  * 用于实时监控当前正在运行的请求（显示聚合总量）
@@ -40,6 +83,7 @@ export interface ActiveSessionInfo {
   concurrentCount?: number; // 并发请求数（用于实时状态计算）
   sessionIdentityKind?: "session_id" | "prefix_affinity";
   sessionFingerprint?: string | null;
+  activity?: SessionActivity;
 }
 
 export interface SessionIdentityMetadata {

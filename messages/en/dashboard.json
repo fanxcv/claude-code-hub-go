@@ -904,6 +904,66 @@
       "refreshing": "Refreshing...",
       "noActiveSessions": "No active sessions"
     },
+    "activity": {
+      "label": "Latest request",
+      "stage": {
+        "routing": "Routing",
+        "waiting_upstream": "Waiting upstream",
+        "streaming": "Streaming",
+        "completed": "Completed",
+        "error": "Error"
+      },
+      "callKind": {
+        "normal": "Normal call",
+        "compaction": "Compaction"
+      },
+      "fields": {
+        "provider": "Route provider",
+        "model": "Route model",
+        "client": "Client",
+        "upstream": "Upstream",
+        "handshake": "Handshake",
+        "attempts": "Attempts",
+        "retries": "Retries",
+        "firstByte": "First byte",
+        "ttft": "TTFT",
+        "duration": "Request duration",
+        "outputTokens": "Output tokens",
+        "tps": "TPS",
+        "responseBytes": "Response size",
+        "cost": "Cost"
+      },
+      "transports": {
+        "http": "HTTP",
+        "websocket": "WebSocket"
+      },
+      "upstream": {
+        "reused": "WS reused",
+        "connected": "WS connected",
+        "attempted": "WS attempted",
+        "notAttempted": "WS not attempted",
+        "downgraded": "HTTP (WS downgraded)"
+      },
+      "downgradeReasons": {
+        "setting_disabled": "WebSocket disabled",
+        "provider_not_codex": "Provider does not support WebSocket",
+        "endpoint_ws_unsupported_cached": "Endpoint does not support WebSocket (cached)",
+        "ws_upgrade_rejected": "WebSocket upgrade rejected",
+        "ws_closed_before_first_event": "WebSocket closed before first event",
+        "ws_module_unavailable": "WebSocket module unavailable",
+        "ws_not_yet_implemented": "WebSocket not implemented",
+        "ws_error_pre_first_event": "WebSocket error before first event"
+      },
+      "relations": {
+        "parent": "Parent",
+        "forkedFrom": "Forked from",
+        "child": "Child",
+        "fork": "Fork"
+      },
+      "values": {
+        "tps": "{value} tok/s"
+      }
+    },
     "pagination": {
       "total": "total"
     },
