@@ -213,6 +213,127 @@ func TestWSReuseIdentityIncludesProxyEnvironment(t *testing.T) {
 	}
 }
 
+// wsIdleTestTimer 是可控的过期计时器：不启协程，按测试驱动触发回调。
+type wsIdleTestTimer struct {
+	fn      func()
+	stopped bool
+	ran     bool
+}
+
+func (t *wsIdleTestTimer) Stop() bool {
+	if t.stopped || t.ran {
+		return false
+	}
+	t.stopped = true
+	return true
+}
+
+func (t *wsIdleTestTimer) isStopped() bool {
+	return t.stopped
+}
+
+func (t *wsIdleTestTimer) fire() bool {
+	return t.fireTimer(true)
+}
+
+// fireStale 模拟回调在 Stop 前已排队、延迟到新归还之后才执行。
+func (t *wsIdleTestTimer) fireStale() bool {
+	return t.fireTimer(false)
+}
+
+func (t *wsIdleTestTimer) fireTimer(requireRunning bool) bool {
+	if t.ran || (requireRunning && t.stopped) {
+		return false
+	}
+	t.ran = true
+	t.fn()
+	return true
+}
+
+func TestWSReuseIdleExpiryAndLease(t *testing.T) {
+	upstream := newWSReuseTestUpstream(t)
+	dialer := newWSReuseTestDialer()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	slot := newSessionSlot(defaultIdleTTL)
+	var timers []*wsIdleTestTimer
+	slot.afterFunc = func(delay time.Duration, fn func()) idleTimer {
+		if delay != defaultIdleTTL {
+			t.Errorf("空闲连接 TTL 应为 %s，实得 %s", defaultIdleTTL, delay)
+		}
+		timer := &wsIdleTestTimer{fn: fn}
+		timers = append(timers, timer)
+		return timer
+	}
+	session := withSessionSlot(ctx, slot)
+	req := wsReuseTestRequest(upstream.server.URL + "/v1/responses")
+
+	first := wsReuseTestCleanDial(t, dialer, session, req)
+	if first.Reused {
+		t.Fatalf("首轮应为新建连接: %+v", first)
+	}
+	if len(timers) != 1 {
+		t.Fatalf("归还空闲连接时应挂过期计时器，实得 %d", len(timers))
+	}
+	if !timers[0].fire() {
+		t.Fatal("空闲计时器应可触发")
+	}
+	select {
+	case <-upstream.closedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("空闲连接超过 TTL 后未被关闭")
+	}
+
+	second := wsReuseTestCleanDial(t, dialer, session, req)
+	if second.Reused {
+		t.Fatalf("过期关闭后应重新建连: %+v", second)
+	}
+	if got := upstream.upgrades.Load(); got != 2 {
+		t.Fatalf("过期后应有一次新握手，握手数=%d", got)
+	}
+	if len(timers) != 2 {
+		t.Fatalf("第二条连接归还后应挂计时器，实得 %d", len(timers))
+	}
+
+	leased := wsReuseTestCleanDial(t, dialer, session, req)
+	if !leased.Reused {
+		t.Fatalf("TTL 内应复用空闲连接: %+v", leased)
+	}
+	if !timers[1].isStopped() {
+		t.Fatal("取走空闲连接时应撤销其过期计时器")
+	}
+	if len(timers) != 3 {
+		t.Fatalf("租借后归还应挂新计时器，实得 %d", len(timers))
+	}
+
+	if !timers[1].fireStale() {
+		t.Fatal("旧计时器回调应可模拟触发")
+	}
+	if got := upstream.closed.Load(); got != 1 {
+		t.Fatalf("旧计时器不得关闭已重新归还的连接，已关闭=%d", got)
+	}
+
+	again := wsReuseTestCleanDial(t, dialer, session, req)
+	if !again.Reused {
+		t.Fatalf("旧计时器误触发后连接仍应可租借复用: %+v", again)
+	}
+	if len(timers) != 4 {
+		t.Fatalf("再次归还后应挂新计时器，实得 %d", len(timers))
+	}
+	if !timers[3].fire() {
+		t.Fatal("新计时器应可触发")
+	}
+	select {
+	case <-upstream.closedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("空闲连接超过 TTL 后未被关闭")
+	}
+	if got := upstream.upgrades.Load(); got != 2 {
+		t.Fatalf("复用到过期为止不应新增握手，握手数=%d", got)
+	}
+}
+
 func TestWSReuseCancelSessionClosesIdleSocket(t *testing.T) {
 	upstream := newWSReuseTestUpstream(t)
 	dialer := newWSReuseTestDialer()

@@ -11,9 +11,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 )
+
+// defaultIdleTTL 是槽内空闲连接的最长保留时间。
+const defaultIdleTTL = 30 * time.Second
 
 // sessionContextKey 是连接级上游 WS 会话槽的上下文键。
 // 槽只挂在入口连接的生命周期 ctx 上，不按用户可控的 session_id 共享。
@@ -31,7 +35,11 @@ func WithSession(ctx context.Context) context.Context {
 	if sessionSlotFromContext(ctx) != nil {
 		return ctx
 	}
-	slot := &sessionSlot{}
+	return withSessionSlot(ctx, newSessionSlot(defaultIdleTTL))
+}
+
+// withSessionSlot 绑定既有槽，供同包测试注入可控 TTL 与计时器。
+func withSessionSlot(ctx context.Context, slot *sessionSlot) context.Context {
 	context.AfterFunc(ctx, slot.close)
 	return context.WithValue(ctx, sessionContextKey{}, slot)
 }
@@ -44,17 +52,42 @@ func sessionSlotFromContext(ctx context.Context) *sessionSlot {
 	return slot
 }
 
+type idleTimer interface {
+	Stop() bool
+}
+
 // idleWS 是槽内至多的一条空闲连接及其身份键。
 type idleWS struct {
-	key  string
-	conn *websocket.Conn
+	key   string
+	conn  *websocket.Conn
+	timer idleTimer
+}
+
+func (i *idleWS) stopTimer() {
+	if i != nil && i.timer != nil {
+		i.timer.Stop()
+	}
 }
 
 // sessionSlot 是一条入站连接上的有界 socket 槽（最多保留一条空闲连接）。
 type sessionSlot struct {
-	mu     sync.Mutex
-	idle   *idleWS
-	closed bool
+	mu        sync.Mutex
+	idle      *idleWS
+	closed    bool
+	idleTTL   time.Duration
+	afterFunc func(time.Duration, func()) idleTimer
+}
+
+func newSessionSlot(idleTTL time.Duration) *sessionSlot {
+	if idleTTL <= 0 {
+		idleTTL = defaultIdleTTL
+	}
+	return &sessionSlot{
+		idleTTL: idleTTL,
+		afterFunc: func(delay time.Duration, fn func()) idleTimer {
+			return time.AfterFunc(delay, fn)
+		},
+	}
 }
 
 func (s *sessionSlot) close() {
@@ -66,10 +99,26 @@ func (s *sessionSlot) close() {
 	s.closed = true
 	idle := s.idle
 	s.idle = nil
+	if idle != nil {
+		idle.stopTimer()
+	}
 	s.mu.Unlock()
 	if idle != nil {
 		_ = idle.conn.CloseNow()
 	}
+}
+
+// expireIdle 只关闭仍留在槽里的同一条空闲连接；
+// 该连接若已被取走、槽已关闭或已被新归还者替换，旧计时器不做任何事。
+func (s *sessionSlot) expireIdle(target *idleWS) {
+	s.mu.Lock()
+	if s.closed || s.idle != target {
+		s.mu.Unlock()
+		return
+	}
+	s.idle = nil
+	s.mu.Unlock()
+	_ = target.conn.CloseNow()
 }
 
 // take 取出可复用的空闲连接；身份不同时关闭旧连接并返回 nil（调用方新建）。
@@ -84,6 +133,7 @@ func (s *sessionSlot) take(key string) (*websocket.Conn, bool) {
 	}
 	idle := s.idle
 	s.idle = nil
+	idle.stopTimer()
 	s.mu.Unlock()
 	if idle.key != key {
 		_ = idle.conn.CloseNow()
@@ -103,8 +153,24 @@ func (s *sessionSlot) put(key string, conn *websocket.Conn) {
 		_ = conn.CloseNow()
 		return
 	}
-	s.idle = &idleWS{key: key, conn: conn}
+	idle := &idleWS{key: key, conn: conn}
+	s.idle = idle
+	s.armIdle(idle)
 	s.mu.Unlock()
+}
+
+func (s *sessionSlot) armIdle(idle *idleWS) {
+	after := s.afterFunc
+	if after == nil {
+		after = func(delay time.Duration, fn func()) idleTimer {
+			return time.AfterFunc(delay, fn)
+		}
+	}
+	ttl := s.idleTTL
+	if ttl <= 0 {
+		ttl = defaultIdleTTL
+	}
+	idle.timer = after(ttl, func() { s.expireIdle(idle) })
 }
 
 // identityKey 给出一条连接的隔离身份：provider / endpoint / 目标 URL /
