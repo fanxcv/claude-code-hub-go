@@ -206,6 +206,8 @@ type connection struct {
 	remoteAddr string
 	// baseHeaders 是剥掉逐跳/内部头之后的客户端握手头，逐轮复用。
 	baseHeaders http.Header
+	// history 是连接局部的续写快照；不跨 socket，也不按请求头或 session id 共享。
+	history continuationHistory
 
 	mu           sync.Mutex
 	pending      []queuedFrame

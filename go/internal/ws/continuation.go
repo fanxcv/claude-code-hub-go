@@ -1,0 +1,372 @@
+package ws
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// 续写协议只认顶层布尔标志；首轮与全量轮替也必须带它，才启用连接局部历史展开。
+const (
+	continuationField     = "cch_continuation"
+	previousResponseField = "previous_response_id"
+
+	// 快照同时按字节与条目数设限：超限时不保存并丢弃旧链，避免单连接无限增长。
+	maxContinuationSnapshotBytes = 4 * 1024 * 1024
+	maxContinuationItems         = 4096
+)
+
+// decodedFrame 是校验并改写后的 response.create 帧字段。
+type decodedFrame struct {
+	fields                map[string]json.RawMessage
+	model                 string
+	hasPreviousResponseID bool
+	continuation          bool
+}
+
+// continuationTurn 记录本轮展开后的完整输入，供成功终态后生成新快照。
+type continuationTurn struct {
+	model      string
+	input      json.RawMessage
+	inputValid bool
+}
+
+// continuationSnapshot 是单条连接最近一次完整成功轮次的快照。
+type continuationSnapshot struct {
+	responseID string
+	model      string
+	input      json.RawMessage
+	output     json.RawMessage
+	items      int
+	bytes      int
+}
+
+// continuationHistory 只存在于 connection 内：严禁跨 socket，也不按请求头或 session id 共享。
+type continuationHistory struct {
+	latest *continuationSnapshot
+}
+
+func (h *continuationHistory) clear() {
+	h.latest = nil
+}
+
+func (h *continuationHistory) lookup(responseID, model string) (*continuationSnapshot, string) {
+	snapshot := h.latest
+	if snapshot == nil {
+		return nil, "missing"
+	}
+	if snapshot.responseID != responseID {
+		return nil, "not_latest"
+	}
+	if snapshot.model != model {
+		return nil, "model_mismatch"
+	}
+	return snapshot, ""
+}
+
+func (h *continuationHistory) commit(snapshot *continuationSnapshot) {
+	h.latest = snapshot
+}
+
+// prepareTurn 处理续写标志并返回最终交给既有数据面的帧正文。
+func (c *connection) prepareTurn(frame decodedFrame) ([]byte, *continuationTurn, *frameFailure) {
+	if !frame.continuation {
+		c.history.clear()
+		return encodeFrameFields(frame.fields, nil)
+	}
+
+	inputRaw, inputPresent := frame.fields["input"]
+	previousRaw, previousPresent := frame.fields[previousResponseField]
+	if previousPresent && isJSONNull(previousRaw) {
+		previousPresent = false
+		delete(frame.fields, previousResponseField)
+	}
+
+	if !previousPresent {
+		var snapshotInput json.RawMessage
+		if inputPresent && isContinuationInput(inputRaw) {
+			snapshotInput = cloneRaw(inputRaw)
+		}
+		c.history.clear()
+		c.logContinuation("full", "", 0, 0)
+		turn := &continuationTurn{model: frame.model, input: snapshotInput, inputValid: snapshotInput != nil}
+		return encodeFrameFields(frame.fields, turn)
+	}
+
+	var previousID string
+	if err := json.Unmarshal(previousRaw, &previousID); err != nil || strings.TrimSpace(previousID) == "" {
+		c.history.clear()
+		c.logContinuation("miss", "invalid_previous_response_id", 0, 0)
+		return nil, nil, previousNotFoundFailure()
+	}
+
+	snapshot, reason := c.history.lookup(previousID, frame.model)
+	if snapshot == nil {
+		c.history.clear()
+		c.logContinuation("miss", reason, 0, 0)
+		return nil, nil, previousNotFoundFailure()
+	}
+	if !inputPresent || !isInputArray(inputRaw) {
+		c.history.clear()
+		c.logContinuation("invalid", "invalid_input", 0, 0)
+		return nil, nil, &frameFailure{
+			code:    "invalid_continuation",
+			message: "Continuation input must be an array",
+		}
+	}
+
+	expanded, items, err := expandContinuationInput(snapshot, inputRaw)
+	if err != nil {
+		c.history.clear()
+		c.logContinuation("invalid", "expand_failed", 0, 0)
+		return nil, nil, &frameFailure{
+			code:    "invalid_continuation",
+			message: "Failed to expand continuation input",
+		}
+	}
+
+	frame.fields["input"] = expanded
+	delete(frame.fields, previousResponseField)
+	// 旧链在展开后立即作废；只有本轮完整成功才会在 finish 中提交新快照。
+	c.history.clear()
+	c.logContinuation("hit", "", len(expanded), items)
+	turn := &continuationTurn{model: frame.model, input: expanded, inputValid: true}
+	return encodeFrameFields(frame.fields, turn)
+}
+
+func encodeFrameFields(fields map[string]json.RawMessage, turn *continuationTurn) ([]byte, *continuationTurn, *frameFailure) {
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return nil, nil, &frameFailure{
+			code:    "invalid_frame",
+			message: fmt.Sprintf("Frame could not be re-encoded: %s", err.Error()),
+		}
+	}
+	return encoded, turn, nil
+}
+
+func previousNotFoundFailure() *frameFailure {
+	return &frameFailure{
+		code:    "previous_response_not_found",
+		message: "Previous response is not available for continuation",
+	}
+}
+
+func (c *connection) logContinuation(outcome, reason string, expandedBytes, items int) {
+	fields := map[string]any{
+		"sessionId":     c.sessionID,
+		"outcome":       outcome,
+		"hit":           outcome == "hit",
+		"expandedBytes": expandedBytes,
+	}
+	if reason != "" {
+		fields["reason"] = reason
+	}
+	if items > 0 {
+		fields["items"] = items
+	}
+	c.log.Info("ws_continuation", fields)
+}
+
+func (t *turnWriter) captureSSECompleted(data []byte) {
+	if t.continuation == nil {
+		return
+	}
+	var envelope struct {
+		Response json.RawMessage `json:"response"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		t.candidate = nil
+		return
+	}
+	t.captureResponseObject(envelope.Response)
+}
+
+func (t *turnWriter) captureResponseObject(raw json.RawMessage) {
+	if t.continuation == nil || !t.continuation.inputValid {
+		t.candidate = nil
+		return
+	}
+	responseID, output, ok := parseCompletedResponseObject(raw)
+	if !ok {
+		t.candidate = nil
+		return
+	}
+	t.candidate = newContinuationSnapshot(responseID, t.continuation.model, t.continuation.input, output)
+}
+
+func (t *turnWriter) commitContinuation() {
+	if t.failed || t.continuation == nil || t.terminalType != "response.completed" || t.candidate == nil {
+		t.conn.history.clear()
+		return
+	}
+	t.conn.history.commit(t.candidate)
+}
+
+func parseCompletedResponseObject(raw json.RawMessage) (string, json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", nil, false
+	}
+	var response map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &response); err != nil || response == nil {
+		return "", nil, false
+	}
+	if statusRaw, ok := response["status"]; ok && !isJSONNull(statusRaw) {
+		var status string
+		if json.Unmarshal(statusRaw, &status) != nil || status != "completed" {
+			return "", nil, false
+		}
+	}
+	idRaw, ok := response["id"]
+	if !ok {
+		return "", nil, false
+	}
+	var responseID string
+	if json.Unmarshal(idRaw, &responseID) != nil || strings.TrimSpace(responseID) == "" {
+		return "", nil, false
+	}
+	output, ok := response["output"]
+	if !ok || !isOutputItems(output) {
+		return "", nil, false
+	}
+	return responseID, output, true
+}
+
+func newContinuationSnapshot(responseID, model string, input, output json.RawMessage) *continuationSnapshot {
+	if strings.TrimSpace(responseID) == "" || !isContinuationInput(input) || !isOutputItems(output) {
+		return nil
+	}
+	inputCopy := cloneRaw(input)
+	outputCopy := cloneRaw(output)
+	totalItems := continuationItemCount(inputCopy) + continuationItemCount(outputCopy)
+	totalBytes := len(responseID) + len(inputCopy) + len(outputCopy)
+	if totalItems > maxContinuationItems || totalBytes > maxContinuationSnapshotBytes {
+		return nil
+	}
+	return &continuationSnapshot{
+		responseID: responseID,
+		model:      model,
+		input:      inputCopy,
+		output:     outputCopy,
+		items:      totalItems,
+		bytes:      totalBytes,
+	}
+}
+
+func expandContinuationInput(snapshot *continuationSnapshot, delta json.RawMessage) (json.RawMessage, int, error) {
+	deltaItems, ok := parseRawArray(delta)
+	if !ok {
+		return nil, 0, fmt.Errorf("continuation input is not an array")
+	}
+	items := make([]json.RawMessage, 0, snapshot.items+len(deltaItems))
+	if isJSONString(snapshot.input) {
+		var text string
+		if err := json.Unmarshal(snapshot.input, &text); err != nil {
+			return nil, 0, err
+		}
+		message, err := json.Marshal(struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}{Role: "user", Content: text})
+		if err != nil {
+			return nil, 0, err
+		}
+		items = append(items, message)
+	} else {
+		previous, ok := parseRawArray(snapshot.input)
+		if !ok {
+			return nil, 0, fmt.Errorf("stored continuation input is not an array")
+		}
+		items = append(items, previous...)
+	}
+	output, ok := parseRawArray(snapshot.output)
+	if !ok {
+		return nil, 0, fmt.Errorf("stored continuation output is not an array")
+	}
+	items = append(items, output...)
+	items = append(items, deltaItems...)
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return nil, 0, err
+	}
+	return encoded, len(items), nil
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func isJSONString(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return false
+	}
+	var text string
+	return json.Unmarshal(trimmed, &text) == nil
+}
+
+func parseRawArray(raw json.RawMessage) ([]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, false
+	}
+	return items, true
+}
+
+func isInputArray(raw json.RawMessage) bool {
+	items, ok := parseRawArray(raw)
+	if !ok {
+		return false
+	}
+	for _, item := range items {
+		trimmed := bytes.TrimSpace(item)
+		if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '"') {
+			return false
+		}
+	}
+	return true
+}
+
+func isContinuationInput(raw json.RawMessage) bool {
+	return isJSONString(raw) || isInputArray(raw)
+}
+
+func isOutputItems(raw json.RawMessage) bool {
+	items, ok := parseRawArray(raw)
+	if !ok {
+		return false
+	}
+	for _, item := range items {
+		trimmed := bytes.TrimSpace(item)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return false
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &object); err != nil || object == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func continuationItemCount(raw json.RawMessage) int {
+	if isJSONString(raw) {
+		return 1
+	}
+	items, ok := parseRawArray(raw)
+	if !ok {
+		return 0
+	}
+	return len(items)
+}
+
+func cloneRaw(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	return append(json.RawMessage(nil), trimmed...)
+}

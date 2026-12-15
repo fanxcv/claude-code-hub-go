@@ -22,20 +22,26 @@ var terminalEventTypes = map[string]bool{
 // processFrame 处理一帧客户端文本消息：除 `response.create` 外的帧只回错误事件、不断连
 // （与 Node 一致：只有传输级协议错误才关闭连接）。
 func (c *connection) processFrame(data []byte) {
-	body, model, hasPreviousResponseID, failure := decodeCreateFrame(data, c.queryModel)
+	frame, failure := decodeCreateFrame(data, c.queryModel)
 	if failure != nil {
+		c.history.clear()
 		c.emitError(failure.code, failure.message)
 		return
 	}
 
 	c.log.Info("ws_request_started", map[string]any{
 		"sessionId":             c.sessionID,
-		"model":                 model,
+		"model":                 frame.model,
 		"payloadBytes":          len(data),
-		"hasPreviousResponseId": hasPreviousResponseID,
+		"hasPreviousResponseId": frame.hasPreviousResponseID,
 	})
 
-	c.runTurn(body)
+	body, continuation, failure := c.prepareTurn(frame)
+	if failure != nil {
+		c.emitError(failure.code, failure.message)
+		return
+	}
+	c.runTurn(body, continuation)
 }
 
 // frameFailure 是可回错误事件的帧级失败。
@@ -49,7 +55,7 @@ type frameFailure struct {
 //
 // 正文用 `map[string]json.RawMessage` 承载而不是 `map[string]any`：前者逐字段保留原始字节，
 // 不会因 float64 往返改写大整数（如 max_output_tokens）或数字精度。
-func decodeCreateFrame(data []byte, queryModel string) (body []byte, model string, hasPreviousResponseID bool, failure *frameFailure) {
+func decodeCreateFrame(data []byte, queryModel string) (decodedFrame, *frameFailure) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		// 合法 JSON 但不是对象时按 Node 的判定分流：数组归 unsupported_event_type，
@@ -57,24 +63,24 @@ func decodeCreateFrame(data []byte, queryModel string) (body []byte, model strin
 		var probe any
 		if json.Unmarshal(data, &probe) == nil {
 			if _, isArray := probe.([]any); isArray {
-				return nil, "", false, &frameFailure{
+				return decodedFrame{}, &frameFailure{
 					code:    "unsupported_event_type",
 					message: "Only type=response.create is supported; received: (missing)",
 				}
 			}
-			return nil, "", false, &frameFailure{
+			return decodedFrame{}, &frameFailure{
 				code:    "invalid_frame",
 				message: "Frame must be a JSON object",
 			}
 		}
-		return nil, "", false, &frameFailure{
+		return decodedFrame{}, &frameFailure{
 			code:    "invalid_json",
 			message: fmt.Sprintf("Invalid JSON frame: %s", err.Error()),
 		}
 	}
 	if fields == nil {
 		// JSON `null` 解成 nil map：与「不是对象」同判。
-		return nil, "", false, &frameFailure{
+		return decodedFrame{}, &frameFailure{
 			code:    "invalid_frame",
 			message: "Frame must be a JSON object",
 		}
@@ -92,7 +98,7 @@ func decodeCreateFrame(data []byte, queryModel string) (body []byte, model strin
 		if eventType != "" {
 			received = eventType
 		}
-		return nil, "", false, &frameFailure{
+		return decodedFrame{}, &frameFailure{
 			code:    "unsupported_event_type",
 			message: fmt.Sprintf("Only type=response.create is supported; received: %s", received),
 		}
@@ -100,30 +106,44 @@ func decodeCreateFrame(data []byte, queryModel string) (body []byte, model strin
 
 	delete(fields, "type")
 
+	continuation := false
+	if raw, ok := fields[continuationField]; ok {
+		switch {
+		case bytes.Equal(bytes.TrimSpace(raw), []byte("true")):
+			continuation = true
+		case bytes.Equal(bytes.TrimSpace(raw), []byte("false")):
+		default:
+			return decodedFrame{}, &frameFailure{
+				code:    "invalid_frame",
+				message: "Frame field cch_continuation must be a boolean",
+			}
+		}
+		delete(fields, continuationField)
+	}
+
 	if queryModel != "" && isAbsentOrEmptyString(fields["model"]) {
 		encoded, err := json.Marshal(queryModel)
 		if err == nil {
 			fields["model"] = encoded
 		}
 	}
+	var model string
 	if raw, ok := fields["model"]; ok {
 		_ = json.Unmarshal(raw, &model)
 	}
 
-	_, hasPreviousResponseID = fields["previous_response_id"]
+	_, hasPreviousResponseID := fields["previous_response_id"]
 
 	// 强制流式：SSE 是隧道能逐事件翻译成帧的前提；上游侧的传输专用字段由数据面剥掉。
 	fields["stream"] = json.RawMessage("true")
 	delete(fields, "background")
 
-	encoded, err := json.Marshal(fields)
-	if err != nil {
-		return nil, "", false, &frameFailure{
-			code:    "invalid_frame",
-			message: fmt.Sprintf("Frame could not be re-encoded: %s", err.Error()),
-		}
-	}
-	return encoded, model, hasPreviousResponseID, nil
+	return decodedFrame{
+		fields:                fields,
+		model:                 model,
+		hasPreviousResponseID: hasPreviousResponseID,
+		continuation:          continuation,
+	}, nil
 }
 
 // isAbsentOrEmptyString 判定 RawMessage 是否缺失、字面 null 或空字符串
@@ -144,7 +164,7 @@ func isAbsentOrEmptyString(raw json.RawMessage) bool {
 }
 
 // runTurn 把一轮请求送进数据面并翻译响应；轮内致命失败由 turnWriter 收口。
-func (c *connection) runTurn(body []byte) {
+func (c *connection) runTurn(body []byte, continuation *continuationTurn) {
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 
@@ -154,7 +174,7 @@ func (c *connection) runTurn(body []byte) {
 		return
 	}
 
-	writer := &turnWriter{ctx: ctx, conn: c, sessionID: c.sessionID, header: make(http.Header)}
+	writer := &turnWriter{ctx: ctx, conn: c, sessionID: c.sessionID, header: make(http.Header), continuation: continuation}
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -216,6 +236,9 @@ type turnWriter struct {
 	terminalType string
 	// failed 表示本轮已因致命原因收口（错误帧已发），后续写入一律忽略。
 	failed bool
+	// continuation 非空表示本轮带续写标志；成功终态后据此提交下一轮前序快照。
+	continuation *continuationTurn
+	candidate    *continuationSnapshot
 }
 
 // Header 实现 http.ResponseWriter。
@@ -269,6 +292,7 @@ func (t *turnWriter) finish() {
 		t.WriteHeader(http.StatusOK)
 	}
 	if t.failed {
+		t.conn.history.clear()
 		return
 	}
 	if t.sse {
@@ -280,7 +304,9 @@ func (t *turnWriter) finish() {
 		}
 		if !t.terminal {
 			t.fail("stream_ended_without_terminal", "Upstream stream ended before emitting a terminal response event")
+			return
 		}
+		t.commitContinuation()
 		return
 	}
 
@@ -288,9 +314,11 @@ func (t *turnWriter) finish() {
 	// 二者的区别与 Node 完全相同——这让「鉴权失败」这类语义在 WS 上仍然可读。
 	if t.status >= 400 {
 		t.sendFrame(t.errorFrameFromJSONBody())
+		t.conn.history.clear()
 		return
 	}
 	t.sendFrame(t.completedFrameFromJSONBody())
+	t.commitContinuation()
 }
 
 // sendEvent 处理一个 SSE 事件块。
@@ -307,6 +335,7 @@ func (t *turnWriter) sendEvent(event []byte) bool {
 			if !t.sendFrame([]byte(`{"type":"response.completed","response":null}`)) {
 				return false
 			}
+			t.candidate = nil
 			t.markTerminal("response.completed")
 		}
 		return true
@@ -332,6 +361,11 @@ func (t *turnWriter) sendEvent(event []byte) bool {
 		return false
 	}
 	if terminalEventTypes[probe.Type] {
+		if probe.Type == "response.completed" {
+			t.captureSSECompleted(data)
+		} else {
+			t.candidate = nil
+		}
 		t.markTerminal(probe.Type)
 	}
 	return true
@@ -428,6 +462,7 @@ func (t *turnWriter) completedFrameFromJSONBody() []byte {
 	if err != nil {
 		return nil
 	}
+	t.captureResponseObject(response)
 	t.markTerminal("response.completed")
 	return frame
 }
