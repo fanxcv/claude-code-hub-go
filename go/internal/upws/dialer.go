@@ -123,6 +123,10 @@ type Request struct {
 	Body []byte
 	// SessionID 非空时写入 session-id / thread-id / x-client-request-id（同一值）。
 	SessionID string
+	// ProviderID / EndpointID 是隔离键的一部分：不同供应商或端点即使 URL 与
+	// 鉴权头相同，也不复用同一条上游连接。
+	ProviderID int64
+	EndpointID int64
 }
 
 // Outcome 是一次上游 WS 尝试的结论。
@@ -137,6 +141,14 @@ type Outcome struct {
 	Reason Downgrade
 	// Err 是底层错误，仅用于诊断与「上下文是否已取消」的判断，**不参与熔断记账**。
 	Err error
+	// Reused 为真表示本次尝试使用了连接级会话槽里已建立的上游连接。
+	Reused bool
+	// ConnectMS 是本次新建连接的真实握手耗时（毫秒）；复用或未发起握手时为 nil
+	// （不杜撰 0）。
+	ConnectMS *int
+	// Uncertain 为真表示请求帧已开始发出但结果不确定（写帧或首事件失败）。
+	// 调用方不得因复用或降级而重放同一请求。
+	Uncertain bool
 }
 
 // EndpointEligible 报告端点当前是否值得尝试 WS（未命中「不支持」短期缓存）。
@@ -181,44 +193,73 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 	if !d.EndpointEligible(req.EndpointURL) {
 		return Outcome{Attempted: false, Reason: DowngradeEndpointCached}
 	}
+	if err := ctx.Err(); err != nil {
+		return Outcome{Attempted: true, Reason: DowngradeErrorPreFirstEvent, Err: err}
+	}
 
 	target, err := websocketURL(req.EndpointURL)
 	if err != nil {
 		return Outcome{Attempted: false, Reason: DowngradeErrorPreFirstEvent, Err: err}
 	}
+	headers := d.handshakeHeaders(req)
+	slot := sessionSlotFromContext(ctx)
+	key := identityKey(req, target, headers)
 
-	connectCtx, cancelConnect := context.WithTimeout(ctx, d.resolveConnectTimeout())
-	conn, resp, err := websocket.Dial(connectCtx, target, &websocket.DialOptions{
-		HTTPHeader: d.handshakeHeaders(req),
-	})
-	cancelConnect()
-	if err != nil {
-		reason := DowngradeUpgradeRejected
-		if ctx.Err() != nil {
-			// 客户端已中断：这既不是端点不支持，也不值得进缓存（下次请求该照常尝试）。
-			return Outcome{Attempted: true, Reason: DowngradeErrorPreFirstEvent, Err: ctx.Err()}
+	var conn *websocket.Conn
+	var connectMS *int
+	reused := false
+	if slot != nil {
+		if taken, ok := slot.take(key); ok {
+			conn = taken
+			reused = true
 		}
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
+	}
+	if conn == nil {
+		dialStartedAt := time.Now()
+		connectCtx, cancelConnect := context.WithTimeout(ctx, d.resolveConnectTimeout())
+		dialed, resp, err := websocket.Dial(connectCtx, target, &websocket.DialOptions{
+			HTTPHeader: headers,
+		})
+		cancelConnect()
+		elapsedMS := int(time.Since(dialStartedAt).Milliseconds())
+		connectMS = &elapsedMS
+		if err != nil {
+			reason := DowngradeUpgradeRejected
+			if ctx.Err() != nil {
+				// 客户端已中断：这既不是端点不支持，也不值得进缓存（下次请求该照常尝试）。
+				return Outcome{Attempted: true, Reason: DowngradeErrorPreFirstEvent, Err: ctx.Err(), ConnectMS: connectMS}
+			}
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			d.markUnsupported(req.EndpointURL)
+			d.logDowngrade("upws.ws_handshake_rejected", req.EndpointURL, reason, err)
+			return Outcome{Attempted: true, Reason: reason, Err: err, ConnectMS: connectMS}
 		}
-		d.markUnsupported(req.EndpointURL)
-		d.logDowngrade("upws.ws_handshake_rejected", req.EndpointURL, reason, err)
-		return Outcome{Attempted: true, Reason: reason, Err: err}
+		conn = dialed
 	}
 	conn.SetReadLimit(defaultReadLimit)
 
-	stop := context.AfterFunc(ctx, func() { _ = conn.CloseNow() })
 	reader := &frameReader{
 		conn:            conn,
 		ctx:             ctx,
-		stop:            stop,
 		headersTimeout:  d.resolveHeadersTimeout(),
 		bodyIdleTimeout: d.resolveBodyIdleTimeout(),
+		slot:            slot,
+		key:             key,
 	}
+	reader.setStop(context.AfterFunc(ctx, func() {
+		reader.mu.Lock()
+		reader.readFailed = true
+		reader.mu.Unlock()
+		_ = reader.closeNow()
+	}))
 
 	frame, err := createFrame(req.Body)
+	sent := false
 	if err == nil {
 		writeCtx, cancelWrite := context.WithTimeout(ctx, d.resolveHeadersTimeout())
+		sent = true
 		err = conn.Write(writeCtx, websocket.MessageText, frame)
 		cancelWrite()
 	}
@@ -228,15 +269,23 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 	if err != nil {
 		_ = reader.Close()
 		if ctx.Err() != nil {
-			return Outcome{Attempted: true, Reason: DowngradeErrorPreFirstEvent, Err: ctx.Err()}
+			return Outcome{
+				Attempted: true, Reason: DowngradeErrorPreFirstEvent, Err: ctx.Err(),
+				Reused: reused, ConnectMS: connectMS, Uncertain: sent,
+			}
 		}
 		reason := DowngradeErrorPreFirstEvent
 		if isCleanClose(err) {
 			reason = DowngradeClosedBeforeFirstEvent
 		}
-		d.markUnsupported(req.EndpointURL)
-		d.logDowngrade("upws.ws_failed_before_first_event", req.EndpointURL, reason, err)
-		return Outcome{Attempted: true, Reason: reason, Err: err}
+		if !reused {
+			d.markUnsupported(req.EndpointURL)
+			d.logDowngrade("upws.ws_failed_before_first_event", req.EndpointURL, reason, err)
+		}
+		return Outcome{
+			Attempted: true, Reason: reason, Err: err,
+			Reused: reused, ConnectMS: connectMS, Uncertain: sent,
+		}
 	}
 
 	return Outcome{
@@ -248,6 +297,8 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 			Proto:      "WS",
 			Body:       reader,
 		},
+		Reused:    reused,
+		ConnectMS: connectMS,
 	}
 }
 

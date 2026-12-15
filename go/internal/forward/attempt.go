@@ -270,6 +270,11 @@ type AttemptWSFacts struct {
 	DowngradedToHTTP bool
 	// DowngradeReason 取 Node 的 downgradeReason 取值域（upws.Downgrade）。
 	DowngradeReason string
+	// Reused 为真表示本次确实复用了本入口连接上已建立的上游 WS。
+	Reused bool
+	// ConnectMS 是本次新建上游 WS 握手的实测耗时（毫秒）；复用或未发起握手时为 nil
+	// （不杜撰 0）。
+	ConnectMS *int
 }
 
 // AttemptModelRedirect 是一次尝试上的模型重定向快照（链项字段的领域侧形式）。
@@ -632,6 +637,10 @@ func forwardLoop(
 				"category":      failure.Category.String(),
 				"provider_type": string(current.Provider.Type),
 			})
+
+			if failure.NoReplay {
+				return exitWithError(failure)
+			}
 
 			// 2.5 被动整流：上游报错的文案命中整流器时，整流客户端正文并对**同一供应商**再试一次
 			// （Node forwarder.ts:2653-2697 的 2.5 段）。

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -62,22 +63,28 @@ func createFrame(body []byte) ([]byte, error) {
 	return frame, nil
 }
 
+// terminalEventType 返回终态事件类型（非终态或解析失败返回空串）。
+func terminalEventType(frame []byte) string {
+	var envelope struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(frame, &envelope); err != nil {
+		return ""
+	}
+	switch envelope.Type {
+	case "response.completed", "response.failed", "response.incomplete":
+		return envelope.Type
+	default:
+		return ""
+	}
+}
+
 // isTerminalEvent 判定一帧事件是否收口。终态集合与客户端侧 ws/turn.go 的 terminalEventTypes
 // 同集：`response.completed` / `response.failed` / `response.incomplete`。
 //
 // 解析失败返回 false：非 JSON 的帧照旧透传（管线自行处理），不在这里猜它的语义。
 func isTerminalEvent(frame []byte) bool {
-	var envelope struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(frame, &envelope); err != nil {
-		return false
-	}
-	switch envelope.Type {
-	case "response.completed", "response.failed", "response.incomplete":
-		return true
-	}
-	return false
+	return terminalEventType(frame) != ""
 }
 
 // frameReader 把上游 WS 的文本帧拉平成 SSE 字节流，是 `*dial.Response.Body` 的实现。
@@ -88,61 +95,145 @@ type frameReader struct {
 	conn *websocket.Conn
 	// ctx 是请求上下文：它被取消时必须中断在读的帧上（客户端断开 → 中断上游）。
 	ctx context.Context
-	// stop 撤销「ctx 取消 → 关闭连接」的回调（Close 时调用，避免回调悬挂）。
+	// stop 撤销「ctx 取消 → 关闭连接」的回调（clean Close 归还会话槽前调用）。
 	stop func() bool
+	// slot / key 仅当入口连接绑定了会话槽时非空：干净消费完 response.completed 后
+	// 连接归还该槽，供同一入口连接的下一轮复用。
+	slot *sessionSlot
+	key  string
 
 	// headersTimeout 是「发出首帧到首事件」的上限（FETCH_HEADERS_TIMEOUT 语义），prime 用一次。
 	headersTimeout time.Duration
 	// bodyIdleTimeout 是相邻帧之间的最长间隔（FETCH_BODY_TIMEOUT 语义）。
 	bodyIdleTimeout time.Duration
 
+	mu      sync.Mutex
 	pending []byte
 	// primed 为真表示首事件已读到（headersTimeout 的额度已用掉）。
 	primed bool
 	// done 为真表示终态事件已产出，后续读取返回 EOF。
 	done bool
-	// closed 记录连接是否已关闭（Close 幂等）。
+	// terminal 记录终态事件类型（只有 response.completed 允许连接复用）。
+	terminal string
+	// eofRead 表示调用方已在终态后读到 EOF（确认正文消费干净）。
+	eofRead bool
+	// readFailed 表示读侧出现过错误或请求上下文已取消。
+	readFailed bool
+	// closed 记录响应体是否已关闭（Close 幂等）。
 	closed bool
+
+	closeOnce  sync.Once
+	closeErr   error
+	disarmOnce sync.Once
+	disarmOK   bool
+}
+
+func (r *frameReader) setStop(stop func() bool) {
+	r.mu.Lock()
+	r.stop = stop
+	r.mu.Unlock()
+}
+
+func (r *frameReader) disarm() bool {
+	r.disarmOnce.Do(func() {
+		r.mu.Lock()
+		stop := r.stop
+		r.mu.Unlock()
+		if stop == nil {
+			r.disarmOK = true
+			return
+		}
+		r.disarmOK = stop()
+	})
+	return r.disarmOK
+}
+
+func (r *frameReader) closeNow() error {
+	r.disarm()
+	r.closeOnce.Do(func() {
+		r.closeErr = r.conn.CloseNow()
+	})
+	return r.closeErr
+}
+
+func (r *frameReader) fail() {
+	r.mu.Lock()
+	r.readFailed = true
+	r.mu.Unlock()
+	_ = r.closeNow()
 }
 
 func (r *frameReader) Read(p []byte) (int, error) {
-	for len(r.pending) == 0 {
+	for {
+		r.mu.Lock()
+		if len(r.pending) > 0 {
+			n := copy(p, r.pending)
+			r.pending = r.pending[n:]
+			if len(r.pending) == 0 && r.done {
+				r.eofRead = true
+			}
+			r.mu.Unlock()
+			return n, nil
+		}
+		if r.closed {
+			r.mu.Unlock()
+			return 0, io.ErrClosedPipe
+		}
 		if r.done {
+			r.eofRead = true
+			r.mu.Unlock()
 			return 0, io.EOF
 		}
 		timeout := r.bodyIdleTimeout
 		if !r.primed {
 			timeout = r.headersTimeout
 		}
+		r.mu.Unlock()
+
 		frame, err := r.readFrame(timeout)
 		if err != nil {
+			r.fail()
 			return 0, err
+		}
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			return 0, io.ErrClosedPipe
 		}
 		r.primed = true
 		r.pending = appendSSEFrame(r.pending[:0], frame)
-		if isTerminalEvent(frame) {
+		if kind := terminalEventType(frame); kind != "" {
 			r.done = true
+			r.terminal = kind
 		}
+		r.mu.Unlock()
 	}
-	n := copy(p, r.pending)
-	r.pending = r.pending[n:]
-	return n, nil
 }
 
 // prime 读首事件并暂存。它的存在是为了把「握手成功但首事件前就断」变成**建连阶段的失败**：
 // 否则这个失败要等客户端已收到字节、门控提交之后才暴露，那时已无法回落到 HTTP。
 func (r *frameReader) prime() error {
-	if r.primed || r.done {
+	r.mu.Lock()
+	if r.primed || r.done || r.closed {
+		r.mu.Unlock()
 		return nil
 	}
+	r.mu.Unlock()
 	frame, err := r.readFrame(r.headersTimeout)
 	if err != nil {
+		r.fail()
 		return err
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return io.ErrClosedPipe
+	}
 	r.primed = true
-	r.pending = appendSSEFrame(nil, frame)
-	if isTerminalEvent(frame) {
+	r.pending = appendSSEFrame(r.pending[:0], frame)
+	if kind := terminalEventType(frame); kind != "" {
 		r.done = true
+		r.terminal = kind
 	}
 	return nil
 }
@@ -166,16 +257,29 @@ func (r *frameReader) readFrame(timeout time.Duration) ([]byte, error) {
 	return data, nil
 }
 
-// Close 立即关闭上游连接（不做关闭握手：正常收口由终态事件决定，异常路径没有对端可握）。
+// Close 关闭响应体：只有干净消费完 response.completed 才把连接归还会话槽，
+// 其余路径立即关闭上游连接。
 func (r *frameReader) Close() error {
+	r.mu.Lock()
 	if r.closed {
+		r.mu.Unlock()
 		return nil
 	}
 	r.closed = true
-	if r.stop != nil {
-		r.stop()
+	clean := r.terminal == "response.completed" && r.eofRead && !r.readFailed
+	slot := r.slot
+	key := r.key
+	conn := r.conn
+	r.mu.Unlock()
+
+	if !r.disarm() {
+		clean = false
 	}
-	return r.conn.CloseNow()
+	if clean && slot != nil {
+		slot.put(key, conn)
+		return nil
+	}
+	return r.closeNow()
 }
 
 // appendSSEFrame 把一帧事件翻成 SSE 字节追加到 target。

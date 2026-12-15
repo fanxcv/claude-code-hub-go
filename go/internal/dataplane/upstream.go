@@ -859,6 +859,14 @@ func applyWSAttemptDetails(item *route.ChainItem, ws *forward.AttemptWSFacts) {
 		connected := true
 		item.UpstreamWSConnected = &connected
 	}
+	if ws.Reused {
+		reused := true
+		item.UpstreamWSReused = &reused
+	}
+	if ws.ConnectMS != nil {
+		connectMS := *ws.ConnectMS
+		item.UpstreamWSConnectMS = &connectMS
+	}
 	if ws.DowngradedToHTTP {
 		downgraded := true
 		item.DowngradedToHTTP = &downgraded

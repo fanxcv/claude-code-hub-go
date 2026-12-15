@@ -1,0 +1,324 @@
+package upws
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+type wsReuseTestUpstream struct {
+	server *httptest.Server
+
+	upgrades atomic.Int32
+	turns    atomic.Int32
+	closed   atomic.Int32
+	closedCh chan struct{}
+
+	waitForConns int32
+	accepted     atomic.Int32
+	releaseOnce  sync.Once
+	release      chan struct{}
+
+	terminal string
+}
+
+func newWSReuseTestUpstream(t *testing.T) *wsReuseTestUpstream {
+	t.Helper()
+	upstream := &wsReuseTestUpstream{
+		closedCh: make(chan struct{}, 16),
+		release:  make(chan struct{}),
+		terminal: "response.completed",
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	upstream.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := websocket.Accept(writer, request, &websocket.AcceptOptions{OriginPatterns: []string{"*"}})
+		if err != nil {
+			return
+		}
+		upstream.upgrades.Add(1)
+		accepted := upstream.accepted.Add(1)
+		defer func() {
+			_ = conn.CloseNow()
+			upstream.closed.Add(1)
+			select {
+			case upstream.closedCh <- struct{}{}:
+			default:
+			}
+		}()
+		if upstream.waitForConns > 0 {
+			if accepted < upstream.waitForConns {
+				select {
+				case <-upstream.release:
+				case <-ctx.Done():
+					return
+				}
+			} else if accepted == upstream.waitForConns {
+				upstream.releaseOnce.Do(func() { close(upstream.release) })
+			}
+		}
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+			upstream.turns.Add(1)
+			for _, frame := range []string{
+				`{"type":"response.created","response":{"id":"resp_ws","model":"gpt-5-codex"}}`,
+				`{"type":"response.output_text.delta","delta":"ok"}`,
+				`{"type":"` + upstream.terminal + `","response":{"usage":{"input_tokens":3,"output_tokens":1}}}`,
+			} {
+				if err := conn.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	t.Cleanup(func() {
+		cancel()
+		upstream.server.Close()
+	})
+	return upstream
+}
+
+func newWSReuseTestDialer() *Dialer {
+	return New(Options{
+		ConnectTimeout:  2 * time.Second,
+		HeadersTimeout:  2 * time.Second,
+		BodyIdleTimeout: 2 * time.Second,
+	})
+}
+
+func wsReuseTestRequest(endpointURL string) Request {
+	return Request{
+		EndpointURL: endpointURL,
+		Headers:     http.Header{"Authorization": []string{"Bearer sk-test"}},
+		Body:        []byte(`{"model":"gpt-5-codex","stream":true}`),
+		SessionID:   "sess-1",
+		ProviderID:  1,
+		EndpointID:  10,
+	}
+}
+
+func wsReuseTestCleanDial(t *testing.T, dialer *Dialer, ctx context.Context, req Request) Outcome {
+	t.Helper()
+	outcome := dialer.DialWS(ctx, req)
+	if outcome.Response == nil {
+		t.Fatalf("WS 建连应成功，得到 reason=%q err=%v", outcome.Reason, outcome.Err)
+	}
+	if _, err := io.ReadAll(outcome.Response.Body); err != nil {
+		t.Fatalf("读合成 SSE 失败: %v", err)
+	}
+	if err := outcome.Response.Body.Close(); err != nil {
+		t.Fatalf("关闭合成响应失败: %v", err)
+	}
+	return outcome
+}
+
+func TestWSReuseIdentityScopedToInboundSession(t *testing.T) {
+	upstream := newWSReuseTestUpstream(t)
+	dialer := newWSReuseTestDialer()
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	sessionA := WithSession(ctxA)
+	sessionB := WithSession(ctxB)
+	req := wsReuseTestRequest(upstream.server.URL + "/v1/responses")
+
+	firstA := wsReuseTestCleanDial(t, dialer, sessionA, req)
+	if firstA.Reused || firstA.ConnectMS == nil {
+		t.Fatalf("首轮应为新建连接并记录真实握手耗时: %+v", firstA)
+	}
+	firstB := wsReuseTestCleanDial(t, dialer, sessionB, req)
+	if firstB.Reused || firstB.ConnectMS == nil {
+		t.Fatalf("另一条入口连接即使 Request 相同也不得复用: %+v", firstB)
+	}
+	if got := upstream.upgrades.Load(); got != 2 {
+		t.Fatalf("两条独立会话 ctx 应各建一条连接，握手数=%d", got)
+	}
+
+	secondA := wsReuseTestCleanDial(t, dialer, sessionA, req)
+	if !secondA.Reused || secondA.ConnectMS != nil {
+		t.Fatalf("同一入口连接的次轮应复用且不得杜撰建连耗时: %+v", secondA)
+	}
+	secondB := wsReuseTestCleanDial(t, dialer, sessionB, req)
+	if !secondB.Reused || secondB.ConnectMS != nil {
+		t.Fatalf("第二条入口连接也应复用各自连接: %+v", secondB)
+	}
+	if got := upstream.upgrades.Load(); got != 2 {
+		t.Fatalf("复用不应新增握手，握手数=%d", got)
+	}
+	if got := upstream.turns.Load(); got != 4 {
+		t.Fatalf("上游共应收到 4 轮请求，实得 %d", got)
+	}
+}
+
+func TestWSReuseIsolatesProviderEndpointAuthAndHandshakeHeaders(t *testing.T) {
+	upstream := newWSReuseTestUpstream(t)
+	dialer := newWSReuseTestDialer()
+	base := wsReuseTestRequest(upstream.server.URL + "/v1/responses")
+	base.Headers.Set("X-Handshake", "a")
+	cases := []struct {
+		name   string
+		mutate func(*Request)
+	}{
+		{"provider", func(req *Request) { req.ProviderID = 2 }},
+		{"endpoint", func(req *Request) { req.EndpointID = 11 }},
+		{"endpoint_url", func(req *Request) { req.EndpointURL = upstream.server.URL + "/v1/responses-alt" }},
+		{"authorization", func(req *Request) {
+			req.Headers = http.Header{"Authorization": []string{"Bearer sk-other"}, "X-Handshake": []string{"a"}}
+		}},
+		{"handshake_header", func(req *Request) {
+			req.Headers = http.Header{"Authorization": []string{"Bearer sk-test"}, "X-Handshake": []string{"b"}}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			session := WithSession(ctx)
+			before := upstream.upgrades.Load()
+			wsReuseTestCleanDial(t, dialer, session, base)
+
+			variant := base
+			variant.Headers = base.Headers.Clone()
+			tc.mutate(&variant)
+			outcome := wsReuseTestCleanDial(t, dialer, session, variant)
+			if outcome.Reused {
+				t.Fatalf("身份变化后不得复用旧连接: %+v", outcome)
+			}
+			if got := upstream.upgrades.Load(); got != before+2 {
+				t.Fatalf("身份变化应新建连接，握手数=%d，期望 %d", got, before+2)
+			}
+		})
+	}
+}
+
+func TestWSReuseIdentityIncludesProxyEnvironment(t *testing.T) {
+	req := wsReuseTestRequest("http://127.0.0.1:1/v1/responses")
+	headers := http.Header{"Authorization": []string{"Bearer sk-test"}}
+	target := "ws://127.0.0.1:1/v1/responses"
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:18080")
+	first := identityKey(req, target, headers)
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:18081")
+	second := identityKey(req, target, headers)
+	if first == second {
+		t.Fatal("代理环境变化应反映在连接隔离键上")
+	}
+}
+
+func TestWSReuseCancelSessionClosesIdleSocket(t *testing.T) {
+	upstream := newWSReuseTestUpstream(t)
+	dialer := newWSReuseTestDialer()
+	ctx, cancel := context.WithCancel(context.Background())
+	session := WithSession(ctx)
+	req := wsReuseTestRequest(upstream.server.URL + "/v1/responses")
+	wsReuseTestCleanDial(t, dialer, session, req)
+	if got := upstream.closed.Load(); got != 0 {
+		t.Fatalf("干净消费后应保留空闲连接，实际已关闭 %d 条", got)
+	}
+
+	cancel()
+	select {
+	case <-upstream.closedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("入口会话 ctx 取消后，空闲上游连接未及时关闭")
+	}
+}
+
+func TestWSReuseConcurrentDialsDoNotShareSocket(t *testing.T) {
+	upstream := newWSReuseTestUpstream(t)
+	upstream.waitForConns = 2
+	dialer := newWSReuseTestDialer()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := WithSession(ctx)
+	req := wsReuseTestRequest(upstream.server.URL + "/v1/responses")
+
+	type dialResult struct {
+		outcome Outcome
+		err     error
+	}
+	results := make(chan dialResult, 2)
+	for index := 0; index < 2; index++ {
+		go func() {
+			outcome := dialer.DialWS(session, req)
+			var err error
+			if outcome.Response != nil {
+				_, err = io.ReadAll(outcome.Response.Body)
+				if closeErr := outcome.Response.Body.Close(); err == nil {
+					err = closeErr
+				}
+			}
+			results <- dialResult{outcome: outcome, err: err}
+		}()
+	}
+	for index := 0; index < 2; index++ {
+		select {
+		case result := <-results:
+			if result.err != nil {
+				t.Fatalf("并发拨号读响应失败: %v", result.err)
+			}
+			if result.outcome.Response == nil {
+				t.Fatalf("并发拨号应各自建连成功: %+v", result.outcome)
+			}
+			if result.outcome.Reused {
+				t.Fatalf("并发拨号不得争用同一空闲 socket: %+v", result.outcome)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("并发拨号超时（可能争用了同一 socket）")
+		}
+	}
+	if got := upstream.upgrades.Load(); got != 2 {
+		t.Fatalf("并发请求应各建一条连接，握手数=%d", got)
+	}
+}
+
+func TestWSReuseRequiresCleanCompletedConsumption(t *testing.T) {
+	t.Run("failed_terminal", func(t *testing.T) {
+		upstream := newWSReuseTestUpstream(t)
+		upstream.terminal = "response.failed"
+		dialer := newWSReuseTestDialer()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		session := WithSession(ctx)
+		req := wsReuseTestRequest(upstream.server.URL + "/v1/responses")
+		wsReuseTestCleanDial(t, dialer, session, req)
+		second := wsReuseTestCleanDial(t, dialer, session, req)
+		if second.Reused {
+			t.Fatalf("response.failed 收尾的连接不得复用: %+v", second)
+		}
+		if got := upstream.upgrades.Load(); got != 2 {
+			t.Fatalf("失败终态后应重新握手，握手数=%d", got)
+		}
+	})
+
+	t.Run("close_before_eof", func(t *testing.T) {
+		upstream := newWSReuseTestUpstream(t)
+		dialer := newWSReuseTestDialer()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		session := WithSession(ctx)
+		req := wsReuseTestRequest(upstream.server.URL + "/v1/responses")
+		first := dialer.DialWS(session, req)
+		if first.Response == nil {
+			t.Fatalf("首轮建连应成功: %+v", first)
+		}
+		if err := first.Response.Body.Close(); err != nil {
+			t.Fatalf("关闭响应失败: %v", err)
+		}
+		second := wsReuseTestCleanDial(t, dialer, session, req)
+		if second.Reused {
+			t.Fatalf("未消费干净 response.completed 的连接不得复用: %+v", second)
+		}
+		if got := upstream.upgrades.Load(); got != 2 {
+			t.Fatalf("提前关闭后应重新握手，握手数=%d", got)
+		}
+	})
+}

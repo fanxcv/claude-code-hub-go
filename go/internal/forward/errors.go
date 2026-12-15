@@ -226,6 +226,8 @@ type Failure struct {
 	EmptyResponse bool
 	// Internal 为真表示错误由本进程产生（计划构造失败、本地过载），没有上游参与。
 	Internal bool
+	// NoReplay 为真表示请求已发往上游、结果不确定，不得重试、切换或回退重放。
+	NoReplay bool
 	// RequestScoped 为真表示失败由请求内容决定，同一请求在任何供应商上都复现。
 	//
 	// 它仍然 failover（客户端确实拿不到可用响应），但不计入供应商健康度：把「毒性请求」

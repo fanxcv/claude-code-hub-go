@@ -34,6 +34,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/upws"
 )
 
 // RoutePath 是本包承载的唯一路径（与 Node 的 WS_PATH 一致）。
@@ -169,6 +170,7 @@ func (e *Edge) serveUpgrade(writer http.ResponseWriter, request *http.Request) {
 	conn.SetReadLimit(maxInboundFrameBytes)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	ctx = upws.WithSession(ctx)
 	connection := &connection{
 		edge:        e,
 		conn:        conn,

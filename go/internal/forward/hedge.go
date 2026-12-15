@@ -1170,7 +1170,7 @@ func (r *hedgeRace) finishAttemptFailed(attempt *hedgeAttempt, failure *Failure)
 		return
 	}
 
-	if failure.Category == CategoryClientAbort ||
+	if failure.NoReplay || failure.Category == CategoryClientAbort ||
 		failure.Category == CategoryLocalOverload ||
 		failure.Category == CategoryNonRetryableClientError {
 		r.settled = true

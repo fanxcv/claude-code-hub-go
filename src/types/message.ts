@@ -313,6 +313,10 @@ export interface ProviderChainItem {
     upstreamWsAttempted?: boolean;
     // 上游 WebSocket 是否至少建连并收到一个事件
     upstreamWsConnected?: boolean;
+    // 本轮是否复用了本入口连接上已建立的上游 WebSocket 连接
+    upstreamWsReused?: boolean;
+    // 本轮新建上游 WebSocket 连接的实际握手耗时（毫秒，复用或未发起握手时省略）
+    upstreamWsConnectMs?: number;
     // 是否最终降级到 HTTP Responses（不计入熔断器）
     downgradedToHttp?: boolean;
     // 降级原因（仅当 downgradedToHttp===true 时填充）

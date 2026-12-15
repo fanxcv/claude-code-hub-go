@@ -78,6 +78,8 @@ type ChainItem struct {
 	ClientTransport     string `json:"clientTransport,omitempty"`
 	UpstreamWSAttempted *bool  `json:"upstreamWsAttempted,omitempty"`
 	UpstreamWSConnected *bool  `json:"upstreamWsConnected,omitempty"`
+	UpstreamWSReused    *bool  `json:"upstreamWsReused,omitempty"`
+	UpstreamWSConnectMS *int   `json:"upstreamWsConnectMs,omitempty"`
 	DowngradedToHTTP    *bool  `json:"downgradedToHttp,omitempty"`
 	DowngradeReason     string `json:"downgradeReason,omitempty"`
 }
