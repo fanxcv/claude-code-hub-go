@@ -21,6 +21,7 @@ type decodedFrame struct {
 	fields                map[string]json.RawMessage
 	model                 string
 	hasPreviousResponseID bool
+	warmup                bool
 }
 
 // continuationTurn 记录本轮展开后的完整输入，供成功终态后生成新快照。
@@ -71,23 +72,30 @@ func (h *continuationHistory) commit(snapshot *continuationSnapshot) {
 // 原生存储轮次与带显式会话状态的轮次一律直通并重置快照，避免改写原生语义。
 func (c *connection) prepareTurn(frame decodedFrame) ([]byte, *continuationTurn, *frameFailure) {
 	storeRaw, storePresent := frame.fields["store"]
-	if !storePresent || !bytes.Equal(bytes.TrimSpace(storeRaw), []byte("false")) {
+	storeFalse := storePresent && bytes.Equal(bytes.TrimSpace(storeRaw), []byte("false"))
+	previousRaw, previousPresent := frame.fields[previousResponseField]
+	previousIsNull := previousPresent && isJSONNull(previousRaw)
+	if previousIsNull {
+		previousPresent = false
+	}
+	var previousID string
+	previousIsWarmup := previousPresent && json.Unmarshal(previousRaw, &previousID) == nil && isLocalWarmupResponseID(previousID)
+
+	if !storeFalse && !previousIsWarmup {
 		c.history.clear()
 		c.logContinuation("passthrough", "store_not_false", 0, 0)
 		return encodeFrameFields(frame.fields, nil)
 	}
-	if conversationRaw, ok := frame.fields[conversationField]; ok && isMeaningfulRaw(conversationRaw) {
+	if conversationRaw, ok := frame.fields[conversationField]; ok && isMeaningfulRaw(conversationRaw) && !previousIsWarmup {
 		c.history.clear()
 		c.logContinuation("passthrough", "explicit_state", 0, 0)
 		return encodeFrameFields(frame.fields, nil)
 	}
-
-	inputRaw, inputPresent := frame.fields["input"]
-	previousRaw, previousPresent := frame.fields[previousResponseField]
-	if previousPresent && isJSONNull(previousRaw) {
-		previousPresent = false
+	if previousIsNull {
 		delete(frame.fields, previousResponseField)
 	}
+
+	inputRaw, inputPresent := frame.fields["input"]
 
 	if !previousPresent {
 		var snapshotInput json.RawMessage
@@ -100,7 +108,6 @@ func (c *connection) prepareTurn(frame decodedFrame) ([]byte, *continuationTurn,
 		return encodeFrameFields(frame.fields, turn)
 	}
 
-	var previousID string
 	if err := json.Unmarshal(previousRaw, &previousID); err != nil || strings.TrimSpace(previousID) == "" {
 		c.history.clear()
 		c.logContinuation("miss", "invalid_previous_response_id", 0, 0)
@@ -137,6 +144,9 @@ func (c *connection) prepareTurn(frame decodedFrame) ([]byte, *continuationTurn,
 	// 旧链在展开后立即作废；只有本轮完整成功才会在 finish 中提交新快照。
 	c.history.clear()
 	c.logContinuation("hit", "", len(expanded), items)
+	if !storeFalse {
+		return encodeFrameFields(frame.fields, nil)
+	}
 	turn := &continuationTurn{model: frame.model, input: expanded, inputValid: true}
 	return encodeFrameFields(frame.fields, turn)
 }

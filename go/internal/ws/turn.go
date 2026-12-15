@@ -35,6 +35,10 @@ func (c *connection) processFrame(data []byte) {
 		"payloadBytes":          len(data),
 		"hasPreviousResponseId": frame.hasPreviousResponseID,
 	})
+	if frame.warmup {
+		c.runWarmup(frame)
+		return
+	}
 
 	body, continuation, failure := c.prepareTurn(frame)
 	if failure != nil {
@@ -106,6 +110,21 @@ func decodeCreateFrame(data []byte, queryModel string) (decodedFrame, *frameFail
 
 	delete(fields, "type")
 
+	warmup := false
+	if raw, ok := fields["generate"]; ok {
+		switch string(bytes.TrimSpace(raw)) {
+		case "false":
+			warmup = true
+		case "true":
+		default:
+			return decodedFrame{}, &frameFailure{
+				code:    "invalid_request_error",
+				message: "generate must be a boolean",
+			}
+		}
+		delete(fields, "generate")
+	}
+
 	if queryModel != "" && isAbsentOrEmptyString(fields["model"]) {
 		encoded, err := json.Marshal(queryModel)
 		if err == nil {
@@ -127,6 +146,7 @@ func decodeCreateFrame(data []byte, queryModel string) (decodedFrame, *frameFail
 		fields:                fields,
 		model:                 model,
 		hasPreviousResponseID: hasPreviousResponseID,
+		warmup:                warmup,
 	}, nil
 }
 
