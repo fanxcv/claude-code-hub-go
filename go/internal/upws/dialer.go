@@ -90,6 +90,8 @@ type Options struct {
 // Dialer 是上游 WS 拨号器。并发安全：它只持有不可变配置与一把缓存锁。
 type Dialer struct {
 	options Options
+	// alive 是 WS 静默探活节奏；测试可注入短时限，生产默认 30s/20s。
+	alive wsAliveBounds
 
 	mu sync.Mutex
 	// unsupported 是「端点明确不支持 WS 升级」的短期缓存：命中即不再尝试 WS（未发起握手）。
@@ -108,7 +110,7 @@ func New(options Options) *Dialer {
 	if options.UnsupportedTTL <= 0 {
 		options.UnsupportedTTL = defaultUnsupportedTTL
 	}
-	return &Dialer{options: options, unsupported: map[string]time.Time{}}
+	return &Dialer{options: options, alive: defaultWSAliveBounds(), unsupported: map[string]time.Time{}}
 }
 
 // Request 是一次上游 WS 调用的输入。
@@ -229,20 +231,39 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 	slot := sessionSlotFromContext(ctx)
 	key := identityKey(req, target, headers)
 
-	var conn *websocket.Conn
+	var sock *wsSocket
 	var connectMS *int
 	var history *nativeSnapshot
 	reused := false
 	fullOnly := false
+	alive := d.resolveAlive()
 	if slot != nil {
-		if taken, prior, priorFullOnly, ok := slot.take(key); ok {
-			conn = taken
-			history = prior
-			fullOnly = priorFullOnly
-			reused = true
+		if taken, ok := slot.take(key); ok {
+			if taken.idleFor >= alive.quiet && alive.quiet > 0 {
+				if ctx.Err() != nil {
+					_ = taken.sock.closeNow()
+					return Outcome{Attempted: true, Reason: DowngradeErrorPreFirstEvent, Err: ctx.Err()}
+				}
+				if !taken.sock.probe(ctx, alive.pong) {
+					_ = taken.sock.closeNow()
+					if ctx.Err() != nil {
+						return Outcome{Attempted: true, Reason: DowngradeErrorPreFirstEvent, Err: ctx.Err()}
+					}
+				} else {
+					sock = taken.sock
+					history = taken.history
+					fullOnly = taken.fullOnly
+					reused = true
+				}
+			} else {
+				sock = taken.sock
+				history = taken.history
+				fullOnly = taken.fullOnly
+				reused = true
+			}
 		}
 	}
-	if conn == nil {
+	if sock == nil {
 		dialStartedAt := time.Now()
 		connectCtx, cancelConnect := context.WithTimeout(ctx, d.resolveConnectTimeout())
 		dialed, resp, err := websocket.Dial(connectCtx, target, &websocket.DialOptions{
@@ -266,12 +287,14 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 			d.logDowngrade("upws.ws_handshake_rejected", req.EndpointURL, reason, err)
 			return Outcome{Attempted: true, Reason: reason, Err: err, ConnectMS: connectMS}
 		}
-		conn = dialed
+		sock = newWSSocket(dialed, d.options.Now)
 	}
+	conn := sock.conn
 	conn.SetReadLimit(defaultReadLimit)
 
 	reader := &frameReader{
-		conn:            conn,
+		sock:            sock,
+		alive:           alive,
 		ctx:             ctx,
 		headersTimeout:  d.resolveHeadersTimeout(),
 		bodyIdleTimeout: d.resolveBodyIdleTimeout(),
@@ -443,6 +466,17 @@ func (d *Dialer) resolveHeadersTimeout() time.Duration {
 
 func (d *Dialer) resolveBodyIdleTimeout() time.Duration {
 	return resolveTimeout(d.options.BodyIdleTimeout, dial.DefaultBodyIdleTimeout)
+}
+
+func (d *Dialer) resolveAlive() wsAliveBounds {
+	bounds := d.alive
+	if bounds.quiet <= 0 {
+		bounds.quiet = defaultWSQuiet
+	}
+	if bounds.pong <= 0 {
+		bounds.pong = defaultWSPongWait
+	}
+	return bounds
 }
 
 func resolveTimeout(value, fallback time.Duration) time.Duration {

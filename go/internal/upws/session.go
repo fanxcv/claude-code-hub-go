@@ -12,8 +12,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/coder/websocket"
 )
 
 // defaultIdleTTL 是槽内空闲连接的最长保留时间。
@@ -59,7 +57,7 @@ type idleTimer interface {
 // idleWS 是槽内至多的一条空闲连接及其身份键、原生增量历史与全量降级标记。
 type idleWS struct {
 	key            string
-	conn           *websocket.Conn
+	sock           *wsSocket
 	history        *nativeSnapshot
 	nativeFullOnly bool
 	timer          idleTimer
@@ -69,6 +67,14 @@ func (i *idleWS) stopTimer() {
 	if i != nil && i.timer != nil {
 		i.timer.Stop()
 	}
+}
+
+// idleTake 是从槽中取出的可复用连接及其空闲时长。
+type idleTake struct {
+	sock     *wsSocket
+	history  *nativeSnapshot
+	fullOnly bool
+	idleFor  time.Duration
 }
 
 // sessionSlot 是一条入站连接上的有界 socket 槽（最多保留一条空闲连接）。
@@ -101,12 +107,14 @@ func (s *sessionSlot) close() {
 	s.closed = true
 	idle := s.idle
 	s.idle = nil
+	var sock *wsSocket
 	if idle != nil {
 		idle.stopTimer()
+		sock = idle.sock
 	}
 	s.mu.Unlock()
-	if idle != nil {
-		_ = idle.conn.CloseNow()
+	if sock != nil {
+		_ = sock.closeNow()
 	}
 }
 
@@ -120,45 +128,69 @@ func (s *sessionSlot) expireIdle(target *idleWS) {
 	}
 	s.idle = nil
 	s.mu.Unlock()
-	_ = target.conn.CloseNow()
+	_ = target.sock.closeNow()
 }
 
-// take 取出可复用的空闲连接；身份不同时关闭旧连接并返回 nil（调用方新建）。
-func (s *sessionSlot) take(key string) (*websocket.Conn, *nativeSnapshot, bool, bool) {
+// evictIdle 在空闲连接被确认关闭或失效时提前剔除，不等到 TTL 到期。
+func (s *sessionSlot) evictIdle(target *idleWS) {
+	s.mu.Lock()
+	if s.closed || s.idle != target {
+		s.mu.Unlock()
+		return
+	}
+	s.idle = nil
+	target.stopTimer()
+	s.mu.Unlock()
+	_ = target.sock.closeNow()
+}
+
+// take 取出可复用的空闲连接；身份不同或已被判失效时关闭旧连接并返回 false（调用方新建）。
+func (s *sessionSlot) take(key string) (idleTake, bool) {
 	if s == nil {
-		return nil, nil, false, false
+		return idleTake{}, false
 	}
 	s.mu.Lock()
 	if s.closed || s.idle == nil {
 		s.mu.Unlock()
-		return nil, nil, false, false
+		return idleTake{}, false
 	}
 	idle := s.idle
 	s.idle = nil
 	idle.stopTimer()
 	s.mu.Unlock()
 	if idle.key != key {
-		_ = idle.conn.CloseNow()
-		return nil, nil, false, false
+		_ = idle.sock.closeNow()
+		return idleTake{}, false
 	}
-	return idle.conn, idle.history, idle.nativeFullOnly, true
+	idleFor, ok := idle.sock.claimIdle()
+	if !ok {
+		_ = idle.sock.closeNow()
+		return idleTake{}, false
+	}
+	return idleTake{
+		sock:     idle.sock,
+		history:  idle.history,
+		fullOnly: idle.nativeFullOnly,
+		idleFor:  idleFor,
+	}, true
 }
 
 // put 归还一条干净空闲连接及其最近历史；槽已关闭或已占用时关闭多余连接（保持有界）。
-func (s *sessionSlot) put(key string, conn *websocket.Conn, history *nativeSnapshot, nativeFullOnly bool) {
-	if s == nil || conn == nil {
+func (s *sessionSlot) put(key string, sock *wsSocket, history *nativeSnapshot, nativeFullOnly bool) {
+	if s == nil || sock == nil {
 		return
 	}
 	s.mu.Lock()
 	if s.closed || s.idle != nil {
 		s.mu.Unlock()
-		_ = conn.CloseNow()
+		_ = sock.closeNow()
 		return
 	}
-	idle := &idleWS{key: key, conn: conn, history: history, nativeFullOnly: nativeFullOnly}
+	idle := &idleWS{key: key, sock: sock, history: history, nativeFullOnly: nativeFullOnly}
 	s.idle = idle
 	s.armIdle(idle)
 	s.mu.Unlock()
+	sock.watchIdle(func() { s.evictIdle(idle) })
 }
 
 func (s *sessionSlot) armIdle(idle *idleWS) {

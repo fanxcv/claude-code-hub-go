@@ -8,8 +8,6 @@ import (
 	"io"
 	"sync"
 	"time"
-
-	"github.com/coder/websocket"
 )
 
 // SSE 合成用的分隔符。既有 SSE 管线认 `data: <json>\n\n`，与 HTTP 路径逐字同形，
@@ -97,7 +95,9 @@ func isTerminalEvent(frame []byte) bool {
 // 调用方（门控/流式泵）按字节读，本类型按帧读，中间只多一份「单帧的 SSE 形态」缓冲，
 // 不复制整条响应。
 type frameReader struct {
-	conn *websocket.Conn
+	sock *wsSocket
+	// alive 是本轮静默探活节奏；活动读在途时按它发 Ping/Pong，不改动硬时限。
+	alive wsAliveBounds
 	// ctx 是请求上下文：它被取消时必须中断在读的帧上（客户端断开 → 中断上游）。
 	ctx context.Context
 	// stop 撤销「ctx 取消 → 关闭连接」的回调（clean Close 归还会话槽前调用）。
@@ -181,7 +181,7 @@ func (r *frameReader) disarm() bool {
 func (r *frameReader) closeNow() error {
 	r.disarm()
 	r.closeOnce.Do(func() {
-		r.closeErr = r.conn.CloseNow()
+		r.closeErr = r.sock.closeNow()
 	})
 	return r.closeErr
 }
@@ -263,7 +263,11 @@ func (r *frameReader) returnLeaseIfCleanLocked() {
 	if !r.nativeFullOnly && r.native != nil && r.completedID != "" {
 		history = newNativeSnapshot(r.native, r.completedID, r.completedOutput)
 	}
-	r.slot.put(r.key, r.conn, history, r.nativeFullOnly)
+	if r.sock.markIdle() {
+		r.slot.put(r.key, r.sock, history, r.nativeFullOnly)
+	} else {
+		_ = r.sock.closeNow()
+	}
 	r.lease.Release()
 }
 
@@ -326,22 +330,97 @@ func (r *frameReader) resetBeforeFirstEvent() {
 }
 
 func (r *frameReader) readFrame(timeout time.Duration) ([]byte, error) {
-	ctx := r.ctx
-	cancel := context.CancelFunc(func() {})
+	read := r.sock.ensureRead()
+	if read == nil {
+		return nil, io.ErrClosedPipe
+	}
+	var timeoutTimer *time.Timer
+	var timeoutC <-chan time.Time
 	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, timeout)
+		timeoutTimer = time.NewTimer(timeout)
+		timeoutC = timeoutTimer.C
+		defer timeoutTimer.Stop()
 	}
-	defer cancel()
-	kind, data, err := r.conn.Read(ctx)
-	if err != nil {
-		return nil, err
+	quiet := r.alive.quiet
+	pong := r.alive.pong
+	canPing := quiet > 0 && pong > 0 && (timeout <= 0 || timeout > quiet)
+	var quietTimer *time.Timer
+	var quietC <-chan time.Time
+	if canPing {
+		quietTimer = time.NewTimer(quiet)
+		quietC = quietTimer.C
+		defer quietTimer.Stop()
 	}
-	if kind != websocket.MessageText {
-		// Responses WS 的事件面只走文本帧（openai/codex 的读循环按文本帧解析），
-		// 故这里显式报错而不是猜测 binary 帧的内容。
-		return nil, fmt.Errorf("upws: 上游回传 binary 帧，Responses WS 只发文本帧")
+	var pingC <-chan error
+	var pingSeq int64
+	for {
+		select {
+		case <-read.done:
+			r.sock.consumeRead(read)
+			if read.err != nil {
+				return nil, read.err
+			}
+			return read.data, nil
+		case <-r.ctx.Done():
+			_ = r.sock.closeNow()
+			return nil, r.ctx.Err()
+		case <-timeoutC:
+			_ = r.sock.closeNow()
+			return nil, fmt.Errorf("upws: 等待上游 WS 帧超时: %w", context.DeadlineExceeded)
+		case <-quietC:
+			quietC = nil
+			stopWSTimer(quietTimer)
+			pingSeq = r.sock.readSeq.Load()
+			result := make(chan error, 1)
+			pingC = result
+			go func() { result <- r.sock.ping(pong) }()
+		case err := <-pingC:
+			pingC = nil
+			if err == nil {
+				quietC = resetWSTimer(quietTimer, quiet)
+				continue
+			}
+			if ctxErr := r.ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if r.sock.ctx.Err() != nil {
+				return nil, err
+			}
+			if r.sock.readSeq.Load() != pingSeq || wsReadDone(read) {
+				quietC = resetWSTimer(quietTimer, quiet)
+				continue
+			}
+			_ = r.sock.closeNow()
+			return nil, fmt.Errorf("upws: 上游 WS 探活失败: %w", err)
+		}
 	}
-	return data, nil
+}
+
+func stopWSTimer(timer *time.Timer) {
+	if timer == nil {
+		return
+	}
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+}
+
+func resetWSTimer(timer *time.Timer, delay time.Duration) <-chan time.Time {
+	stopWSTimer(timer)
+	timer.Reset(delay)
+	return timer.C
+}
+
+func wsReadDone(read *wsRead) bool {
+	select {
+	case <-read.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // Close 关闭响应体：只有干净消费完 response.completed 才把连接归还会话槽，
@@ -365,7 +444,7 @@ func (r *frameReader) Close() error {
 	}
 	slot := r.slot
 	key := r.key
-	conn := r.conn
+	sock := r.sock
 	native := r.native
 	fullOnly := r.nativeFullOnly
 	completedID := r.completedID
@@ -381,7 +460,11 @@ func (r *frameReader) Close() error {
 		if !fullOnly && native != nil && completedID != "" && !errorSeen {
 			history = newNativeSnapshot(native, completedID, completedOutput)
 		}
-		slot.put(key, conn, history, fullOnly)
+		if sock.markIdle() {
+			slot.put(key, sock, history, fullOnly)
+		} else {
+			_ = sock.closeNow()
+		}
 		return nil
 	}
 	return r.closeNow()
