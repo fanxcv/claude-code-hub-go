@@ -441,6 +441,8 @@ func forwardLoop(
 	// statefulRejection 记住首次「候选无法承载状态型字段」的拒绝。候选级跳过不留失败留痕，
 	// 故池子耗尽时由它（而不是 lastFailure）决定客户端看到什么。
 	var statefulRejection *StatefulConversionError
+	// effortRejection 记住已知不支持的思考档位在候选级跳过时的安全诊断；同样不落失败留痕。
+	var effortRejection *Failure
 	// 整流器的可变副本：整流器改写的是**客户端正文快照**，而客户端正文是「每次尝试重新
 	// BuildPlan」的输入，故改写必须回到这份副本上，下一次尝试才拿得到整流后的正文。
 	rectifier := rectifierState{client: deps.Facts.Client, sink: deps.RectifierAudit}
@@ -569,6 +571,28 @@ func forwardLoop(
 				// 计划构造失败属本地配置/请求问题：重试同一供应商或换供应商都不会变好。但若此前
 				// 已有真实尝试，那些尝试仍须交回调用方——零 attempt 才归 nil。
 				return exitWithError(err)
+			}
+
+			// 已记住「此范围不支持该真实思考档位」：不拨号、不计尝试/健康度，换支持的候选。
+			// 原始透传本就不允许切换，直接给出可诊断的参数不匹配错误。
+			if unsupportedEffort, supported, blocked := lookupKnownUnsupportedEffort(plan, deps.now()); blocked {
+				mismatch := newEffortCapabilityFailure(plan, current.Provider, endpoint, attempt, unsupportedEffort, supported)
+				if effortRejection == nil {
+					effortRejection = mismatch
+				}
+				deps.logger().Warn("forward: 已知不支持该思考档位，跳过候选", map[string]any{
+					"provider_id": current.Provider.ID,
+					"endpoint_id": endpoint.ID,
+					"protocol":    string(plan.Protocol),
+					"effort":      unsupportedEffort,
+					"supported":   supported,
+					"effect":      "candidate_skipped",
+				})
+				if skipRetryAndSwitch {
+					return exitWithError(mismatch)
+				}
+				failedProviders = append(failedProviders, current.Provider.ID)
+				break
 			}
 
 			// 计划构造成功＝这个候选真的进入尝试：此刻才计尝试额度与留痕，而且**每个候选只计
@@ -748,6 +772,9 @@ func forwardLoop(
 		//
 		// 全池候选都因状态型字段不可服务与「供应商都失败」必须分开：前者要客户端改道，
 		// 后者只需重试。
+		if effortRejection != nil {
+			return exitWithError(effortRejection)
+		}
 		if statefulRejection != nil {
 			return exitWithError(statefulRejection)
 		}
@@ -1016,7 +1043,12 @@ func (d Deps) completeResponse(
 		}, nil
 	}
 
-	errorBody, _ := truncateBody(body, limits.MaxErrorBodyBytes)
+	errorBody, truncated := truncateBody(body, limits.MaxErrorBodyBytes)
+	if !truncated {
+		if failure := d.effortCapabilityFailure(plan, outcome, response.StatusCode, errorBody); failure != nil {
+			return nil, failure
+		}
+	}
 	message := messageFromErrorBody(errorBody)
 	if message == "" {
 		message = fmt.Sprintf("Provider returned %d: %s", response.StatusCode, response.Status)

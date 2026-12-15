@@ -195,7 +195,9 @@ type hedgeRace struct {
 	// statefulRejection 是本次竞速遇到的「候选无法承载状态型字段」拒绝（取首次）。
 	// 它不落成 lastFailure：跳过候选不是上游故障，只有池子耗尽时它才变成客户端的 400。
 	statefulRejection *StatefulConversionError
-	launching         bool
+	// effortRejection 是已知思考档位不支持而跳过候选时的安全诊断，口径同 statefulRejection。
+	effortRejection *Failure
+	launching       bool
 	// launchPending 记「启动窗口被占用期间收到过一次启动申请」。窗口持有者退出时必须补跑它，
 	// 否则最后一路失败时可能既没有在途请求，也没人再推进选路。
 	launchPending bool
@@ -453,6 +455,12 @@ func (r *hedgeRace) runAttempt(c *Candidate, seq int, maxInFlight int) {
 		return
 	}
 	attempt.plan = plan
+
+	// 已记住「此范围不支持该真实思考档位」：不拨号、不计尝试/健康度，直接换支持原档的候选。
+	if unsupportedEffort, supported, blocked := lookupKnownUnsupportedEffort(plan, r.deps.now()); blocked {
+		r.skipUnsupportedEffort(attempt, unsupportedEffort, supported)
+		return
+	}
 
 	// 首字节阈值：进入传输调用前装配（对齐 Node armAttemptThreshold）。
 	if c.Provider.FirstByteTimeoutStreamingMS > 0 {
@@ -902,6 +910,35 @@ func (r *hedgeRace) skipUnservableStateful(attempt *hedgeAttempt, rejection *Sta
 	r.launchAlternative()
 }
 
+// skipUnsupportedEffort 处理「已记住该候选不支持真实发送的思考档位」：不拨号、不留失败留痕、
+// 不计供应商健康度，把候选记入排除集并推进到下一个候选；池子耗尽时交回安全诊断。
+func (r *hedgeRace) skipUnsupportedEffort(attempt *hedgeAttempt, effort string, supported []string) {
+	mismatch := newEffortCapabilityFailure(attempt.plan, attempt.provider, attempt.endpoint, attempt.seq, effort, supported)
+	r.mu.Lock()
+	if r.winnerCommitted {
+		attempt.outcomeRecorded = true
+		r.active--
+		r.mu.Unlock()
+		return
+	}
+	if r.effortRejection == nil {
+		r.effortRejection = mismatch
+	}
+	attempt.outcomeRecorded = true
+	r.active--
+	r.mu.Unlock()
+
+	r.deps.logger().Warn("forward: 已知不支持该思考档位，跳过候选", map[string]any{
+		"provider_id": attempt.provider.ID,
+		"endpoint_id": attempt.endpoint.ID,
+		"effort":      effort,
+		"supported":   supported,
+		"effect":      "candidate_skipped",
+		"race":        true,
+	})
+	r.launchAlternative()
+}
+
 // reportContent 报告潜在胜者并做胜者仲裁。
 func (r *hedgeRace) reportContent(attempt *hedgeAttempt, content *streamAttempt) {
 	r.mu.Lock()
@@ -1240,6 +1277,8 @@ func (r *hedgeRace) finishExhausted(selectErr error) {
 	switch {
 	case r.lastFailure != nil:
 		err = r.lastFailure
+	case r.effortRejection != nil:
+		err = r.effortRejection
 	case r.statefulRejection != nil:
 		// 池中所有候选都无法承载状态型字段：给客户端 400 + 字段名（与串行路径同口径），
 		// 而不是一个「供应商耗尽」的 5xx。

@@ -261,7 +261,7 @@ type Failure struct {
 	Err error
 }
 
-// Error 实现 error；文案不含密钥与请求正文。
+// Error 实现 error；文案不含密钥与请求正文（Internal 失败的 Message 由本进程生成，可一并展示）。
 func (f *Failure) Error() string {
 	if f == nil {
 		return "forward: 尝试失败"
@@ -271,6 +271,9 @@ func (f *Failure) Error() string {
 		target = fmt.Sprintf("provider#%d", f.ProviderID)
 	}
 	if f.StatusCode > 0 {
+		if f.Internal && f.Message != "" {
+			return fmt.Sprintf("forward: %s 返回 %d（%s，第 %d 次尝试）：%s", target, f.StatusCode, f.Category, f.Attempt, f.Message)
+		}
 		return fmt.Sprintf("forward: %s 返回 %d（%s，第 %d 次尝试）", target, f.StatusCode, f.Category, f.Attempt)
 	}
 	return fmt.Sprintf("forward: %s 失败（%s，第 %d 次尝试）：%s", target, f.Category, f.Attempt, f.Message)
