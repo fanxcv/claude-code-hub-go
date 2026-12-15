@@ -88,8 +88,19 @@ func (h *Handler) pumpStream(
 	// 异步终态写模式下 stream.Completion() 只等到「已入队」，故再等一次该行的 flush：退出序列
 	// 要的是「已落库」，而不是「已交给队列」（barrier 为 nil 时这次等待不存在）。
 	rowID, hasRowID := settlementRowID(state)
+	var compactDetector *compactionStreamDetector
+	var compactReady chan struct{}
+	var compactFound bool
+	if state != nil && state.compactScope != nil {
+		compactDetector = newCompactionStreamDetector()
+		compactReady = make(chan struct{})
+	}
 	pending := h.settlements.begin(func() {
-		stream.Completion()
+		outcome := stream.Completion()
+		if compactDetector != nil {
+			<-compactReady
+			h.recordCompactStreamOutcome(state, result, outcome, compactFound)
+		}
 		h.awaitSettlementFlush(request, rowID, hasRowID)
 	})
 	defer func() {
@@ -104,6 +115,13 @@ func (h *Handler) pumpStream(
 			})
 		}
 	}()
+	if compactDetector != nil {
+		defer func() {
+			compactDetector.finish()
+			compactFound = compactDetector.hasCheckpoint()
+			close(compactReady)
+		}()
+	}
 
 	copyUpstreamHeaders(writer.Header(), deliveredHeaders)
 	// 流式响应长度未知：必须抹掉上游可能带来的长度（门控前缀会改变实际字节数）。
@@ -141,6 +159,9 @@ func (h *Handler) pumpStream(
 		}
 		if canFlush {
 			flusher.Flush()
+		}
+		if compactDetector != nil {
+			compactDetector.push(payload)
 		}
 		// 喂给 spool 的是「已写给客户端的字节」，与 Node 的客户端可见文本同一口径：
 		// 门控前缀、转换与修正器都已包含在该字节流里。

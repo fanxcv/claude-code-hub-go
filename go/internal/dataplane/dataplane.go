@@ -148,6 +148,8 @@ type RequestState struct {
 	// sessionID 是本次请求绑定的物理会话 id（守卫链的会话步骤赋值），供错误体挂
 	// cch_session_id 与后续读取共用一份；空串表示本请求没有会话身份。
 	sessionID string
+	// compactScope 是本请求被识别为压缩时的哈希作用域；nil 表示不做压缩失败保护。
+	compactScope *compactScope
 	// responseCapture 是响应正文的**有界头尾捕获**；nil 表示本请求不落正文
 	// （高并发模式、STORE_SESSION_RESPONSE_BODY 关闭或未接线）。
 	//
@@ -358,6 +360,8 @@ type Handler struct {
 	settlements *settlementTracker
 	// streams 是进程级流式响应名额（只记并发数）；nil 表示未配置上限。
 	streams *ingress.Limiter
+	// compact 是本实例短期压缩失败计数的有界窗口。
+	compact *compactFailGuard
 }
 
 // New 装配数据面处理器。
@@ -388,6 +392,7 @@ func New(options Options) (*Handler, error) {
 	}
 	return &Handler{
 		options: options, logger: logger, settlements: newSettlementTracker(), streams: streams,
+		compact: newCompactFailGuard(func() time.Time { return nowOr(options.Now) }),
 	}, nil
 }
 
@@ -651,6 +656,12 @@ func (h *Handler) forward(
 		))
 		return
 	}
+	if wait, blocked := h.checkCompactGuard(state, selection.ProviderID, body); blocked {
+		message := compactBlockedMessage(wait)
+		h.settleFailure(requestCtx, state, http.StatusBadRequest, message)
+		h.writeGuardResponse(writer, state, guard.BuildError(http.StatusBadRequest, message, ""))
+		return
+	}
 
 	facts := h.selectionFacts(state, body, deps)
 	// 原始透传端点的「不重试、不切换」由候选携带：它同时是 forward 的竞速前置条件，
@@ -779,6 +790,7 @@ func (h *Handler) forward(
 		h.pumpStream(writer, request, result, state)
 		return
 	}
+	h.recordCompactForwardResult(state, result, err)
 	if err != nil {
 		// 全部尝试耗尽：终态已由 forward 的结算缝落库，这里只把最后归因翻成响应。
 		failure := errorFailure(&result.Result, err)
