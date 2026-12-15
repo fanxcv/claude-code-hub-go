@@ -153,6 +153,8 @@ type Request struct {
 	// 恢复出一个非空 SessionID，按空串判定会让这道兜底永不触发（见 select.go 的注释）。
 	// 零值即 SessionIdentityClient：既有调用方不传时行为与接线前逐字一致。
 	SessionIdentity SessionIdentity
+	// ProviderFilter 是调用方追加的硬过滤（例如检查点签发方限制）：返回 false 的候选在基础过滤阶段排除。
+	ProviderFilter func(Provider) bool
 }
 
 // SessionIdentity 是会话身份的来源，决定前缀兜底层是否参与本次选路。
@@ -331,6 +333,7 @@ func (s *Selector) resolve(ctx context.Context, req Request, withAffinity bool) 
 		clientGate:     req.ClientGate,
 		cooldown:       cooldown,
 		quarantined:    quarantineExcluded,
+		providerFilter: req.ProviderFilter,
 	})
 	dc := filtered.context
 

@@ -69,6 +69,8 @@ type ProviderRouter struct {
 	// SystemTimezone 解析系统时区（Node 的 resolveSystemTimezone）。按 Node 口径**每请求**
 	// 解析一次，而不是每个候选一次（provider-selector.ts:1293）。nil 时不判活动时段。
 	SystemTimezone func(ctx context.Context) string
+	// providerFilter 是本次请求附加的候选硬过滤（由 WithProviderFilter 注入的副本持有）。
+	providerFilter func(route.Provider) bool
 
 	logger *logx.Logger
 }
@@ -193,8 +195,9 @@ func (r *ProviderRouter) Select(ctx context.Context, req *pctx.Context) (pctx.Pr
 		AffinityFingerprint: r.affinityFingerprint(body, format),
 		// 两个请求级门槛：Node 在 pickRandomProvider 里每请求解析一次 systemTimezone 后做
 		// 活动时段判定（Step 2a-2），并用本次请求的头部/正文做供应商级客户端名单判定（Step 1）。
-		ScheduleGate: r.scheduleGate(ctx),
-		ClientGate:   r.clientGate(req),
+		ScheduleGate:   r.scheduleGate(ctx),
+		ClientGate:     r.clientGate(req),
+		ProviderFilter: r.providerFilter,
 	}
 	result, err := r.selector.Select(ctx, selectionRequest)
 	if err != nil {
@@ -399,6 +402,16 @@ func (r *ProviderRouter) WithBody(body BodyFactory) *ProviderRouter {
 	}
 	view := *r
 	view.Body = body
+	return &view
+}
+
+// WithProviderFilter 返回附带候选硬过滤的副本；nil 接收者不构造视图。
+func (r *ProviderRouter) WithProviderFilter(filter func(route.Provider) bool) ProviderSelector {
+	if r == nil {
+		return nil
+	}
+	view := *r
+	view.providerFilter = filter
 	return &view
 }
 

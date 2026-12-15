@@ -308,6 +308,13 @@ func (h *Handler) checkCompactGuard(state *RequestState, providerID int64, body 
 	return 0, false
 }
 
+func (h *Handler) compactProviderBlocked(state *RequestState, providerID int64) (time.Duration, bool) {
+	if h == nil || h.compact == nil || state == nil || state.compactScope == nil || providerID == 0 {
+		return 0, false
+	}
+	return h.compact.held(state.compactScope.key(providerID))
+}
+
 // compactionItem 是 Responses 协议里有效检查点的最小形状。
 type compactionItem struct {
 	Type             string `json:"type"`
@@ -318,41 +325,75 @@ func (i compactionItem) valid() bool {
 	return i.Type == "compaction" && strings.TrimSpace(i.EncryptedContent) != ""
 }
 
-type compactionPayload struct {
-	Type             string           `json:"type"`
-	EncryptedContent string           `json:"encrypted_content"`
-	Output           []compactionItem `json:"output"`
-	Item             *compactionItem  `json:"item"`
-	Response         *struct {
-		Type   string           `json:"type"`
-		Output []compactionItem `json:"output"`
-		Item   *compactionItem  `json:"item"`
-	} `json:"response"`
+type compactionResponse struct {
+	Type   string           `json:"type"`
+	Status string           `json:"status"`
+	Error  json.RawMessage  `json:"error"`
+	Output []compactionItem `json:"output"`
+	Item   *compactionItem  `json:"item"`
 }
 
-func (p compactionPayload) hasCheckpoint() bool {
-	if (compactionItem{Type: p.Type, EncryptedContent: p.EncryptedContent}).valid() {
-		return true
+type compactionPayload struct {
+	Type             string              `json:"type"`
+	EncryptedContent string              `json:"encrypted_content"`
+	Status           string              `json:"status"`
+	Error            json.RawMessage     `json:"error"`
+	Output           []compactionItem    `json:"output"`
+	Item             *compactionItem     `json:"item"`
+	Response         *compactionResponse `json:"response"`
+}
+
+func (p compactionPayload) checkpointItems() []compactionItem {
+	items := make([]compactionItem, 0, 4+len(p.Output))
+	if item := (compactionItem{Type: p.Type, EncryptedContent: p.EncryptedContent}); item.valid() {
+		items = append(items, item)
 	}
 	if p.Item != nil && p.Item.valid() {
-		return true
+		items = append(items, *p.Item)
 	}
 	for _, item := range p.Output {
 		if item.valid() {
-			return true
+			items = append(items, item)
 		}
 	}
 	if p.Response != nil {
 		if p.Response.Item != nil && p.Response.Item.valid() {
-			return true
+			items = append(items, *p.Response.Item)
 		}
 		for _, item := range p.Response.Output {
 			if item.valid() {
-				return true
+				items = append(items, item)
 			}
 		}
 	}
-	return false
+	return items
+}
+
+func (p compactionPayload) hasCheckpoint() bool {
+	return len(p.checkpointItems()) > 0
+}
+
+func (p compactionPayload) completed() bool {
+	if !jsonNullOrAbsent(p.Error) {
+		return false
+	}
+	if p.Status != "" && p.Status != "completed" {
+		return false
+	}
+	if p.Response != nil {
+		if !jsonNullOrAbsent(p.Response.Error) {
+			return false
+		}
+		if p.Response.Status != "" && p.Response.Status != "completed" {
+			return false
+		}
+	}
+	return true
+}
+
+func jsonNullOrAbsent(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed == "" || trimmed == "null"
 }
 
 // compactionResponseHasCheckpoint 判定非流式压缩响应是否带有效 compaction item。
@@ -369,9 +410,11 @@ func compactionResponseHasCheckpoint(body []byte) bool {
 
 // compactionStreamDetector 以有界 SSE 分帧器观察已交付的标准完整帧，不缓存整段响应。
 type compactionStreamDetector struct {
-	parser *gate.Parser
-	found  bool
-	failed bool
+	parser          *gate.Parser
+	found           bool
+	indeterminate   bool
+	invalidTerminal bool
+	checkpoints     []checkpointDigest
 }
 
 func newCompactionStreamDetector() *compactionStreamDetector {
@@ -381,49 +424,69 @@ func newCompactionStreamDetector() *compactionStreamDetector {
 }
 
 func (d *compactionStreamDetector) push(chunk []byte) {
-	if d == nil || d.found || d.failed || len(chunk) == 0 {
+	if d == nil || d.indeterminate || len(chunk) == 0 {
 		return
 	}
 	if _, err := d.parser.Visit(chunk, d.visit); err != nil {
-		d.failed = true
+		d.indeterminate = true
 	}
 }
 
 func (d *compactionStreamDetector) finish() {
-	if d == nil || d.found || d.failed {
+	if d == nil || d.indeterminate {
 		return
 	}
 	if _, err := d.parser.FinishVisit(d.visit); err != nil {
-		d.failed = true
+		d.indeterminate = true
 	}
 }
 
-func (d *compactionStreamDetector) visit(frame gate.Frame) bool {
-	if d.found {
-		return false
+func (d *compactionStreamDetector) addItem(item compactionItem) {
+	digest, ok := item.checkpointDigest()
+	if !ok {
+		return
 	}
+	d.found = true
+	if len(d.checkpoints) >= checkpointDigestMaxItems {
+		return
+	}
+	for _, existing := range d.checkpoints {
+		if existing == digest {
+			return
+		}
+	}
+	d.checkpoints = append(d.checkpoints, digest)
+}
+
+func (d *compactionStreamDetector) visit(frame gate.Frame) bool {
 	data := strings.TrimSpace(frame.Data)
 	if data == "" || data == "[DONE]" {
 		return true
 	}
-	var payload compactionPayload
-	if json.Unmarshal([]byte(data), &payload) != nil {
-		return true
-	}
 	event := strings.TrimSpace(frame.Event)
 	if event == "" {
-		event = payload.Type
+		event = checkpointFrameEventType(data)
 	}
 	switch event {
 	case "response.output_item.done":
-		if payload.Item != nil && payload.Item.valid() {
-			d.found = true
-			return false
+		var payload compactionPayload
+		if json.Unmarshal([]byte(data), &payload) != nil {
+			return true
+		}
+		if payload.Item != nil {
+			d.addItem(*payload.Item)
 		}
 	case "response.completed", "response.done":
-		if payload.hasCheckpoint() {
-			d.found = true
-			return false
+		var payload compactionPayload
+		if json.Unmarshal([]byte(data), &payload) != nil {
+			return true
+		}
+		if !payload.completed() {
+			d.invalidTerminal = true
+			return true
+		}
+		for _, item := range payload.checkpointItems() {
+			d.addItem(item)
 		}
 	}
 	return true
@@ -431,6 +494,21 @@ func (d *compactionStreamDetector) visit(frame gate.Frame) bool {
 
 func (d *compactionStreamDetector) hasCheckpoint() bool {
 	return d != nil && d.found
+}
+
+func (d *compactionStreamDetector) isIndeterminate() bool {
+	return d != nil && d.indeterminate
+}
+
+func (d *compactionStreamDetector) hasInvalidTerminal() bool {
+	return d != nil && d.invalidTerminal
+}
+
+func (d *compactionStreamDetector) checkpointDigests() []checkpointDigest {
+	if d == nil {
+		return nil
+	}
+	return append([]checkpointDigest(nil), d.checkpoints...)
 }
 
 func compactFailureStatusExcluded(status int) bool {
@@ -510,6 +588,7 @@ func (h *Handler) recordCompactStreamOutcome(
 	result *forward.StreamResult,
 	outcome forward.StreamOutcome,
 	found bool,
+	indeterminate bool,
 ) {
 	if state == nil || state.compactScope == nil || h == nil || h.compact == nil {
 		return
@@ -536,7 +615,14 @@ func (h *Handler) recordCompactStreamOutcome(
 	}
 	switch outcome.Kind {
 	case forward.TerminalCompleted:
-		h.recordCompactOutcome(state, providerID, found)
+		if found {
+			h.recordCompactOutcome(state, providerID, true)
+			return
+		}
+		if indeterminate {
+			return
+		}
+		h.recordCompactOutcome(state, providerID, false)
 	case forward.TerminalIncomplete, forward.TerminalUpstreamError,
 		forward.TerminalUpstreamTruncated, forward.TerminalIdleTimeout:
 		h.recordCompactOutcome(state, providerID, false)

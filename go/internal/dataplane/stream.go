@@ -90,8 +90,7 @@ func (h *Handler) pumpStream(
 	rowID, hasRowID := settlementRowID(state)
 	var compactDetector *compactionStreamDetector
 	var compactReady chan struct{}
-	var compactFound bool
-	if state != nil && state.compactScope != nil {
+	if state != nil && state.PC != nil && (state.compactScope != nil || isCheckpointResponsesPath(state.PC.Path())) {
 		compactDetector = newCompactionStreamDetector()
 		compactReady = make(chan struct{})
 	}
@@ -99,7 +98,10 @@ func (h *Handler) pumpStream(
 		outcome := stream.Completion()
 		if compactDetector != nil {
 			<-compactReady
-			h.recordCompactStreamOutcome(state, result, outcome, compactFound)
+			h.recordCompactStreamOutcome(
+				state, result, outcome, compactDetector.hasCheckpoint(), compactDetector.isIndeterminate(),
+			)
+			h.recordCheckpointOriginStream(state, outcome, compactDetector)
 		}
 		h.awaitSettlementFlush(request, rowID, hasRowID)
 	})
@@ -118,7 +120,6 @@ func (h *Handler) pumpStream(
 	if compactDetector != nil {
 		defer func() {
 			compactDetector.finish()
-			compactFound = compactDetector.hasCheckpoint()
 			close(compactReady)
 		}()
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/pctx"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/route"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/store"
 )
 
@@ -392,6 +393,11 @@ type WarmupRecord struct {
 // ProviderSelector 选定供应商；nil 表示不选路（链上留 warn 并继续）。
 type ProviderSelector interface {
 	Select(ctx context.Context, req *pctx.Context) (pctx.ProviderSelection, error)
+}
+
+// ProviderFilterSetter 是 ProviderSelector 的可选扩展：按请求附加候选硬过滤。
+type ProviderFilterSetter interface {
+	WithProviderFilter(filter func(route.Provider) bool) ProviderSelector
 }
 
 // MessageContextWriter 在转发前建立请求日志上下文（创建 message_request 行）。

@@ -1315,6 +1315,7 @@ func (s *Selector) validateAffinityCandidate(
 		endpoints:      req.Endpoint,
 		endpointGate:   s.opts.EndpointGate,
 		gates:          s.opts.Gates,
+		providerFilter: req.ProviderFilter,
 	}); blocked {
 		return false
 	}

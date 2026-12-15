@@ -2,6 +2,7 @@ package route
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,9 +22,11 @@ type Provider struct {
 	Name         string               `json:"name"`
 	ProviderType convert.ProviderType `json:"provider_type"`
 	URL          string               `json:"url"`
-	IsEnabled    bool                 `json:"is_enabled"`
-	Weight       int                  `json:"weight"`
-	Priority     *int                 `json:"priority"`
+	// CredentialDigest 是上游凭据的不可逆摘要（不持有原文），用于区分同一行的账号切换。
+	CredentialDigest [32]byte `json:"-"`
+	IsEnabled        bool     `json:"is_enabled"`
+	Weight           int      `json:"weight"`
+	Priority         *int     `json:"priority"`
 	// CostMultiplier 是 numeric 列：PostgreSQL 的 row_to_json 对 numeric 既可能给数字也可能给字符串，
 	// 用 json.Number 才两者皆容（用 string 会在真实库上直接反序列化失败）。
 	CostMultiplier  json.Number    `json:"cost_multiplier"`
@@ -88,6 +91,12 @@ type ProviderCostLimits struct {
 	// CostResetAt 对应 `providers.total_cost_reset_at`：既是周期限额的成本重置标记，
 	// 也是总额度的重置时刻（Node 在两次调用里传的是同一个字段）。
 	CostResetAt *time.Time
+}
+
+// CredentialDigest 计算上游凭据的不可逆归属摘要。
+func CredentialDigest(key string) [32]byte {
+	sum := sha256.Sum256([]byte("cch-provider-credential:v1\x00" + key))
+	return sum
 }
 
 // EffectivePriority 返回未做分组覆盖时的优先级（对应 Node 的 provider.priority ?? 0）。
@@ -216,6 +225,7 @@ func providerFromStore(row store.Provider) Provider {
 		Name:                               row.Name,
 		ProviderType:                       convert.ProviderType(row.ProviderType),
 		URL:                                row.URL,
+		CredentialDigest:                   CredentialDigest(row.Key),
 		IsEnabled:                          row.IsEnabled,
 		Weight:                             row.Weight,
 		Priority:                           &priority,

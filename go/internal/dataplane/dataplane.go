@@ -82,6 +82,8 @@ type SelectionFacts struct {
 	//
 	// 它只影响候选的「允许重试/切换」取值：转换与改写由路径映射决定（见 routes.go）。
 	RawPassthrough bool
+	// ProviderFilter 是选路层追加的候选硬过滤（如检查点签发方限制）；nil 表示不判定。
+	ProviderFilter func(route.Provider) bool
 }
 
 // CandidateSource 把一次已选中的供应商投影成转发候选（含密钥、端点与超时口径）。
@@ -150,6 +152,9 @@ type RequestState struct {
 	sessionID string
 	// compactScope 是本请求被识别为压缩时的哈希作用域；nil 表示不做压缩失败保护。
 	compactScope *compactScope
+	// checkpointOnce/checkpoint 缓存本请求的检查点签发方约束（在鉴权后只算一次）。
+	checkpointOnce sync.Once
+	checkpoint     checkpointConstraint
 	// responseCapture 是响应正文的**有界头尾捕获**；nil 表示本请求不落正文
 	// （高并发模式、STORE_SESSION_RESPONSE_BODY 关闭或未接线）。
 	//
@@ -362,6 +367,8 @@ type Handler struct {
 	streams *ingress.Limiter
 	// compact 是本实例短期压缩失败计数的有界窗口。
 	compact *compactFailGuard
+	// checkpoints 是本实例短期检查点签发归属的有界缓存。
+	checkpoints *checkpointOriginCache
 }
 
 // New 装配数据面处理器。
@@ -392,7 +399,8 @@ func New(options Options) (*Handler, error) {
 	}
 	return &Handler{
 		options: options, logger: logger, settlements: newSettlementTracker(), streams: streams,
-		compact: newCompactFailGuard(func() time.Time { return nowOr(options.Now) }),
+		compact:     newCompactFailGuard(func() time.Time { return nowOr(options.Now) }),
+		checkpoints: newCheckpointOriginCache(func() time.Time { return nowOr(options.Now) }),
 	}, nil
 }
 
@@ -524,6 +532,9 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			deps.MessageContext = h.options.Adapters.Message.WithBody(body.factory, deps.SessionLookup)
 		}
 	}
+	if setter, ok := deps.Provider.(guard.ProviderFilterSetter); ok {
+		deps.Provider = setter.WithProviderFilter(h.checkpointProviderFilter(state, body))
+	}
 	chain, err := guard.Assemble(deps, spec.Policy)
 	if err != nil {
 		h.logger.Error("dataplane.chain_build_failed", map[string]any{"path": request.URL.Path, "error": err.Error()})
@@ -541,6 +552,10 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		// 由转发层给出 503 `no_available_providers`（生产实测与 Node 逐字段对照得来）。
 		// 若并入下面的 500，客户端会看到 internal_server_error 而非可重试语义。
 		if errors.Is(err, guard.ErrNoProviderAvailable) {
+			if constraint := h.checkpointConstraintFor(state, body); constraint.active() {
+				h.rejectCheckpointConstraint(writer, requestCtx, state, constraint)
+				return
+			}
 			fields := map[string]any{"path": request.URL.Path}
 			// 归因：响应契约不可动（Node 同形），但日志必须能把两种成因分开——
 			// 「模型没人支持」与「供应商全不可用」此前共用这一条 503，用户只能靠猜。
@@ -662,11 +677,20 @@ func (h *Handler) forward(
 		h.writeGuardResponse(writer, state, guard.BuildError(http.StatusBadRequest, message, ""))
 		return
 	}
+	constraint := h.checkpointConstraintFor(state, body)
+	if constraint.kind == checkpointConstraintConflict || constraint.kind == checkpointConstraintModelMismatch ||
+		(constraint.kind == checkpointConstraintOrigin && selection.ProviderID != constraint.origin.providerID) {
+		h.rejectCheckpointConstraint(writer, requestCtx, state, constraint)
+		return
+	}
 
 	facts := h.selectionFacts(state, body, deps)
 	// 原始透传端点的「不重试、不切换」由候选携带：它同时是 forward 的竞速前置条件，
 	// 两处必须取同一个来源（见 routes.go 的 RawPassthrough 注释）。
 	facts.RawPassthrough = spec.RawPassthrough
+	if constraint.kind == checkpointConstraintOrigin {
+		facts.ProviderFilter = constraint.allowsProvider
+	}
 	candidate, capture, err := h.options.Candidates.Candidate(requestCtx, selection, facts)
 	if err != nil || candidate == nil {
 		h.logger.Error("dataplane.candidate_failed", map[string]any{
@@ -678,6 +702,14 @@ func (h *Handler) forward(
 			http.StatusServiceUnavailable, "供应商候选不可用", "",
 		))
 		return
+	}
+	if constraint.kind == checkpointConstraintOrigin {
+		filtered, compatible := filterCandidateForCheckpoint(candidate, constraint.origin)
+		if !compatible {
+			h.rejectCheckpointConstraint(writer, requestCtx, state, constraint)
+			return
+		}
+		candidate = filtered
 	}
 	state.recordSelection(selection.ProviderID, capture)
 	state.ProviderGroupTag = facts.ProviderGroupTag
@@ -698,19 +730,50 @@ func (h *Handler) forward(
 		return h.settler(state).NonStream(ctx, target, result, failure)
 	}
 	fwd.Select = func(ctx context.Context, excludeIDs []int64) (*forward.Candidate, error) {
-		nextFacts := facts
-		nextFacts.ExcludeIDs = excludeIDs
-		next, nextCapture, selectErr := h.options.Candidates.Failover(ctx, nextFacts)
-		if selectErr != nil {
-			return nil, selectErr
+		seen := make(map[int64]bool, len(excludeIDs)+2)
+		excluded := make([]int64, 0, len(excludeIDs)+2)
+		for _, id := range excludeIDs {
+			if !seen[id] {
+				seen[id] = true
+				excluded = append(excluded, id)
+			}
 		}
-		if next == nil {
-			return nil, nil
+		for {
+			nextFacts := facts
+			nextFacts.ExcludeIDs = excluded
+			next, nextCapture, selectErr := h.options.Candidates.Failover(ctx, nextFacts)
+			if selectErr != nil {
+				return nil, selectErr
+			}
+			if next == nil || next.Provider.ID == 0 || seen[next.Provider.ID] {
+				return nil, nil
+			}
+			if constraint.kind == checkpointConstraintOrigin {
+				filtered, compatible := filterCandidateForCheckpoint(next, constraint.origin)
+				if !compatible {
+					seen[next.Provider.ID] = true
+					excluded = append(excluded, next.Provider.ID)
+					continue
+				}
+				next = filtered
+			}
+			if _, blocked := h.compactProviderBlocked(state, next.Provider.ID); blocked {
+				seen[next.Provider.ID] = true
+				excluded = append(excluded, next.Provider.ID)
+				continue
+			}
+			state.recordSelection(next.Provider.ID, nextCapture)
+			// 故障转移后的倍率与分组标签取**新的**选中供应商：计费基准是实际服务本次请求的那家。
+			state.ProviderMultiplier = costMultiplierOf(nextCapture)
+			if nextCapture.Provider != nil {
+				if nextCapture.Provider.GroupTag != nil {
+					state.ProviderGroupTag = *nextCapture.Provider.GroupTag
+				} else {
+					state.ProviderGroupTag = ""
+				}
+			}
+			return next, nil
 		}
-		state.recordSelection(next.Provider.ID, nextCapture)
-		// 故障转移后的倍率取**新的**选中供应商：计费基准是实际服务本次请求的那家。
-		state.ProviderMultiplier = costMultiplierOf(nextCapture)
-		return next, nil
 	}
 	fwd.Facts, err = h.planFacts(pc, spec, body)
 	if err != nil {
@@ -792,6 +855,7 @@ func (h *Handler) forward(
 		return
 	}
 	h.recordCompactForwardResult(state, result, err)
+	h.recordCheckpointOriginResult(state, result, err)
 	if err != nil {
 		// 全部尝试耗尽：终态已由 forward 的结算缝落库，这里只把最后归因翻成响应。
 		failure := errorFailure(&result.Result, err)

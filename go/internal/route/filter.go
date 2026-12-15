@@ -61,6 +61,8 @@ type filterInput struct {
 	// 判定（准入档位 + 按请求的准入闸门）在 resolve 里一次算好再传进来：applyFilters 是纯过滤，
 	// 不该自己拿时钟与请求身份去掷骰子（那会让同一次选路在不同调用处得出不同结论）。
 	quarantined map[int64]bool
+	// providerFilter 是调用方追加的硬过滤（nil 即不判定）。
+	providerFilter func(Provider) bool
 }
 
 // filterResult 是候选过滤的结果与留痕。
@@ -355,6 +357,12 @@ func (s *Selector) basicFilterRejection(
 	if in.requestedModel != "" && !providerSupportsModel(p, in.requestedModel) {
 		record.Reason = ReasonModelNotAllowed
 		record.Details = "不支持模型 " + in.requestedModel
+		return true, record
+	}
+
+	if in.providerFilter != nil && !in.providerFilter(p) {
+		record.Reason = ReasonCheckpointOriginMismatch
+		record.Details = string(ReasonCheckpointOriginMismatch)
 		return true, record
 	}
 

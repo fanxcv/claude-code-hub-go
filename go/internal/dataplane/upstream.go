@@ -88,11 +88,12 @@ func (s *candidateSource) Failover(ctx context.Context, facts SelectionFacts) (*
 		return nil, route.Result{}, nil
 	}
 	result, err := s.router.selector.SelectFailover(ctx, route.Request{
-		Model:      facts.Model,
-		Format:     facts.Format,
-		Group:      facts.Group,
-		KeyID:      facts.KeyID,
-		ExcludeIDs: facts.ExcludeIDs,
+		Model:          facts.Model,
+		Format:         facts.Format,
+		Group:          facts.Group,
+		KeyID:          facts.KeyID,
+		ExcludeIDs:     facts.ExcludeIDs,
+		ProviderFilter: facts.ProviderFilter,
 		// AffinityBody 刻意不传：该路径不咨询亲和（Node parity，见 route.SelectFailover）。
 		// 传了也是死数据，而「传着却不用」还会给后来者把它改回 Select 留下静默复活的机会。
 	})
@@ -162,17 +163,18 @@ func (s *candidateSource) fromStore(
 	// 容错解码：脏值不得让这一跳失败（口径与 route 的桥接一致，详见 store.DecodeGroupPriorities）。
 	groupPriorities, _ := store.DecodeGroupPriorities(row.GroupPriorities)
 	capture := route.Result{Provider: &route.Provider{
-		ID:              row.ID,
-		Name:            row.Name,
-		ProviderType:    convert.ProviderType(row.ProviderType),
-		URL:             row.URL,
-		IsEnabled:       row.IsEnabled,
-		Weight:          row.Weight,
-		Priority:        &priority,
-		CostMultiplier:  row.CostMultiplier,
-		GroupTag:        row.GroupTag,
-		GroupPriorities: groupPriorities,
-		AllowedModels:   row.AllowedModels,
+		ID:               row.ID,
+		Name:             row.Name,
+		ProviderType:     convert.ProviderType(row.ProviderType),
+		URL:              row.URL,
+		CredentialDigest: route.CredentialDigest(row.Key),
+		IsEnabled:        row.IsEnabled,
+		Weight:           row.Weight,
+		Priority:         &priority,
+		CostMultiplier:   row.CostMultiplier,
+		GroupTag:         row.GroupTag,
+		GroupPriorities:  groupPriorities,
+		AllowedModels:    row.AllowedModels,
 	}}
 	candidate := &forward.Candidate{
 		Provider: forward.Provider{

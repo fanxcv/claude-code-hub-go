@@ -1,0 +1,941 @@
+package dataplane
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/dial"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/gate"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/guard"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/pctx"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/route"
+)
+
+const checkpointTestClientKey = "checkpoint-client-key"
+
+type checkpointTestSource struct {
+	mu        sync.RWMutex
+	providers []route.Provider
+}
+
+func (s *checkpointTestSource) set(providers ...route.Provider) {
+	s.mu.Lock()
+	s.providers = append([]route.Provider(nil), providers...)
+	s.mu.Unlock()
+}
+
+func (s *checkpointTestSource) Providers(context.Context) ([]route.Provider, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]route.Provider(nil), s.providers...), nil
+}
+
+func (s *checkpointTestSource) Provider(_ context.Context, id int64) (*route.Provider, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, provider := range s.providers {
+		if provider.ID == id {
+			copied := provider
+			return &copied, nil
+		}
+	}
+	return nil, route.ErrProviderNotFound
+}
+
+func (s *checkpointTestSource) Endpoints(context.Context, int64, convert.ProviderType) ([]route.Endpoint, error) {
+	return nil, nil
+}
+
+func checkpointTestRouteProvider(id int64, rawURL, key string, priority int) route.Provider {
+	return route.Provider{
+		ID:               id,
+		Name:             fmt.Sprintf("provider-%d", id),
+		ProviderType:     convert.ProviderCodex,
+		URL:              rawURL,
+		CredentialDigest: route.CredentialDigest(key),
+		IsEnabled:        true,
+		Weight:           1,
+		Priority:         &priority,
+		CostMultiplier:   json.Number("1"),
+	}
+}
+
+type checkpointTestProviderSelector struct {
+	selector *route.Selector
+	model    string
+	filter   func(route.Provider) bool
+}
+
+func newCheckpointTestProviderSelector(source route.Source) *checkpointTestProviderSelector {
+	return &checkpointTestProviderSelector{
+		selector: route.NewSelector(route.Options{Source: source, Rand: func() float64 { return 0 }}),
+		model:    compactTestModel,
+	}
+}
+
+func (s *checkpointTestProviderSelector) WithProviderFilter(filter func(route.Provider) bool) guard.ProviderSelector {
+	view := *s
+	view.filter = filter
+	return &view
+}
+
+func (s *checkpointTestProviderSelector) Select(ctx context.Context, pc *pctx.Context) (pctx.ProviderSelection, error) {
+	keyID := int64(0)
+	if auth, ok := pc.Auth(); ok {
+		keyID = auth.KeyID
+	}
+	result, err := s.selector.Select(ctx, route.Request{
+		Model:          s.model,
+		Format:         convert.FormatResponse,
+		KeyID:          keyID,
+		ProviderFilter: s.filter,
+	})
+	if err != nil {
+		return pctx.ProviderSelection{}, err
+	}
+	if result.Provider == nil {
+		return pctx.ProviderSelection{}, guard.NewNoProviderError(result.Context, string(convert.FormatResponse))
+	}
+	selection := pctx.ProviderSelection{
+		ProviderID: result.Provider.ID,
+		Name:       result.Provider.Name,
+		Type:       string(result.Provider.ProviderType),
+		Endpoint:   result.Provider.URL,
+	}
+	pc.SetProvider(selection)
+	return selection, nil
+}
+
+type checkpointTestCandidateSpec struct {
+	url         string
+	key         string
+	endpoints   []forward.Endpoint
+	firstByteMS int
+}
+
+type checkpointTestCandidateSource struct {
+	mu       sync.RWMutex
+	specs    map[int64]checkpointTestCandidateSpec
+	selector *route.Selector
+	model    string
+}
+
+func newCheckpointTestCandidateSource(selector *route.Selector) *checkpointTestCandidateSource {
+	return &checkpointTestCandidateSource{
+		specs:    map[int64]checkpointTestCandidateSpec{},
+		selector: selector,
+		model:    compactTestModel,
+	}
+}
+
+func (c *checkpointTestCandidateSource) set(id int64, spec checkpointTestCandidateSpec) {
+	c.mu.Lock()
+	c.specs[id] = spec
+	c.mu.Unlock()
+}
+
+func (c *checkpointTestCandidateSource) candidate(id int64) *forward.Candidate {
+	c.mu.RLock()
+	spec, ok := c.specs[id]
+	c.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	attempts := 1
+	endpoints := append([]forward.Endpoint(nil), spec.endpoints...)
+	return &forward.Candidate{
+		Provider: forward.Provider{
+			ID:                          id,
+			Name:                        fmt.Sprintf("provider-%d", id),
+			Type:                        convert.ProviderCodex,
+			URL:                         spec.url,
+			Key:                         spec.key,
+			Endpoints:                   endpoints,
+			MaxRetryAttempts:            &attempts,
+			FirstByteTimeoutStreamingMS: spec.firstByteMS,
+		},
+		Endpoints: endpoints,
+	}
+}
+
+func (c *checkpointTestCandidateSource) Candidate(
+	_ context.Context,
+	selection pctx.ProviderSelection,
+	_ SelectionFacts,
+) (*forward.Candidate, route.Result, error) {
+	candidate := c.candidate(selection.ProviderID)
+	if candidate == nil {
+		return nil, route.Result{}, nil
+	}
+	return candidate, route.Result{Provider: &route.Provider{ID: selection.ProviderID}}, nil
+}
+
+func (c *checkpointTestCandidateSource) Failover(
+	ctx context.Context,
+	facts SelectionFacts,
+) (*forward.Candidate, route.Result, error) {
+	result, err := c.selector.SelectFailover(ctx, route.Request{
+		Model:          c.model,
+		Format:         convert.FormatResponse,
+		Group:          facts.Group,
+		KeyID:          facts.KeyID,
+		ExcludeIDs:     facts.ExcludeIDs,
+		ProviderFilter: facts.ProviderFilter,
+	})
+	if err != nil {
+		return nil, result, err
+	}
+	if result.Provider == nil {
+		return nil, result, nil
+	}
+	candidate := c.candidate(result.Provider.ID)
+	if candidate == nil {
+		return nil, route.Result{}, nil
+	}
+	return candidate, result, nil
+}
+
+type checkpointTestAuth struct {
+	keys map[string]guard.AuthResolution
+}
+
+func (a checkpointTestAuth) ResolveAPIKey(_ context.Context, key string) (guard.AuthResolution, error) {
+	if resolved, ok := a.keys[key]; ok {
+		return resolved, nil
+	}
+	return guard.AuthResolution{}, guard.ErrKeyNotFound
+}
+
+func (a checkpointTestAuth) User(_ context.Context, id int64) (guard.User, error) {
+	return guard.User{ID: id, Name: fmt.Sprintf("user-%d", id), IsEnabled: true}, nil
+}
+
+func (a checkpointTestAuth) MarkUserExpired(context.Context, int64) error { return nil }
+
+func checkpointTestDefaultAuth() checkpointTestAuth {
+	return checkpointTestAuth{keys: map[string]guard.AuthResolution{
+		checkpointTestClientKey: {
+			User: guard.User{ID: 1, Name: "user-1", IsEnabled: true},
+			Key:  guard.Key{ID: 2, Name: "key-2", UserID: 1},
+		},
+	}}
+}
+
+func newCheckpointTestHandler(
+	t *testing.T,
+	source *checkpointTestSource,
+	candidates *checkpointTestCandidateSource,
+	auth checkpointTestAuth,
+	now func() time.Time,
+	hedgeEnabled bool,
+) (*Handler, *fakeSettler) {
+	t.Helper()
+	dialClient, err := dial.New(dial.Options{})
+	if err != nil {
+		t.Fatalf("拨号器构造失败: %v", err)
+	}
+	providerSelector := newCheckpointTestProviderSelector(source)
+	if candidates == nil {
+		candidates = newCheckpointTestCandidateSource(providerSelector.selector)
+	} else {
+		candidates.selector = providerSelector.selector
+		candidates.model = compactTestModel
+	}
+	settings := guard.SettingsSource(fakeSettings{})
+	settler := &fakeSettler{}
+	handler, err := New(Options{
+		Logger: logx.New(nil),
+		Base: guard.Deps{
+			Auth:           auth,
+			Users:          auth,
+			Settings:       settings,
+			Sensitive:      fakeEmptySource{},
+			Filters:        fakeEmptySource{},
+			Provider:       providerSelector,
+			MessageContext: &fakeMessageWriter{},
+		},
+		Candidates: candidates,
+		Settlers: func(*RequestState) Settler {
+			return settler
+		},
+		Forward: forward.Deps{Dial: dialClient},
+		Stream:  forward.StreamOptions{Budget: gate.DefaultBudget()},
+		Hedge:   HedgeWiring{Enabled: hedgeEnabled, Logger: logx.New(nil)},
+		Now:     now,
+	})
+	if err != nil {
+		t.Fatalf("数据面构造失败: %v", err)
+	}
+	return handler, settler
+}
+
+func checkpointTestPost(
+	t *testing.T,
+	handler *Handler,
+	path, body, apiKey string,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("x-api-key", apiKey)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	return recorder
+}
+
+func checkpointTestCompactionSSE(item string) compactTestResponse {
+	return compactTestSSE(
+		`{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`,
+		`{"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","encrypted_content":"`+item+`"}}`,
+		`{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"compaction","encrypted_content":"`+item+`"}]}}`,
+	)
+}
+
+func checkpointTestCompactionJSON(item string) compactTestResponse {
+	return compactTestResponse{
+		status:      http.StatusOK,
+		contentType: "application/json",
+		body: `{"id":"cmp_1","object":"response.compaction","status":"completed","output":[` +
+			`{"type":"compaction","encrypted_content":"` + item + `"}]}`,
+	}
+}
+
+func checkpointTestNormalSSE() compactTestResponse {
+	return compactTestSSE(
+		`{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`,
+		`{"type":"response.output_text.delta","delta":"ok"}`,
+		`{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}`,
+	)
+}
+
+func checkpointTestStreamCompactionBody() string {
+	return `{"model":"` + compactTestModel + `","stream":true,"input":[` +
+		`{"type":"message","role":"user","content":"hi"},{"type":"compaction_trigger"}]}`
+}
+
+func checkpointTestCompactEndpointBody() string {
+	return `{"model":"` + compactTestModel + `","input":[{"type":"message","role":"user","content":"hi"}]}`
+}
+
+func checkpointTestCarryBody(items ...string) string {
+	encoded := make([]string, 0, len(items)+1)
+	for _, item := range items {
+		encoded = append(encoded, `{"type":"compaction","encrypted_content":"`+item+`"}`)
+	}
+	encoded = append(encoded, `{"type":"message","role":"user","content":"continue"}`)
+	return `{"model":"` + compactTestModel + `","input":[` + strings.Join(encoded, ",") + `]}`
+}
+
+func checkpointTestNormalBody() string {
+	return `{"model":"` + compactTestModel + `","input":[{"type":"message","role":"user","content":"hello"}]}`
+}
+
+func TestCheckpointOriginStreamCompactionBindsIssuerAndReroutesReturn(t *testing.T) {
+	upstreamA := newCompactTestUpstream(t, compactTestNormalChatSuccess(),
+		checkpointTestCompactionSSE("sealed-a"),
+	)
+	upstreamB := newCompactTestUpstream(t, compactTestNormalChatSuccess())
+	source := &checkpointTestSource{}
+	providersA := checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0)
+	providersB := checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1)
+	source.set(providersA, providersB)
+	candidates := newCheckpointTestCandidateSource(nil)
+	candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+	candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+	handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+	first := checkpointTestPost(t, handler, "/v1/responses", checkpointTestStreamCompactionBody(), checkpointTestClientKey)
+	if first.Code != http.StatusOK {
+		t.Fatalf("压缩请求应成功，实际 %d：%s", first.Code, first.Body.String())
+	}
+	if upstreamA.hitCount() != 1 || upstreamB.hitCount() != 0 {
+		t.Fatalf("压缩应落到签发方 A，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+
+	source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 1),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+
+	carried := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-a"), checkpointTestClientKey)
+	if carried.Code != http.StatusOK {
+		t.Fatalf("携带检查点的请求应成功，实际 %d：%s", carried.Code, carried.Body.String())
+	}
+	if upstreamA.hitCount() != 2 || upstreamB.hitCount() != 0 {
+		t.Fatalf("携带检查点应回到签发方 A，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+
+	plain := checkpointTestPost(t, handler, "/v1/responses", checkpointTestNormalBody(), checkpointTestClientKey)
+	if plain.Code != http.StatusOK {
+		t.Fatalf("普通请求应成功，实际 %d：%s", plain.Code, plain.Body.String())
+	}
+	if upstreamA.hitCount() != 2 || upstreamB.hitCount() != 1 {
+		t.Fatalf("普通请求应沿原路径落到 B，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+}
+
+func TestCheckpointOriginUnaryAndOrdinaryResponsesRegister(t *testing.T) {
+	ordinaryOutput := `{"id":"resp_2","object":"response","status":"completed","output":[` +
+		`{"type":"compaction","encrypted_content":"sealed-ordinary"}]}`
+	upstreamA := newCompactTestUpstream(t, compactTestNormalChatSuccess(),
+		checkpointTestCompactionJSON("sealed-unary"),
+		compactTestResponse{status: http.StatusOK, contentType: "application/json", body: ordinaryOutput},
+	)
+	upstreamB := newCompactTestUpstream(t, compactTestNormalChatSuccess())
+	source := &checkpointTestSource{}
+	source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1))
+	candidates := newCheckpointTestCandidateSource(nil)
+	candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+	candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+	handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+	compact := checkpointTestPost(t, handler, "/v1/responses/compact", checkpointTestCompactEndpointBody(), checkpointTestClientKey)
+	if compact.Code != http.StatusOK {
+		t.Fatalf("unary 压缩应成功，实际 %d：%s", compact.Code, compact.Body.String())
+	}
+	ordinary := checkpointTestPost(t, handler, "/v1/responses", checkpointTestNormalBody(), checkpointTestClientKey)
+	if ordinary.Code != http.StatusOK {
+		t.Fatalf("普通 Responses 应成功，实际 %d：%s", ordinary.Code, ordinary.Body.String())
+	}
+	if upstreamA.hitCount() != 2 || upstreamB.hitCount() != 0 {
+		t.Fatalf("两次签发都应落到 A，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+
+	source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 1),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+	for _, item := range []string{"sealed-unary", "sealed-ordinary"} {
+		recorder := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody(item), checkpointTestClientKey)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("携带 %s 应成功，实际 %d：%s", item, recorder.Code, recorder.Body.String())
+		}
+	}
+	if upstreamA.hitCount() != 4 || upstreamB.hitCount() != 0 {
+		t.Fatalf("unary 与普通 Responses 检查点都应回到 A，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+}
+
+func TestCheckpointOriginUnavailableAndCredentialMismatchDoNotMisroute(t *testing.T) {
+	t.Run("issuer unavailable", func(t *testing.T) {
+		upstreamA := newCompactTestUpstream(t, compactTestNormalChatSuccess(), checkpointTestCompactionJSON("sealed-a"))
+		upstreamB := newCompactTestUpstream(t, compactTestNormalChatSuccess())
+		source := &checkpointTestSource{}
+		source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+			checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1))
+		candidates := newCheckpointTestCandidateSource(nil)
+		candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+		candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+		handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+		if recorder := checkpointTestPost(t, handler, "/v1/responses/compact", checkpointTestCompactEndpointBody(), checkpointTestClientKey); recorder.Code != http.StatusOK {
+			t.Fatalf("压缩应成功，实际 %d：%s", recorder.Code, recorder.Body.String())
+		}
+		source.set(checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+
+		blocked := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-a"), checkpointTestClientKey)
+		if blocked.Code != http.StatusBadRequest {
+			t.Fatalf("无兼容路由应安全拒绝，实际 %d：%s", blocked.Code, blocked.Body.String())
+		}
+		text := blocked.Body.String()
+		for _, want := range []string{"checkpoint", "移除", "重试"} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("错误应能指导恢复（缺 %q）：%s", want, text)
+			}
+		}
+		for _, leak := range []string{"provider-7", "provider-8", upstreamA.server.URL, upstreamB.server.URL, "sealed-a"} {
+			if strings.Contains(text, leak) {
+				t.Fatalf("错误体不得泄漏 %q：%s", leak, text)
+			}
+		}
+		if upstreamA.hitCount() != 1 || upstreamB.hitCount() != 0 {
+			t.Fatalf("无兼容路由不得错投，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+		}
+	})
+
+	t.Run("credential changed", func(t *testing.T) {
+		upstreamA := newCompactTestUpstream(t, compactTestNormalChatSuccess(), checkpointTestCompactionJSON("sealed-cred"))
+		upstreamB := newCompactTestUpstream(t, compactTestNormalChatSuccess())
+		source := &checkpointTestSource{}
+		source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+			checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1))
+		candidates := newCheckpointTestCandidateSource(nil)
+		candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+		candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+		handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+		if recorder := checkpointTestPost(t, handler, "/v1/responses/compact", checkpointTestCompactEndpointBody(), checkpointTestClientKey); recorder.Code != http.StatusOK {
+			t.Fatalf("压缩应成功，实际 %d：%s", recorder.Code, recorder.Body.String())
+		}
+		source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a-rotated", 0),
+			checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+		candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a-rotated"})
+
+		blocked := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-cred"), checkpointTestClientKey)
+		if blocked.Code != http.StatusBadRequest {
+			t.Fatalf("凭据变化后不得沿用旧归属，实际 %d：%s", blocked.Code, blocked.Body.String())
+		}
+		if upstreamA.hitCount() != 1 || upstreamB.hitCount() != 0 {
+			t.Fatalf("凭据变化后不得错投，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+		}
+	})
+}
+
+func TestCheckpointOriginConflictAndModelMismatchRejectSafely(t *testing.T) {
+	upstreamA := newCompactTestUpstream(t, compactTestNormalChatSuccess(), checkpointTestCompactionJSON("sealed-a"))
+	upstreamB := newCompactTestUpstream(t, compactTestNormalChatSuccess(), checkpointTestCompactionJSON("sealed-b"))
+	source := &checkpointTestSource{}
+	source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1))
+	candidates := newCheckpointTestCandidateSource(nil)
+	candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+	candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+	handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+	if recorder := checkpointTestPost(t, handler, "/v1/responses/compact", checkpointTestCompactEndpointBody(), checkpointTestClientKey); recorder.Code != http.StatusOK {
+		t.Fatalf("A 压缩应成功，实际 %d：%s", recorder.Code, recorder.Body.String())
+	}
+	source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 1),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+	if recorder := checkpointTestPost(t, handler, "/v1/responses/compact", checkpointTestCompactEndpointBody(), checkpointTestClientKey); recorder.Code != http.StatusOK {
+		t.Fatalf("B 压缩应成功，实际 %d：%s", recorder.Code, recorder.Body.String())
+	}
+	hitsA, hitsB := upstreamA.hitCount(), upstreamB.hitCount()
+
+	conflict := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-a", "sealed-b"), checkpointTestClientKey)
+	if conflict.Code != http.StatusBadRequest || !strings.Contains(conflict.Body.String(), "checkpoint") {
+		t.Fatalf("归属冲突应安全拒绝，实际 %d：%s", conflict.Code, conflict.Body.String())
+	}
+	if upstreamA.hitCount() != hitsA || upstreamB.hitCount() != hitsB {
+		t.Fatalf("归属冲突不得出站，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+
+	mismatchBody := `{"model":"another-model","input":[{"type":"compaction","encrypted_content":"sealed-a"}]}`
+	mismatch := checkpointTestPost(t, handler, "/v1/responses", mismatchBody, checkpointTestClientKey)
+	if mismatch.Code != http.StatusBadRequest || !strings.Contains(mismatch.Body.String(), "checkpoint") {
+		t.Fatalf("模型不匹配应安全拒绝，实际 %d：%s", mismatch.Code, mismatch.Body.String())
+	}
+	if upstreamA.hitCount() != hitsA || upstreamB.hitCount() != hitsB {
+		t.Fatalf("模型不匹配不得出站，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+}
+
+func TestCheckpointOriginTenantUnknownAndExpiryFollowOriginalPath(t *testing.T) {
+	upstreamA := newCompactTestUpstream(t, compactTestNormalChatSuccess(), checkpointTestCompactionJSON("sealed-a"))
+	upstreamB := newCompactTestUpstream(t, compactTestNormalChatSuccess())
+	source := &checkpointTestSource{}
+	source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1))
+	candidates := newCheckpointTestCandidateSource(nil)
+	candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+	candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+	auth := checkpointTestAuth{keys: map[string]guard.AuthResolution{
+		"client-same": {
+			User: guard.User{ID: 1, Name: "user-1", IsEnabled: true},
+			Key:  guard.Key{ID: 2, Name: "key-2", UserID: 1},
+		},
+		"client-other-key": {
+			User: guard.User{ID: 1, Name: "user-1", IsEnabled: true},
+			Key:  guard.Key{ID: 3, Name: "key-3", UserID: 1},
+		},
+		"client-other-user": {
+			User: guard.User{ID: 2, Name: "user-2", IsEnabled: true},
+			Key:  guard.Key{ID: 4, Name: "key-4", UserID: 2},
+		},
+	}}
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	handler, _ := newCheckpointTestHandler(t, source, candidates, auth, func() time.Time { return now }, false)
+
+	if recorder := checkpointTestPost(t, handler, "/v1/responses/compact", checkpointTestCompactEndpointBody(), "client-same"); recorder.Code != http.StatusOK {
+		t.Fatalf("压缩应成功，实际 %d：%s", recorder.Code, recorder.Body.String())
+	}
+	source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 1),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+
+	cases := []struct {
+		name   string
+		apiKey string
+		body   string
+	}{
+		{"unknown item", "client-same", checkpointTestCarryBody("unknown-item")},
+		{"other key same user", "client-other-key", checkpointTestCarryBody("sealed-a")},
+		{"other user", "client-other-user", checkpointTestCarryBody("sealed-a")},
+	}
+	for _, tc := range cases {
+		recorder := checkpointTestPost(t, handler, "/v1/responses", tc.body, tc.apiKey)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s 应沿原路径成功，实际 %d：%s", tc.name, recorder.Code, recorder.Body.String())
+		}
+	}
+	if upstreamA.hitCount() != 1 || upstreamB.hitCount() != len(cases) {
+		t.Fatalf("未知/他租户检查点应走原路径，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+
+	now = now.Add(checkpointOriginTTL + time.Second)
+	expired := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-a"), "client-same")
+	if expired.Code != http.StatusOK {
+		t.Fatalf("过期检查点应沿原路径成功，实际 %d：%s", expired.Code, expired.Body.String())
+	}
+	if upstreamA.hitCount() != 1 || upstreamB.hitCount() != len(cases)+1 {
+		t.Fatalf("过期检查点应沿原路径到 B，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+	}
+}
+
+func TestCheckpointOriginAbnormalAndCancelledResponsesDoNotRegister(t *testing.T) {
+	responses := map[string]compactTestResponse{
+		"failed":    compactTestStreamFailed(),
+		"truncated": compactTestStreamTruncated(),
+		"incomplete": compactTestSSE(
+			`{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`,
+			`{"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","encrypted_content":"sealed-bad"}}`,
+			`{"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","output":[{"type":"compaction","encrypted_content":"sealed-bad"}]}}`,
+		),
+	}
+	for name, scripted := range responses {
+		t.Run(name, func(t *testing.T) {
+			upstreamA := newCompactTestUpstream(t, compactTestNormalChatSuccess(), scripted)
+			upstreamB := newCompactTestUpstream(t, compactTestNormalChatSuccess())
+			source := &checkpointTestSource{}
+			source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+				checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1))
+			candidates := newCheckpointTestCandidateSource(nil)
+			candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+			candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+			handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+			_ = checkpointTestPost(t, handler, "/v1/responses", checkpointTestStreamCompactionBody(), checkpointTestClientKey)
+			source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 1),
+				checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+			carried := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-bad"), checkpointTestClientKey)
+			if carried.Code != http.StatusOK {
+				t.Fatalf("%s 终态不得登记检查点，携带请求应沿原路径成功，实际 %d：%s", name, carried.Code, carried.Body.String())
+			}
+			if upstreamA.hitCount() != 1 || upstreamB.hitCount() != 1 {
+				t.Fatalf("%s 终态不应登记归属，实际 A=%d B=%d", name, upstreamA.hitCount(), upstreamB.hitCount())
+			}
+		})
+	}
+
+	t.Run("cancelled", func(t *testing.T) {
+		ready := make(chan struct{}, 1)
+		var hits atomic.Int64
+		upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			hits.Add(1)
+			writer.Header().Set("Content-Type", "text/event-stream")
+			writer.WriteHeader(http.StatusOK)
+			flusher, _ := writer.(http.Flusher)
+			_, _ = io.WriteString(writer,
+				"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"sealed-cancel\"}}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+			<-request.Context().Done()
+		}))
+		t.Cleanup(upstream.Close)
+
+		upstreamB := newCompactTestUpstream(t, compactTestNormalChatSuccess())
+		source := &checkpointTestSource{}
+		source.set(checkpointTestRouteProvider(7, upstream.URL, "key-a", 0),
+			checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1))
+		candidates := newCheckpointTestCandidateSource(nil)
+		candidates.set(7, checkpointTestCandidateSpec{url: upstream.URL, key: "key-a"})
+		candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+		handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+		done := make(chan struct{})
+		front := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			handler.ServeHTTP(writer, request)
+			close(done)
+		}))
+		defer front.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, front.URL+"/v1/responses",
+			strings.NewReader(checkpointTestStreamCompactionBody()))
+		if err != nil {
+			t.Fatalf("构造请求失败: %v", err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("x-api-key", checkpointTestClientKey)
+		response, err := front.Client().Do(request)
+		if err != nil {
+			t.Fatalf("发起请求失败: %v", err)
+		}
+		reader := bufio.NewReader(response.Body)
+		for {
+			line, readErr := reader.ReadString('\n')
+			if strings.Contains(line, "sealed-cancel") {
+				cancel()
+				_ = response.Body.Close()
+				break
+			}
+			if readErr != nil {
+				t.Fatalf("取消前未读到检查点帧: %v", readErr)
+			}
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("取消后 handler 未在 3s 内退出")
+		}
+		cancel()
+
+		source.set(checkpointTestRouteProvider(7, upstream.URL, "key-a", 1),
+			checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+		carried := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-cancel"), checkpointTestClientKey)
+		if carried.Code != http.StatusOK {
+			t.Fatalf("取消不得登记检查点，携带请求应沿原路径成功，实际 %d：%s", carried.Code, carried.Body.String())
+		}
+		if hits.Load() != 1 || upstreamB.hitCount() != 1 {
+			t.Fatalf("取消不应登记归属，实际 A=%d B=%d", hits.Load(), upstreamB.hitCount())
+		}
+	})
+}
+
+func TestCheckpointOriginFailoverAndHedgeStayOnIssuer(t *testing.T) {
+	t.Run("failover", func(t *testing.T) {
+		upstreamA := newCompactTestUpstream(t, compactTestFailResponse(),
+			checkpointTestCompactionJSON("sealed-failover"),
+		)
+		upstreamB := newCompactTestUpstream(t, compactTestNormalChatSuccess())
+		source := &checkpointTestSource{}
+		source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+			checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1))
+		candidates := newCheckpointTestCandidateSource(nil)
+		candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+		candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+		handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+		if recorder := checkpointTestPost(t, handler, "/v1/responses/compact", checkpointTestCompactEndpointBody(), checkpointTestClientKey); recorder.Code != http.StatusOK {
+			t.Fatalf("压缩应成功，实际 %d：%s", recorder.Code, recorder.Body.String())
+		}
+		source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 1),
+			checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+		carried := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-failover"), checkpointTestClientKey)
+		if carried.Code == http.StatusOK {
+			t.Fatalf("签发方失败时不得无错成功：%s", carried.Body.String())
+		}
+		if upstreamA.hitCount() != 2 || upstreamB.hitCount() != 0 {
+			t.Fatalf("故障转移不得把检查点投给 B，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+		}
+	})
+
+	t.Run("hedge", func(t *testing.T) {
+		upstreamA := newCheckpointTestScriptedUpstream(t, []checkpointTestScriptedResponse{
+			{response: checkpointTestCompactionJSON("sealed-hedge")},
+			{delay: 40 * time.Millisecond, response: checkpointTestNormalSSE()},
+		})
+		upstreamB := newCheckpointTestScriptedUpstream(t, []checkpointTestScriptedResponse{
+			{response: checkpointTestNormalSSE()},
+		})
+		source := &checkpointTestSource{}
+		source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+			checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1))
+		candidates := newCheckpointTestCandidateSource(nil)
+		candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+		candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b", firstByteMS: 1})
+		handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, true)
+
+		if recorder := checkpointTestPost(t, handler, "/v1/responses/compact", checkpointTestCompactEndpointBody(), checkpointTestClientKey); recorder.Code != http.StatusOK {
+			t.Fatalf("压缩应成功，实际 %d：%s", recorder.Code, recorder.Body.String())
+		}
+		candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a", firstByteMS: 1})
+		source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 1),
+			checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+
+		carried := checkpointTestPost(t, handler, "/v1/responses",
+			`{"model":"`+compactTestModel+`","stream":true,"input":[`+
+				`{"type":"compaction","encrypted_content":"sealed-hedge"},`+
+				`{"type":"message","role":"user","content":"continue"}]}`,
+			checkpointTestClientKey)
+		if carried.Code != http.StatusOK {
+			t.Fatalf("竞速下应仍由签发方 A 完成，实际 %d：%s", carried.Code, carried.Body.String())
+		}
+		if upstreamA.hitCount() != 2 || upstreamB.hitCount() != 0 {
+			t.Fatalf("竞速备选不得错投 B，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
+		}
+	})
+}
+
+type checkpointTestScriptedResponse struct {
+	delay    time.Duration
+	response compactTestResponse
+}
+
+type checkpointTestScriptedUpstream struct {
+	server *httptest.Server
+	mu     sync.Mutex
+	hits   int
+	script []checkpointTestScriptedResponse
+}
+
+func newCheckpointTestScriptedUpstream(
+	t *testing.T,
+	script []checkpointTestScriptedResponse,
+) *checkpointTestScriptedUpstream {
+	t.Helper()
+	upstream := &checkpointTestScriptedUpstream{script: script}
+	upstream.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		_, _ = io.ReadAll(request.Body)
+		upstream.mu.Lock()
+		index := upstream.hits
+		upstream.hits++
+		response := compactTestResponse{status: http.StatusOK, contentType: "application/json", body: `{}`}
+		if index < len(upstream.script) {
+			response = upstream.script[index].response
+		}
+		delay := time.Duration(0)
+		if index < len(upstream.script) {
+			delay = upstream.script[index].delay
+		}
+		upstream.mu.Unlock()
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-request.Context().Done():
+				return
+			}
+		}
+		if response.contentType != "" {
+			writer.Header().Set("Content-Type", response.contentType)
+		}
+		status := response.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		writer.WriteHeader(status)
+		_, _ = io.WriteString(writer, response.body)
+	}))
+	t.Cleanup(upstream.server.Close)
+	return upstream
+}
+
+func (u *checkpointTestScriptedUpstream) hitCount() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.hits
+}
+
+func TestCheckpointOriginEndpointIsolation(t *testing.T) {
+	endpointA := newCompactTestUpstream(t, compactTestNormalChatSuccess(), checkpointTestCompactionJSON("sealed-endpoint"))
+	endpointB := newCompactTestUpstream(t, compactTestNormalChatSuccess())
+	source := &checkpointTestSource{}
+	source.set(checkpointTestRouteProvider(7, endpointA.server.URL, "key-a", 0))
+	candidates := newCheckpointTestCandidateSource(nil)
+	candidates.set(7, checkpointTestCandidateSpec{
+		url:       endpointA.server.URL,
+		key:       "key-a",
+		endpoints: []forward.Endpoint{{ID: 11, URL: endpointA.server.URL}},
+	})
+	handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+	if recorder := checkpointTestPost(t, handler, "/v1/responses/compact", checkpointTestCompactEndpointBody(), checkpointTestClientKey); recorder.Code != http.StatusOK {
+		t.Fatalf("压缩应成功，实际 %d：%s", recorder.Code, recorder.Body.String())
+	}
+	candidates.set(7, checkpointTestCandidateSpec{
+		url: endpointA.server.URL,
+		key: "key-a",
+		endpoints: []forward.Endpoint{
+			{ID: 12, URL: endpointB.server.URL},
+			{ID: 11, URL: endpointA.server.URL},
+		},
+	})
+	carried := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-endpoint"), checkpointTestClientKey)
+	if carried.Code != http.StatusOK {
+		t.Fatalf("端点过滤后应回到签发端点，实际 %d：%s", carried.Code, carried.Body.String())
+	}
+	if endpointA.hitCount() != 2 || endpointB.hitCount() != 0 {
+		t.Fatalf("不得投给另一端点，实际 A=%d B=%d", endpointA.hitCount(), endpointB.hitCount())
+	}
+
+	candidates.set(7, checkpointTestCandidateSpec{
+		url:       endpointA.server.URL,
+		key:       "key-a",
+		endpoints: []forward.Endpoint{{ID: 12, URL: endpointB.server.URL}},
+	})
+	blocked := checkpointTestPost(t, handler, "/v1/responses", checkpointTestCarryBody("sealed-endpoint"), checkpointTestClientKey)
+	if blocked.Code != http.StatusBadRequest {
+		t.Fatalf("签发端点不可用应安全拒绝，实际 %d：%s", blocked.Code, blocked.Body.String())
+	}
+	if endpointA.hitCount() != 2 || endpointB.hitCount() != 0 {
+		t.Fatalf("签发端点不可用时不得投给其他端点，实际 A=%d B=%d", endpointA.hitCount(), endpointB.hitCount())
+	}
+}
+
+func TestCheckpointOriginCompactGuardFallbackDoesNotBypassShortCircuit(t *testing.T) {
+	upstreamA := newCompactTestUpstream(t, compactTestFailResponse())
+	upstreamB := newCompactTestUpstream(t, compactTestFailResponse())
+	source := &checkpointTestSource{}
+	source.set(checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+	candidates := newCheckpointTestCandidateSource(nil)
+	candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+	candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+	handler, _ := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, false)
+
+	for i := 0; i < compactFailureThreshold; i++ {
+		recorder := checkpointTestPost(t, handler, "/v1/responses",
+			compactTriggerBody(compactTestSessionID, false), checkpointTestClientKey)
+		if recorder.Code == http.StatusBadRequest {
+			t.Fatalf("第 %d 次 B 失败不应被短路：%s", i+1, recorder.Body.String())
+		}
+	}
+	if upstreamB.hitCount() != compactFailureThreshold {
+		t.Fatalf("B 应失败三次，实际 %d", upstreamB.hitCount())
+	}
+	source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+		checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1))
+	blocked := checkpointTestPost(t, handler, "/v1/responses",
+		compactTriggerBody(compactTestSessionID, false), checkpointTestClientKey)
+	if blocked.Code == http.StatusOK {
+		t.Fatalf("A 失败后不得绕过 B 的短路伪装成功：%s", blocked.Body.String())
+	}
+	if upstreamB.hitCount() != compactFailureThreshold {
+		t.Fatalf("故障转移不得绕过 B 的短路，实际 B=%d", upstreamB.hitCount())
+	}
+	if upstreamA.hitCount() != 1 {
+		t.Fatalf("初始 A 应尝试一次，实际 %d", upstreamA.hitCount())
+	}
+}
+
+func TestCheckpointOriginStreamObserverLimitIsIndeterminate(t *testing.T) {
+	detector := newCompactionStreamDetector()
+	pad := strings.Repeat("x", compactFrameBufferMax+1)
+	detector.push([]byte("event: response.created\ndata: {\"type\":\"response.created\",\"pad\":\"" + pad + "\"}\n\n"))
+	if !detector.isIndeterminate() {
+		t.Fatal("超过解析上限的流观察器应标记为无法确定")
+	}
+}
+
+func TestCheckpointOriginCacheIsBoundedAndTenantScoped(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	cache := newCheckpointOriginCache(func() time.Time { return now })
+	origin := checkpointOrigin{providerID: 1, credential: [32]byte{1}, endpoint: [32]byte{2}}
+	digest := checkpointDigestOf("shared")
+	cache.put(1, 2, digest, origin, "model-a")
+	if _, ok := cache.lookup(2, 2, digest); ok {
+		t.Fatal("不同用户不得读取同一检查点归属")
+	}
+	if _, ok := cache.lookup(1, 3, digest); ok {
+		t.Fatal("不同 Key 不得读取同一检查点归属")
+	}
+	for index := 0; index < checkpointOriginMaxEntries+10; index++ {
+		cache.put(1, 2, checkpointDigest{byte(index >> 8), byte(index)}, origin, "model-a")
+	}
+	if len(cache.entries) > checkpointOriginMaxEntries {
+		t.Fatalf("缓存应有界，实际 %d 条", len(cache.entries))
+	}
+}

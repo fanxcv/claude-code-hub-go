@@ -29,6 +29,8 @@ const (
 	ReasonRateLimited Reason = "rate_limited"
 	// ReasonEndpointUnavailable 供应商厂下无任何启用端点（Go 侧前置排除，默认关闭）。
 	ReasonEndpointUnavailable Reason = "endpoint_unavailable"
+	// ReasonCheckpointOriginMismatch 供应商不在加密检查点的已知兼容域内（Go 侧新增）。
+	ReasonCheckpointOriginMismatch Reason = "checkpoint_origin_mismatch"
 	// ReasonSlowRateCooldown 本会话对该渠道正在低速冷却期内（设计稿 §8 的会话级强制降级）。
 	//
 	// 前端已就位（2026-09-22 核）：`src/types/message.ts` 的过滤理由联合类型含本取值；
