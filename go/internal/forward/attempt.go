@@ -101,7 +101,7 @@ type Deps struct {
 	Detector BodyErrorDetector
 	// WS 是上游 WebSocket 拨号器（codex 类供应商专用）；nil 表示不尝试上游 WS。
 	//
-	// 何时会用到它：客户端本身走 WS + 候选是 codex 或显式 ws-prefer 的 Responses
+	// 何时会用到它：客户端本身走 WS + 候选是 codex 或显式 ws-prefer/ws-delta 的 Responses
 	// 兼容渠道 + 系统设置开关开 + 端点未命中不支持缓存，
 	// 四条全真（前三条由 WSEligible 判，第四条由 upws.Dialer.EndpointEligible 判）。
 	// 任一条不真都维持现状：走 HTTP 隧道，**不记任何降级痕迹**（与当前行为逐字一致）。
@@ -113,8 +113,11 @@ type Deps struct {
 	// 与系统设置快照，而 Deps 是跨请求共享的——判定必须是**每请求**的函数，不能烘进构造期。
 	WSEligible func(ctx context.Context, pc *pctx.Context, provider Provider) bool
 	// WSRawResponses 报告该供应商在 WS 入站轮次是否按 Responses 原始协议构造计划
-	// （显式 ws-prefer 的 openai-compatible）。nil 表示否。
+	// （显式 ws-prefer / ws-delta 的 openai-compatible）。nil 表示否。
 	WSRawResponses func(provider Provider) bool
+	// WSNativeDelta 报告该供应商（按实际 ID）是否显式允许在复用的同一条上游 WS 上
+	// 使用 store:false previous_response_id 原生增量；nil 表示否。
+	WSNativeDelta func(provider Provider) bool
 	// WSNotice 是「本该走上游 WS 却没走」的上报缝（见 WSSkip 与 WSSkipCause）；
 	// nil 表示不上报。
 	//

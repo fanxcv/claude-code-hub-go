@@ -127,6 +127,9 @@ type Request struct {
 	// 鉴权头相同，也不复用同一条上游连接。
 	ProviderID int64
 	EndpointID int64
+	// NativeDelta 由接线层按供应商实际 ID 的 ws-delta 显式配置传入（不经请求头）；
+	// 仅在本轮复用同一入口连接上的同一上游 WS 时尝试原生 previous_response_id 增量。
+	NativeDelta bool
 }
 
 // Outcome 是一次上游 WS 尝试的结论。
@@ -207,10 +210,12 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 
 	var conn *websocket.Conn
 	var connectMS *int
+	var history *nativeSnapshot
 	reused := false
 	if slot != nil {
-		if taken, ok := slot.take(key); ok {
+		if taken, prior, ok := slot.take(key); ok {
 			conn = taken
+			history = prior
 			reused = true
 		}
 	}
@@ -255,16 +260,51 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 		_ = reader.closeNow()
 	}))
 
-	frame, err := createFrame(req.Body)
+	effectiveBody := req.Body
+	deltaAttempted := false
+	if req.NativeDelta {
+		if reused && history != nil {
+			delta, base, used, reason := buildNativeDelta(req.Body, history)
+			reader.native = base
+			if used {
+				effectiveBody = delta
+				deltaAttempted = true
+				d.logNativeDelta("delta", "", len(delta), req.ProviderID)
+			} else {
+				d.logNativeDelta("full", reason, len(req.Body), req.ProviderID)
+			}
+		} else {
+			base, reason := parseNativeBase(req.Body)
+			reader.native = base
+			if reused && reason == "" {
+				reason = "no_history"
+			}
+			d.logNativeDelta("full", reason, len(req.Body), req.ProviderID)
+		}
+	}
+
+	frame, err := createFrame(effectiveBody)
 	sent := false
 	if err == nil {
-		writeCtx, cancelWrite := context.WithTimeout(ctx, d.resolveHeadersTimeout())
 		sent = true
-		err = conn.Write(writeCtx, websocket.MessageText, frame)
-		cancelWrite()
+		err = d.writeWSFrame(ctx, conn, frame)
 	}
 	if err == nil {
-		err = reader.prime()
+		var first []byte
+		first, err = reader.prime()
+		if err == nil && deltaAttempted && isPreviousResponseNotFoundFrame(first) {
+			d.logNativeDelta("miss", "previous_response_not_found", len(req.Body), req.ProviderID)
+			reader.resetBeforeFirstEvent()
+			fullFrame, fullErr := createFrame(req.Body)
+			if fullErr == nil {
+				fullErr = d.writeWSFrame(ctx, conn, fullFrame)
+			}
+			if fullErr != nil {
+				err = fullErr
+			} else {
+				_, err = reader.prime()
+			}
+		}
 	}
 	if err != nil {
 		_ = reader.Close()
@@ -338,6 +378,27 @@ func (d *Dialer) handshakeHeaders(req Request) http.Header {
 
 func (d *Dialer) resolveConnectTimeout() time.Duration {
 	return resolveTimeout(d.options.ConnectTimeout, dial.DefaultConnectTimeout)
+}
+
+func (d *Dialer) writeWSFrame(ctx context.Context, conn *websocket.Conn, frame []byte) error {
+	writeCtx, cancelWrite := context.WithTimeout(ctx, d.resolveHeadersTimeout())
+	defer cancelWrite()
+	return conn.Write(writeCtx, websocket.MessageText, frame)
+}
+
+func (d *Dialer) logNativeDelta(outcome, reason string, size int, providerID int64) {
+	if d.options.Logger == nil {
+		return
+	}
+	fields := map[string]any{
+		"outcome":     outcome,
+		"bytes":       size,
+		"provider_id": providerID,
+	}
+	if reason != "" {
+		fields["reason"] = reason
+	}
+	d.options.Logger.Debug("upws.ws_native_delta", fields)
 }
 
 func (d *Dialer) resolveHeadersTimeout() time.Duration {

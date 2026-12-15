@@ -55,6 +55,9 @@ const (
 	// ResponsesTransportWSPrefer 在真实客户端 WS、全局开关允许且渠道支持 Responses 时尝试上游 WS；
 	// 失败回落 HTTP SSE。
 	ResponsesTransportWSPrefer ResponsesTransport = "ws-prefer"
+	// ResponsesTransportWSDelta 与 ws-prefer 同样的 WS+SSE 资格，并显式允许在复用同一条上游 WS 时
+	// 对原生 store:false、无 conversation/previous 的后续轮次按 previous_response_id 缩为增量。
+	ResponsesTransportWSDelta ResponsesTransport = "ws-delta"
 )
 
 // PatrolConfig 是「未落终态行」自愈巡检的配置（CCH_PATROL_*）。
@@ -656,7 +659,7 @@ func parseInt64Range(raw, name string, fallback, minimum, maximum int64) (int64,
 	return value, nil
 }
 
-// parseResponsesTransports 解析 <供应商ID>=<http|ws-prefer|auto>[, ...] 形式的策略表。
+// parseResponsesTransports 解析 <供应商ID>=<http|ws-prefer|ws-delta|auto>[, ...] 形式的策略表。
 //
 // 空串返回 nil（完全保持现状）；格式错误、未知策略、非正 ID 与重复 ID 一律报错——
 // 配置写坏时宁可启动失败，也不能把它当成「允许尝试 WS」。
@@ -667,7 +670,7 @@ func parseResponsesTransports(raw string) (map[int64]ResponsesTransport, error) 
 	}
 	parsed := make(map[int64]ResponsesTransport)
 	allowed := []ResponsesTransport{
-		ResponsesTransportHTTP, ResponsesTransportWSPrefer, ResponsesTransportAuto,
+		ResponsesTransportHTTP, ResponsesTransportWSPrefer, ResponsesTransportWSDelta, ResponsesTransportAuto,
 	}
 	for _, item := range strings.Split(text, ",") {
 		entry := strings.TrimSpace(item)

@@ -56,11 +56,12 @@ type idleTimer interface {
 	Stop() bool
 }
 
-// idleWS 是槽内至多的一条空闲连接及其身份键。
+// idleWS 是槽内至多的一条空闲连接及其身份键与原生增量历史。
 type idleWS struct {
-	key   string
-	conn  *websocket.Conn
-	timer idleTimer
+	key     string
+	conn    *websocket.Conn
+	history *nativeSnapshot
+	timer   idleTimer
 }
 
 func (i *idleWS) stopTimer() {
@@ -122,14 +123,14 @@ func (s *sessionSlot) expireIdle(target *idleWS) {
 }
 
 // take 取出可复用的空闲连接；身份不同时关闭旧连接并返回 nil（调用方新建）。
-func (s *sessionSlot) take(key string) (*websocket.Conn, bool) {
+func (s *sessionSlot) take(key string) (*websocket.Conn, *nativeSnapshot, bool) {
 	if s == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	s.mu.Lock()
 	if s.closed || s.idle == nil {
 		s.mu.Unlock()
-		return nil, false
+		return nil, nil, false
 	}
 	idle := s.idle
 	s.idle = nil
@@ -137,13 +138,13 @@ func (s *sessionSlot) take(key string) (*websocket.Conn, bool) {
 	s.mu.Unlock()
 	if idle.key != key {
 		_ = idle.conn.CloseNow()
-		return nil, false
+		return nil, nil, false
 	}
-	return idle.conn, true
+	return idle.conn, idle.history, true
 }
 
-// put 归还一条干净空闲连接；槽已关闭或已占用时关闭多余连接（保持有界）。
-func (s *sessionSlot) put(key string, conn *websocket.Conn) {
+// put 归还一条干净空闲连接及其最近历史；槽已关闭或已占用时关闭多余连接（保持有界）。
+func (s *sessionSlot) put(key string, conn *websocket.Conn, history *nativeSnapshot) {
 	if s == nil || conn == nil {
 		return
 	}
@@ -153,7 +154,7 @@ func (s *sessionSlot) put(key string, conn *websocket.Conn) {
 		_ = conn.CloseNow()
 		return
 	}
-	idle := &idleWS{key: key, conn: conn}
+	idle := &idleWS{key: key, conn: conn, history: history}
 	s.idle = idle
 	s.armIdle(idle)
 	s.mu.Unlock()

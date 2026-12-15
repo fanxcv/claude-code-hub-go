@@ -49,7 +49,7 @@ func wsEligibility(settings guard.SettingsSource, transports ...map[int64]config
 		switch responsesTransportFor(provider, policy) {
 		case config.ResponsesTransportHTTP:
 			return false
-		case config.ResponsesTransportWSPrefer:
+		case config.ResponsesTransportWSPrefer, config.ResponsesTransportWSDelta:
 			return wsProviderSupportsResponses(provider.Type)
 		case config.ResponsesTransportAuto, "":
 			return provider.Type == convert.ProviderCodex
@@ -71,19 +71,32 @@ func responsesTransportFor(provider forward.Provider, transports map[int64]confi
 // wsProviderSupportsResponses 报告供应商类型是否能承载 Responses 协议线。
 //
 // codex 原生支持 Responses；openai-compatible 只有在 CCH_RESPONSES_TRANSPORTS 显式声明
-// ws-prefer 时才由该配置同时声明支持 /v1/responses 的 WS 与 HTTP SSE（见 wsResponsesRawFor）。
+// ws-prefer / ws-delta 时才由该配置同时声明支持 /v1/responses 的 WS 与 HTTP SSE（见 wsResponsesRawFor）。
 func wsProviderSupportsResponses(providerType convert.ProviderType) bool {
 	return providerType == convert.ProviderCodex || providerType == convert.ProviderOpenAICompatible
 }
 
 // wsResponsesRawFor 报告某供应商在 WS 入站轮次是否按 Responses 原始协议计划发送。
 //
-// 只有显式 ws-prefer 的 openai-compatible 为真：该配置同时声明渠道支持 /v1/responses
-// 的 WS 与 HTTP SSE；未声明的 auto/http 保持原有转换语义。
+// 只有显式 ws-prefer / ws-delta 的 openai-compatible 为真：该配置同时声明渠道支持
+// /v1/responses 的 WS 与 HTTP SSE；未声明的 auto/http 保持原有转换语义。
 func wsResponsesRawFor(transports map[int64]config.ResponsesTransport) func(forward.Provider) bool {
 	return func(provider forward.Provider) bool {
-		return provider.Type == convert.ProviderOpenAICompatible &&
-			responsesTransportFor(provider, transports) == config.ResponsesTransportWSPrefer
+		if provider.Type != convert.ProviderOpenAICompatible {
+			return false
+		}
+		policy := responsesTransportFor(provider, transports)
+		return policy == config.ResponsesTransportWSPrefer || policy == config.ResponsesTransportWSDelta
+	}
+}
+
+// wsNativeDeltaFor 报告某供应商是否通过 CCH_RESPONSES_TRANSPORTS 的 ws-delta 显式允许
+// 原生 store:false previous_response_id 增量。只看实际供应商 ID 与支持 Responses 的类型；
+// auto / http / ws-prefer 都不默开。
+func wsNativeDeltaFor(transports map[int64]config.ResponsesTransport) func(forward.Provider) bool {
+	return func(provider forward.Provider) bool {
+		return wsProviderSupportsResponses(provider.Type) &&
+			responsesTransportFor(provider, transports) == config.ResponsesTransportWSDelta
 	}
 }
 

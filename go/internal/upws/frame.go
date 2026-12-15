@@ -63,17 +63,22 @@ func createFrame(body []byte) ([]byte, error) {
 	return frame, nil
 }
 
-// terminalEventType 返回终态事件类型（非终态或解析失败返回空串）。
-func terminalEventType(frame []byte) string {
+// frameEventType 返回事件帧的 type（解析失败或缺失返回空串）。
+func frameEventType(frame []byte) string {
 	var envelope struct {
 		Type string `json:"type"`
 	}
 	if err := json.Unmarshal(frame, &envelope); err != nil {
 		return ""
 	}
-	switch envelope.Type {
+	return envelope.Type
+}
+
+// terminalEventType 返回终态事件类型（非终态或解析失败返回空串）。
+func terminalEventType(frame []byte) string {
+	switch eventType := frameEventType(frame); eventType {
 	case "response.completed", "response.failed", "response.incomplete":
-		return envelope.Type
+		return eventType
 	default:
 		return ""
 	}
@@ -101,6 +106,10 @@ type frameReader struct {
 	// 连接归还该槽，供同一入口连接的下一轮复用。
 	slot *sessionSlot
 	key  string
+	// native 记录本轮真实全量出站信息，用于干净终态后生成连接局部历史快照。
+	native          *nativeBase
+	completedID     string
+	completedOutput json.RawMessage
 
 	// headersTimeout 是「发出首帧到首事件」的上限（FETCH_HEADERS_TIMEOUT 语义），prime 用一次。
 	headersTimeout time.Duration
@@ -115,6 +124,8 @@ type frameReader struct {
 	done bool
 	// terminal 记录终态事件类型（只有 response.completed 允许连接复用）。
 	terminal string
+	// errorSeen 记录本轮是否出现过错误事件：即使随后收到 completed 也不保存增量历史，下一轮走 full。
+	errorSeen bool
 	// eofRead 表示调用方已在终态后读到 EOF（确认正文消费干净）。
 	eofRead bool
 	// readFailed 表示读侧出现过错误或请求上下文已取消。
@@ -201,41 +212,67 @@ func (r *frameReader) Read(p []byte) (int, error) {
 			return 0, io.ErrClosedPipe
 		}
 		r.primed = true
-		r.pending = appendSSEFrame(r.pending[:0], frame)
-		if kind := terminalEventType(frame); kind != "" {
-			r.done = true
-			r.terminal = kind
-		}
+		r.appendFrameLocked(frame)
 		r.mu.Unlock()
 	}
 }
 
-// prime 读首事件并暂存。它的存在是为了把「握手成功但首事件前就断」变成**建连阶段的失败**：
+// appendFrameLocked 追加一帧 SSE 并更新终态与完成响应事实；调用方须持有 r.mu。
+func (r *frameReader) appendFrameLocked(frame []byte) {
+	r.pending = appendSSEFrame(r.pending[:0], frame)
+	if frameEventType(frame) == "error" {
+		r.errorSeen = true
+	}
+	kind := terminalEventType(frame)
+	if kind == "" {
+		return
+	}
+	r.done = true
+	r.terminal = kind
+	if kind == "response.completed" {
+		if id, output, ok := parseCompletedEvent(frame); ok {
+			r.completedID = id
+			r.completedOutput = output
+		}
+	}
+}
+
+// prime 读首事件并暂存，返回原始首帧供调用方识别可重发的明确 miss。
+// 它的存在是为了把「握手成功但首事件前就断」变成**建连阶段的失败**：
 // 否则这个失败要等客户端已收到字节、门控提交之后才暴露，那时已无法回落到 HTTP。
-func (r *frameReader) prime() error {
+func (r *frameReader) prime() ([]byte, error) {
 	r.mu.Lock()
 	if r.primed || r.done || r.closed {
 		r.mu.Unlock()
-		return nil
+		return nil, nil
 	}
 	r.mu.Unlock()
 	frame, err := r.readFrame(r.headersTimeout)
 	if err != nil {
 		r.fail()
-		return err
+		return nil, err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return io.ErrClosedPipe
+		return nil, io.ErrClosedPipe
 	}
 	r.primed = true
-	r.pending = appendSSEFrame(r.pending[:0], frame)
-	if kind := terminalEventType(frame); kind != "" {
-		r.done = true
-		r.terminal = kind
-	}
-	return nil
+	r.appendFrameLocked(frame)
+	return frame, nil
+}
+
+// resetBeforeFirstEvent 丢弃尚未向下游交付的首帧，供刚发 delta 遇明确 miss 后重发全量。
+func (r *frameReader) resetBeforeFirstEvent() {
+	r.mu.Lock()
+	r.pending = nil
+	r.primed = false
+	r.done = false
+	r.terminal = ""
+	r.errorSeen = false
+	r.completedID = ""
+	r.completedOutput = nil
+	r.mu.Unlock()
 }
 
 func (r *frameReader) readFrame(timeout time.Duration) ([]byte, error) {
@@ -270,13 +307,21 @@ func (r *frameReader) Close() error {
 	slot := r.slot
 	key := r.key
 	conn := r.conn
+	native := r.native
+	completedID := r.completedID
+	completedOutput := r.completedOutput
+	errorSeen := r.errorSeen
 	r.mu.Unlock()
 
 	if !r.disarm() {
 		clean = false
 	}
 	if clean && slot != nil {
-		slot.put(key, conn)
+		var history *nativeSnapshot
+		if native != nil && completedID != "" && !errorSeen {
+			history = newNativeSnapshot(native, completedID, completedOutput)
+		}
+		slot.put(key, conn, history)
 		return nil
 	}
 	return r.closeNow()

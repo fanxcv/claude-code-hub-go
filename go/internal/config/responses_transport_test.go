@@ -61,3 +61,18 @@ func TestResponsesTransportConfigRejectsMalformed(t *testing.T) {
 		})
 	}
 }
+
+func TestWSNativeDeltaConfigParsesPolicy(t *testing.T) {
+	cfg, err := Load(envMap(map[string]string{
+		"CCH_RESPONSES_TRANSPORTS": "7=ws-delta,8=ws-prefer",
+	}))
+	if err != nil {
+		t.Fatalf("ws-delta 应与 ws-prefer 一样是合法策略: %v", err)
+	}
+	if got := cfg.ResponsesTransports[7]; got != ResponsesTransportWSDelta {
+		t.Fatalf("供应商 7 应为 ws-delta，收到 %q", got)
+	}
+	if got := cfg.ResponsesTransports[8]; got != ResponsesTransportWSPrefer {
+		t.Fatalf("供应商 8 应为 ws-prefer，收到 %q", got)
+	}
+}

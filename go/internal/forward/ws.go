@@ -125,6 +125,7 @@ func (d Deps) wsAttemptChecked(
 		SessionID:   wsSessionID(pc),
 		ProviderID:  provider.ID,
 		EndpointID:  outcome.EndpointID,
+		NativeDelta: d.WSNativeDelta != nil && d.WSNativeDelta(provider),
 	})
 	facts := &AttemptWSFacts{ClientTransport: wsClientTransportValue}
 	switch {

@@ -101,6 +101,7 @@ func TestResponsesTransportRawResponsesPolicyOnlyDeclaredOpenAICompatible(t *tes
 func applyResponsesTransportPolicy(handler *Handler, candidate *forward.Candidate, policy map[int64]config.ResponsesTransport) {
 	handler.options.Forward.WSEligible = wsEligibility(handler.options.Base.Settings, policy)
 	handler.options.Forward.WSRawResponses = wsResponsesRawFor(policy)
+	handler.options.Forward.WSNativeDelta = wsNativeDeltaFor(policy)
 	candidate.ConversionEnabled = true
 }
 

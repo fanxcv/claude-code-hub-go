@@ -632,6 +632,7 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 			WS:             wsDialer,
 			WSEligible:     wsEligibility(adapters.Settings, options.ResponsesTransports),
 			WSRawResponses: wsResponsesRawFor(options.ResponsesTransports),
+			WSNativeDelta:  wsNativeDeltaFor(options.ResponsesTransports),
 			WSNotice:       newWSNotice(logger),
 			// 占位思考签名的主动剥离开关：发往 ANTHROPIC 供应商前剥掉客户端回传的自家占位签名。
 			PlaceholderThinkingSignature: options.PlaceholderThinkingSignature,

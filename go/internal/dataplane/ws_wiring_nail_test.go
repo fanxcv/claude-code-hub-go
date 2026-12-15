@@ -19,6 +19,7 @@ var (
 	wsDialerWiring       = regexp.MustCompile(`(?m)^\s*WS:\s+wsDialer,\s*$`)
 	wsEligibleWiring     = regexp.MustCompile(`(?m)^\s*WSEligible:\s+wsEligibility\(adapters\.Settings, options\.ResponsesTransports\),\s*$`)
 	wsRawResponsesWiring = regexp.MustCompile(`(?m)^\s*WSRawResponses:\s+wsResponsesRawFor\(options\.ResponsesTransports\),\s*$`)
+	wsNativeDeltaWiring  = regexp.MustCompile(`(?m)^\s*WSNativeDelta:\s+wsNativeDeltaFor\(options\.ResponsesTransports\),\s*$`)
 	wsNoticeWiring       = regexp.MustCompile(`(?m)^\s*WSNotice:\s+newWSNotice\(logger\),\s*$`)
 )
 
@@ -31,6 +32,7 @@ func TestUpstreamWSProductionWiringNail(t *testing.T) {
 		"WS 拨号器":    wsDialerWiring,
 		"资格判定":      wsEligibleWiring,
 		"WS 原始协议计划": wsRawResponsesWiring,
+		"原生增量开关":    wsNativeDeltaWiring,
 		"跳过上报缝":     wsNoticeWiring,
 	} {
 		if !pattern.Match(source) {
