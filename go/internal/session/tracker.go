@@ -96,6 +96,7 @@ func (b *Binder) TerminateObservedSession(ctx context.Context, sessionIdentity s
 	pipe.ZRem(ctx, ObservedGlobalActiveSessionsKey(), sessionIdentity)
 	pipe.Del(ctx, ObservedConcurrentCountKey(sessionIdentity))
 	pipe.Del(ctx, InfoKey(sessionIdentity))
+	pipe.Del(ctx, sessionActivityIndexKey(sessionIdentity))
 	commands, err := pipe.Exec(ctx)
 	if err != nil {
 		return false, err

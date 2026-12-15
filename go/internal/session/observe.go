@@ -65,6 +65,10 @@ type SessionInfo struct {
 	Model string
 	// APIType 取值 "chat" | "codex"（Node 按 originalFormat === "openai" 判定）。
 	APIType string
+	// Activity 非 nil 时在同一 pipeline 里写入会话活动快照。
+	Activity *SessionActivity
+	// ActivitySequence 是活动版本的请求序号。
+	ActivitySequence int
 }
 
 // StoreSessionInfo 复刻 SessionManager.storeSessionInfo（session-manager.ts:1808）。
@@ -91,6 +95,9 @@ func (b *Binder) StoreSessionInfo(ctx context.Context, identity string, info Ses
 	pipe := raw.Pipeline()
 	pipe.HSet(ctx, key, values)
 	pipe.Expire(ctx, key, b.sessionTTL())
+	if err := queueSessionActivity(ctx, pipe, identity, info.ActivitySequence, info.Activity, b.sessionTTL()); err != nil {
+		return err
+	}
 	_, err := pipe.Exec(ctx)
 	return err
 }
@@ -101,6 +108,21 @@ func (b *Binder) StoreSessionInfo(ctx context.Context, identity string, info Ses
 // 与 Node 的 `?? ""` 同判（列表页据此显示 "unknown" 是在读侧兜的）。
 func (b *Binder) UpdateSessionProvider(
 	ctx context.Context, identity string, providerID int64, providerName string,
+) error {
+	return b.updateSessionProvider(ctx, identity, providerID, providerName, 0, nil)
+}
+
+// UpdateSessionProviderWithActivity 同 UpdateSessionProvider，并在同一 pipeline 刷新活动快照。
+func (b *Binder) UpdateSessionProviderWithActivity(
+	ctx context.Context, identity string, providerID int64, providerName string,
+	sequence int, activity *SessionActivity,
+) error {
+	return b.updateSessionProvider(ctx, identity, providerID, providerName, sequence, activity)
+}
+
+func (b *Binder) updateSessionProvider(
+	ctx context.Context, identity string, providerID int64, providerName string,
+	sequence int, activity *SessionActivity,
 ) error {
 	if !b.Ready() || identity == "" || providerID <= 0 {
 		return nil
@@ -113,6 +135,9 @@ func (b *Binder) UpdateSessionProvider(
 		"providerName": providerName,
 	})
 	pipe.Expire(ctx, key, b.sessionTTL())
+	if err := queueSessionActivity(ctx, pipe, identity, sequence, activity, b.sessionTTL()); err != nil {
+		return err
+	}
 	_, err := pipe.Exec(ctx)
 	return err
 }
@@ -125,14 +150,33 @@ func (b *Binder) UpdateSessionProvider(
 // 面那一波一起补——那条端点（读侧）目前仍由 Node 承担，而 Node 读不到 usage 时的兜底正是
 // `info.status`（buildSessionInfo: `usage.status || info.status || "in_progress"`）。
 func (b *Binder) SetSessionStatus(ctx context.Context, identity string, status string) error {
-	if !b.Ready() || identity == "" || status == "" {
+	return b.setSessionStatus(ctx, identity, status, 0, nil)
+}
+
+// SetSessionStatusWithActivity 同 SetSessionStatus，并在同一 pipeline 刷新活动快照。
+// status 为空时仍写活动（未结算的收尾只更新活动，不改会话状态字段）。
+func (b *Binder) SetSessionStatusWithActivity(
+	ctx context.Context, identity string, status string, sequence int, activity *SessionActivity,
+) error {
+	return b.setSessionStatus(ctx, identity, status, sequence, activity)
+}
+
+func (b *Binder) setSessionStatus(
+	ctx context.Context, identity string, status string, sequence int, activity *SessionActivity,
+) error {
+	if !b.Ready() || identity == "" || (status == "" && activity == nil) {
 		return nil
 	}
 	key := InfoKey(identity)
 	raw := b.client.rc.Raw()
 	pipe := raw.Pipeline()
-	pipe.HSet(ctx, key, "status", status)
-	pipe.Expire(ctx, key, b.sessionTTL())
+	if status != "" {
+		pipe.HSet(ctx, key, "status", status)
+		pipe.Expire(ctx, key, b.sessionTTL())
+	}
+	if err := queueSessionActivity(ctx, pipe, identity, sequence, activity, b.sessionTTL()); err != nil {
+		return err
+	}
 	_, err := pipe.Exec(ctx)
 	return err
 }

@@ -42,6 +42,14 @@ type TelemetryFacts struct {
 	// `new URL(c.req.url)` 同义——两者都是「服务进程视角的绝对地址」，不推断反代的原始地址。
 	ClientURL    string
 	ClientMethod string
+	// StartedAt 是活动轨迹的请求起点；零值由写侧取当前时刻。
+	StartedAt time.Time
+	// CallKind 区分压缩与普通调用（session.SessionActivityCall*）。
+	CallKind string
+	// ClientTransport 是客户端实际传输层（http / websocket）。
+	ClientTransport string
+	// ClientMetadata 是标准 client_metadata 白名单标识的不可逆摘要。
+	ClientMetadata session.ClientMetadataDigests
 }
 
 // RequestArtifactInput 是请求侧工件的输入。
@@ -61,6 +69,8 @@ type TelemetryLease struct {
 	// Sequence/KeyID 是响应侧工件写盘所需的事实（键里要序号，所有者键要 keyId）。
 	Sequence int
 	KeyID    int64
+	// activity 是本请求的活动轨迹（nil 表示未开启）。
+	activity *sessionActivityState
 }
 
 // SessionTelemetry 是会话观测写侧的缝隙。nil 表示未接线（本轮只记一条 warn，不阻断请求）。
@@ -79,6 +89,11 @@ type SessionTelemetry interface {
 	// 它必须能在**客户端已断开**之后仍然写成功（计数不能泄漏），故实现方不得依赖被取消的
 	// 请求上下文——本包传入的是独立的后台上下文。
 	Finish(ctx context.Context, lease TelemetryLease, status string)
+}
+
+// SessionActivityRecorder 是会话观测写侧的可选扩展：流提交时刷新活动阶段。
+type SessionActivityRecorder interface {
+	RecordSessionActivity(ctx context.Context, lease TelemetryLease, activity session.SessionActivity)
 }
 
 // ResponseArtifacts 是响应侧工件的一次性输入（数据面采集→会话写侧落盘）。
@@ -271,6 +286,7 @@ func (h *Handler) finishTelemetry(state *RequestState, lease TelemetryLease) {
 			status = sessionStatusError
 		}
 	}
+	lease.activity.finalize(state, status, nowOr(h.options.Now))
 	ctx, cancel := context.WithTimeout(context.Background(), telemetryTimeout)
 	defer cancel()
 	h.options.Telemetry.Finish(ctx, lease, status)
@@ -289,7 +305,12 @@ const (
 func (h *Handler) telemetryFacts(
 	state *RequestState, spec routeSpec, body *bodyAccess, capture *sessionCapture,
 ) TelemetryFacts {
-	facts := TelemetryFacts{Sequence: 1}
+	facts := TelemetryFacts{
+		Sequence:        1,
+		StartedAt:       state.StartedAt,
+		CallKind:        session.SessionActivityCallNormal,
+		ClientTransport: clientTransportOf(state.PC),
+	}
 	// 会话 id 与序号来自绑定结果（按请求的记录视图，见 dataplane.go 的 sessionCapture）。
 	if capture != nil {
 		if bound, ok := capture.lookup(state.PC); ok {
@@ -309,6 +330,8 @@ func (h *Handler) telemetryFacts(
 	if body != nil {
 		if tree, err := body.json(); err == nil {
 			facts.Model = bodyModel(tree)
+			facts.CallKind = activityCallKind(state.PC.Path(), tree)
+			facts.ClientMetadata = session.DigestClientMetadata(tree["client_metadata"], facts.UserID, facts.KeyID)
 			messages, hasMessages := tree["messages"]
 			if state.PC.ShouldPersistDebugArtifacts() {
 				facts.Artifacts = &RequestArtifactInput{
@@ -360,6 +383,12 @@ func (t *sessionTelemetry) Begin(ctx context.Context, facts TelemetryFacts) Tele
 		Sequence:  facts.Sequence,
 		KeyID:     facts.KeyID,
 	}
+	lease.activity = newSessionActivityState(facts, time.Now())
+	var initialActivity *session.SessionActivity
+	if lease.activity != nil {
+		snapshot := lease.activity.snapshot()
+		initialActivity = &snapshot
+	}
 	if err := t.binder.TrackSessionAndObserved(
 		ctx, facts.SessionID, facts.KeyID, facts.UserID, lease.Identity,
 	); err != nil {
@@ -369,12 +398,14 @@ func (t *sessionTelemetry) Begin(ctx context.Context, facts TelemetryFacts) Tele
 		})
 	}
 	if err := t.binder.StoreSessionInfo(ctx, lease.Identity, session.SessionInfo{
-		UserName: facts.UserName,
-		UserID:   facts.UserID,
-		KeyID:    facts.KeyID,
-		KeyName:  facts.KeyName,
-		Model:    facts.Model,
-		APIType:  facts.APIType,
+		UserName:         facts.UserName,
+		UserID:           facts.UserID,
+		KeyID:            facts.KeyID,
+		KeyName:          facts.KeyName,
+		Model:            facts.Model,
+		APIType:          facts.APIType,
+		Activity:         initialActivity,
+		ActivitySequence: lease.Sequence,
 	}); err != nil {
 		t.logger.Warn("dataplane.session_info_failed", map[string]any{
 			"sessionId": facts.SessionID,
@@ -471,8 +502,33 @@ func (t *sessionTelemetry) ProviderSelected(
 	if t.binder == nil || lease.Identity == "" || providerID <= 0 {
 		return
 	}
-	if err := t.binder.UpdateSessionProvider(ctx, lease.Identity, providerID, providerName); err != nil {
+	var activity *session.SessionActivity
+	if lease.activity != nil {
+		lease.activity.setProvider(providerID, providerName)
+		snapshot := lease.activity.snapshot()
+		activity = &snapshot
+	}
+	if err := t.binder.UpdateSessionProviderWithActivity(
+		ctx, lease.Identity, providerID, providerName, lease.Sequence, activity,
+	); err != nil {
 		t.logger.Warn("dataplane.session_provider_failed", map[string]any{
+			"sessionId": lease.SessionID,
+			"error":     err.Error(),
+		})
+	}
+}
+
+// RecordSessionActivity 在流提交等窄接点刷新活动阶段（有界超时，不阻塞热路径）。
+func (t *sessionTelemetry) RecordSessionActivity(
+	ctx context.Context, lease TelemetryLease, activity session.SessionActivity,
+) {
+	if t.binder == nil || lease.Identity == "" {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionActivityWriteTimeout)
+	defer cancel()
+	if err := t.binder.RecordSessionActivity(writeCtx, lease.Identity, lease.Sequence, activity); err != nil {
+		t.logger.Warn("dataplane.session_activity_failed", map[string]any{
 			"sessionId": lease.SessionID,
 			"error":     err.Error(),
 		})
@@ -495,16 +551,24 @@ func (t *sessionTelemetry) Finish(ctx context.Context, lease TelemetryLease, sta
 	if err := t.binder.RefreshObservedSession(ctx, lease.Identity, 0); err != nil {
 		t.logger.Warn("dataplane.observed_refresh_failed", map[string]any{"error": err.Error()})
 	}
-	if status == "" {
+	var activity *session.SessionActivity
+	if lease.activity != nil {
+		snapshot := lease.activity.snapshot()
+		activity = &snapshot
+	}
+	if status == "" && activity == nil {
 		return
 	}
-	if err := t.binder.SetSessionStatus(ctx, lease.Identity, status); err != nil {
+	if err := t.binder.SetSessionStatusWithActivity(
+		ctx, lease.Identity, status, lease.Sequence, activity,
+	); err != nil {
 		t.logger.Warn("dataplane.session_status_failed", map[string]any{"error": err.Error()})
 	}
 }
 
 // 编译期断言：真实实现满足缝隙。
 var _ SessionTelemetry = (*sessionTelemetry)(nil)
+var _ SessionActivityRecorder = (*sessionTelemetry)(nil)
 
 // serializedByteSize 给出 JSON 序列化后的字节数（工件体积判定的尺子）。
 func serializedByteSize(value any) (int, error) {

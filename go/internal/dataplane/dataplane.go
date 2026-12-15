@@ -771,6 +771,7 @@ func (h *Handler) forward(
 	streamOptions.OnPostCommitSlow = h.postCommitSlow(state, requestCtx)
 
 	result, err := h.forwardStream(requestCtx, pc, candidate, fwd, streamOptions, spec, state)
+	h.observeSessionActivityResult(requestCtx, state, result)
 	if result == nil {
 		h.logger.Error("dataplane.forward_failed", map[string]any{"error": errorText(err)})
 		status, message := h.failoverStatusFor(requestCtx, errorFailure(nil, err))

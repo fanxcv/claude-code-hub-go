@@ -87,6 +87,8 @@ type activeSessionBody struct {
 	DurationMS               int64  `json:"durationMs"`
 	RequestCount             int64  `json:"requestCount"`
 	ConcurrentCount          int    `json:"concurrentCount"`
+	// Activity 是当前/最近一次请求的活动轨迹（可选；未接线或过期时省略）。
+	Activity *session.SessionActivity `json:"activity,omitempty"`
 }
 
 // sessionsListBody 是 `?state=active` 的响应体。
@@ -191,6 +193,7 @@ func (api *sessionAPI) handleListSessions(writer http.ResponseWriter, request *h
 	for _, summary := range filtered {
 		rows = append(rows, buildActiveSessionBody(summary, concurrentCounts[summary.SessionID]))
 	}
+	api.attachSessionActivities(ctx, filtered, rows)
 
 	if query.State != "all" {
 		// 活跃分支的响应体没有 hasMore* 这类字段（形状不能改），截断只能记一条 warn 供运维察觉。
