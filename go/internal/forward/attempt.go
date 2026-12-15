@@ -444,6 +444,8 @@ func forwardLoop(
 	var statefulRejection *StatefulConversionError
 	// effortRejection 记住已知不支持的思考档位在候选级跳过时的安全诊断；同样不落失败留痕。
 	var effortRejection *Failure
+	// quotaRejection 记住上游额度信号导致的候选级跳过；同样不落失败留痕。
+	var quotaRejection *Failure
 	// 整流器的可变副本：整流器改写的是**客户端正文快照**，而客户端正文是「每次尝试重新
 	// BuildPlan」的输入，故改写必须回到这份副本上，下一次尝试才拿得到整流后的正文。
 	rectifier := rectifierState{client: deps.Facts.Client, sink: deps.RectifierAudit}
@@ -596,6 +598,26 @@ func forwardLoop(
 				break
 			}
 
+			// 上游主动额度信号准入：临界时同账号至多一个在途，满额时跳过候选换路。
+			// 与思考档位跳过同口径：不拨号、不占尝试额度、不留失败留痕、不计健康度。
+			ticket, quotaReason, quotaFailure := deps.admitQuota(plan, current.Provider, endpoint, attempt)
+			if quotaFailure != nil {
+				if quotaRejection == nil {
+					quotaRejection = quotaFailure
+				}
+				deps.logger().Warn("forward: 上游额度受限，跳过候选", map[string]any{
+					"provider_id": current.Provider.ID,
+					"endpoint_id": endpoint.ID,
+					"reason":      string(quotaReason),
+					"effect":      "candidate_skipped",
+				})
+				if skipRetryAndSwitch {
+					return exitWithError(quotaFailure)
+				}
+				failedProviders = append(failedProviders, current.Provider.ID)
+				break
+			}
+
 			// 计划构造成功＝这个候选真的进入尝试：此刻才计尝试额度与留痕，而且**每个候选只计
 			// 一次**——内层重试不是「换了一家供应商」。被跳过的候选两者都不占（它从未拨号，把
 			// 它记成「尝试过的供应商」是假账）。
@@ -618,6 +640,12 @@ func forwardLoop(
 
 			response, failure := execute(ctx, current.Provider, plan, &outcome)
 			if failure == nil {
+				if response.Stream != nil {
+					ticket.bindStream(response.Stream)
+				} else {
+					deps.observeQuotaHeadersFor(current.Provider, plan, response.Header)
+					ticket.release()
+				}
 				// 成功记账：与失败记账同层，保证「开闸之后一定有机会归闭」。
 				if deps.RecordSuccess != nil {
 					deps.RecordSuccess(ctx, current.Provider.ID, endpoint.ID)
@@ -648,6 +676,7 @@ func forwardLoop(
 				return result, nil
 			}
 
+			ticket.release()
 			lastFailure = failure
 			finishedAt := deps.now()
 			outcome.StatusCode = failure.StatusCode
@@ -775,6 +804,9 @@ func forwardLoop(
 		// 后者只需重试。
 		if effortRejection != nil {
 			return exitWithError(effortRejection)
+		}
+		if quotaRejection != nil {
+			return exitWithError(quotaRejection)
 		}
 		if statefulRejection != nil {
 			return exitWithError(statefulRejection)

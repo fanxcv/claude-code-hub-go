@@ -197,7 +197,9 @@ type hedgeRace struct {
 	statefulRejection *StatefulConversionError
 	// effortRejection 是已知思考档位不支持而跳过候选时的安全诊断，口径同 statefulRejection。
 	effortRejection *Failure
-	launching       bool
+	// quotaRejection 是上游额度信号导致候选跳过时的安全可重试归因，口径同 effortRejection。
+	quotaRejection *Failure
+	launching      bool
 	// launchPending 记「启动窗口被占用期间收到过一次启动申请」。窗口持有者退出时必须补跑它，
 	// 否则最后一路失败时可能既没有在途请求，也没人再推进选路。
 	launchPending bool
@@ -464,6 +466,13 @@ func (r *hedgeRace) runAttempt(c *Candidate, seq int, maxInFlight int) {
 		return
 	}
 
+	// 上游主动额度信号准入：临界时同账号至多一个在途，满额时跳过候选换路。
+	ticket, quotaReason, quotaFailure := r.deps.admitQuota(plan, c.Provider, endpoint, seq)
+	if quotaFailure != nil {
+		r.skipQuota(attempt, quotaFailure, quotaReason)
+		return
+	}
+
 	// 首字节阈值：进入传输调用前装配（对齐 Node armAttemptThreshold）。
 	if c.Provider.FirstByteTimeoutStreamingMS > 0 {
 		attempt.timer = r.cfg.After(time.Duration(c.Provider.FirstByteTimeoutStreamingMS)*time.Millisecond, func() {
@@ -503,6 +512,7 @@ func (r *hedgeRace) runAttempt(c *Candidate, seq int, maxInFlight int) {
 	//     而裁决发生在别的协程、不回填已落的条目——输家同样会丢 WS 事实。
 	r.recordWSFacts(attempt, outcome.WS)
 	if wsFailure != nil {
+		ticket.release()
 		r.finishAttemptFailed(attempt, wsFailure)
 		return
 	}
@@ -532,6 +542,7 @@ func (r *hedgeRace) runAttempt(c *Candidate, seq int, maxInFlight int) {
 		}
 		if failure != nil {
 			dialCancel()
+			ticket.release()
 			r.finishAttemptFailed(attempt, failure)
 			return
 		}
@@ -550,6 +561,17 @@ func (r *hedgeRace) runAttempt(c *Candidate, seq int, maxInFlight int) {
 		}
 	}()
 	attempt.dispatched = true
+
+	// 上游 Codex 主动额度信号：先读响应头，再旁路观察流式正文事件；释放挂在 body 上，
+	// 覆盖流结束、提前关闭、错误、取消与竞速败者。
+	r.deps.observeQuotaResponse(plan, c.Provider, response)
+	if ticket != nil {
+		if response.Body != nil {
+			response.Body = &quotaReleaseBody{ReadCloser: response.Body, release: ticket.release}
+		} else {
+			ticket.release()
+		}
+	}
 
 	// 非 2xx：完整读回错误正文，按串行路径同一口径分类。
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -941,6 +963,33 @@ func (r *hedgeRace) skipUnsupportedEffort(attempt *hedgeAttempt, effort string, 
 	r.launchAlternative()
 }
 
+// skipQuota 处理上游额度受限导致的候选跳过：不拨号、不留失败留痕、不计健康度，
+// 把候选记入排除集并推进到下一个候选；池子耗尽时交回可重试归因与安全重置提示。
+func (r *hedgeRace) skipQuota(attempt *hedgeAttempt, rejection *Failure, reason quotaRejectReason) {
+	r.mu.Lock()
+	if r.winnerCommitted {
+		attempt.outcomeRecorded = true
+		r.active--
+		r.mu.Unlock()
+		return
+	}
+	if r.quotaRejection == nil {
+		r.quotaRejection = rejection
+	}
+	attempt.outcomeRecorded = true
+	r.active--
+	r.mu.Unlock()
+
+	r.deps.logger().Warn("forward: 上游额度受限，跳过竞速候选", map[string]any{
+		"provider_id": attempt.provider.ID,
+		"endpoint_id": attempt.endpoint.ID,
+		"reason":      string(reason),
+		"effect":      "candidate_skipped",
+		"race":        true,
+	})
+	r.launchAlternative()
+}
+
 // reportContent 报告潜在胜者并做胜者仲裁。
 func (r *hedgeRace) reportContent(attempt *hedgeAttempt, content *streamAttempt) {
 	r.mu.Lock()
@@ -1281,6 +1330,8 @@ func (r *hedgeRace) finishExhausted(selectErr error) {
 		err = r.lastFailure
 	case r.effortRejection != nil:
 		err = r.effortRejection
+	case r.quotaRejection != nil:
+		err = r.quotaRejection
 	case r.statefulRejection != nil:
 		// 池中所有候选都无法承载状态型字段：给客户端 400 + 字段名（与串行路径同口径），
 		// 而不是一个「供应商耗尽」的 5xx。

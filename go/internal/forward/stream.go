@@ -323,6 +323,9 @@ func (d Deps) executeStreamAttempt(
 	// 流式尝试没有总超时，cancel 只在传输层需要时才有内容；无论如何都要放行。
 	defer cancel()
 
+	// 上游 Codex 主动额度信号：先读响应头，再把流式正文旁路包一层观察 codex.rate_limits。
+	d.observeQuotaResponse(plan, provider, response)
+
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		defer func() { _ = response.Body.Close() }()
 		return d.completeResponse(response, plan, outcome)
@@ -911,7 +914,10 @@ func (s *Stream) Close() error {
 	s.mu.Unlock()
 
 	if s.pump.State() != PumpClosed {
-		s.ClientCancel(errStreamClientClosed)
+		// 不能复用 ClientCancel：它会把已关闭的流当作重复断开直接忽略，导致关闭时
+		// 上游正文与额度名额都不归还。
+		s.pump.ClientCancel(errStreamClientClosed)
+		s.pump.CancelSource(errStreamClientClosed)
 	}
 	return nil
 }
