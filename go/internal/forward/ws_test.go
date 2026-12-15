@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,7 +108,9 @@ func TestWSAttemptSuccessRecordsConnectedFacts(t *testing.T) {
 // TestWSAttemptDowngradeRecordsReasonWithoutFailure：走不成时返回 nil（调用方继续走 HTTP），
 // 并留下降级原因——这是「不计熔断」的落点：本函数**没有任何**记失败的机会。
 func TestWSAttemptDowngradeRecordsReasonWithoutFailure(t *testing.T) {
+	var hits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer server.Close()
@@ -115,10 +118,11 @@ func TestWSAttemptDowngradeRecordsReasonWithoutFailure(t *testing.T) {
 	failures := 0
 	deps := wsTestDeps(func(context.Context, *pctx.Context, Provider) bool { return true })
 	deps.RecordFailure = func(context.Context, *Failure) { failures++ }
+	plan := wsTestPlan(t, server.URL+"/v1/responses")
 
 	outcome := &AttemptOutcome{ProviderID: 7, EndpointID: 9}
 	response := deps.wsAttempt(context.Background(), wsTestContext(t, "websocket"),
-		Provider{ID: 7, Type: convert.ProviderCodex}, wsTestPlan(t, server.URL+"/v1/responses"), outcome)
+		Provider{ID: 7, Type: convert.ProviderCodex}, plan, outcome)
 	if response != nil {
 		t.Fatal("握手被拒时不得返回响应")
 	}
@@ -133,6 +137,18 @@ func TestWSAttemptDowngradeRecordsReasonWithoutFailure(t *testing.T) {
 	}
 	if failures != 0 {
 		t.Fatalf("回落不得计入熔断失败，实际记了 %d 次", failures)
+	}
+
+	second := &AttemptOutcome{ProviderID: 7, EndpointID: 9}
+	if response := deps.wsAttempt(context.Background(), wsTestContext(t, "websocket"),
+		Provider{ID: 7, Type: convert.ProviderCodex}, plan, second); response != nil {
+		t.Fatal("同端点鉴权拒绝后仍应回落到 HTTP")
+	}
+	if second.WS == nil || !second.WS.Attempted || !second.WS.DowngradedToHTTP {
+		t.Fatalf("同端点鉴权拒绝后应再次尝试 WS，得到 %+v", second.WS)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("同端点鉴权拒绝不应进入共享缓存，实际握手 %d 次", hits.Load())
 	}
 }
 
@@ -298,9 +314,9 @@ func TestWSAttemptReportsEverySkipPath(t *testing.T) {
 	})
 
 	t.Run("端点命中不支持缓存", func(t *testing.T) {
-		// 先真打一次必然被拒的握手：端点至此进短期缓存，这正是「未发起握手」的唯一来源。
+		// 先真打一次明确不支持升级的握手：端点至此进短期缓存，这正是「未发起握手」的唯一来源。
 		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-			writer.WriteHeader(http.StatusUnauthorized)
+			writer.WriteHeader(http.StatusUpgradeRequired)
 		}))
 		defer server.Close()
 		var skips []WSSkip

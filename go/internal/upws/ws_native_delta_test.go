@@ -308,6 +308,160 @@ func TestWSNativeDeltaFrameSequenceAndParamChange(t *testing.T) {
 	}
 }
 
+func wsNativeDeltaClientMetadata(t *testing.T, fields map[string]json.RawMessage) map[string]string {
+	t.Helper()
+	var metadata map[string]string
+	if err := json.Unmarshal(fields["client_metadata"], &metadata); err != nil {
+		t.Fatalf("client_metadata 应为字符串对象: %v", err)
+	}
+	return metadata
+}
+
+func TestWSNativeDeltaIgnoresCodexTimestampMetadata(t *testing.T) {
+	upstream := newWSNativeDeltaUpstream(t, func(connID, seq int, _ map[string]any) []string {
+		return wsNativeDeltaEvents(fmt.Sprintf("resp_%d_%d", connID, seq), fmt.Sprintf("reply-%d", seq))
+	})
+	dialer := newWSReuseTestDialer()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := WithSession(ctx)
+	headers := http.Header{"Authorization": []string{"Bearer sk-test"}}
+
+	user1 := wsNativeDeltaUser("turn 1")
+	first := wsNativeDeltaBody(t, []json.RawMessage{user1}, func(fields map[string]json.RawMessage) {
+		fields["client_metadata"] = json.RawMessage(`{"x-codex-ws-stream-request-start-ms":"100","trace":"t1"}`)
+	})
+	req := Request{
+		EndpointURL: upstream.server.URL + "/v1/responses",
+		Headers:     headers,
+		Body:        first,
+		SessionID:   "sess-metadata",
+		ProviderID:  1,
+		EndpointID:  10,
+		NativeDelta: true,
+	}
+	wsNativeDeltaDialRequest(t, dialer, session, req)
+
+	assistant1 := wsNativeDeltaAssistant("resp_1_1", "reply-1")
+	user2 := wsNativeDeltaUser("turn 2")
+	second := wsNativeDeltaBody(t, []json.RawMessage{user1, assistant1, user2}, func(fields map[string]json.RawMessage) {
+		fields["client_metadata"] = json.RawMessage(`{"x-codex-ws-stream-request-start-ms":"200","trace":"t1"}`)
+	})
+	req.Body = second
+	if outcome, _ := wsNativeDeltaDialRequest(t, dialer, session, req); !outcome.Reused {
+		t.Fatalf("时间戳变化不应阻止增量复用: %+v", outcome)
+	}
+
+	assistant2 := wsNativeDeltaAssistant("resp_1_2", "reply-2")
+	user3 := wsNativeDeltaUser("turn 3")
+	third := wsNativeDeltaBody(t, []json.RawMessage{user1, assistant1, user2, assistant2, user3}, func(fields map[string]json.RawMessage) {
+		fields["client_metadata"] = json.RawMessage(`{"x-codex-ws-stream-request-start-ms":"300","trace":"t2"}`)
+	})
+	req.Body = third
+	if outcome, _ := wsNativeDeltaDialRequest(t, dialer, session, req); !outcome.Reused {
+		t.Fatalf("其他元数据变化仍应复用同一连接: %+v", outcome)
+	}
+
+	assistant3 := wsNativeDeltaAssistant("resp_1_3", "reply-3")
+	user4 := wsNativeDeltaUser("turn 4")
+	fourth := wsNativeDeltaBody(t, []json.RawMessage{user1, assistant1, user2, assistant2, user3, assistant3, user4}, func(fields map[string]json.RawMessage) {
+		fields["client_metadata"] = json.RawMessage(`{"x-codex-ws-stream-request-start-ms":"400","trace":"t2"}`)
+	})
+	req.Body = fourth
+	if outcome, _ := wsNativeDeltaDialRequest(t, dialer, session, req); !outcome.Reused {
+		t.Fatalf("时间戳再次变化仍应复用同一连接: %+v", outcome)
+	}
+
+	_, frames := upstream.snapshot()
+	if len(frames) != 4 {
+		t.Fatalf("上游应收到 4 帧，实得 %d", len(frames))
+	}
+	secondFields, _ := wsNativeDeltaFrame(t, frames[1])
+	if got := wsNativeDeltaFrameString(t, secondFields, "previous_response_id"); got != "resp_1_1" {
+		t.Fatalf("第二轮应走增量并引用 resp_1_1，得到 %q", got)
+	}
+	if items := wsNativeDeltaFrameInput(t, secondFields); len(items) != 1 {
+		t.Fatalf("第二轮增量 input 应只含新增项，得到 %d", len(items))
+	}
+	secondMetadata := wsNativeDeltaClientMetadata(t, secondFields)
+	if secondMetadata["x-codex-ws-stream-request-start-ms"] != "200" || secondMetadata["trace"] != "t1" {
+		t.Fatalf("增量帧线上仍须带本轮新时间戳与原元数据，得到 %v", secondMetadata)
+	}
+	thirdFields, _ := wsNativeDeltaFrame(t, frames[2])
+	if _, has := thirdFields["previous_response_id"]; has {
+		t.Fatalf("其他元数据变化必须回 full，不得带 previous_response_id: %s", frames[2])
+	}
+	if items := wsNativeDeltaFrameInput(t, thirdFields); len(items) != 5 {
+		t.Fatalf("回 full 时应发送完整 input，实得 %d", len(items))
+	}
+	thirdMetadata := wsNativeDeltaClientMetadata(t, thirdFields)
+	if thirdMetadata["x-codex-ws-stream-request-start-ms"] != "300" || thirdMetadata["trace"] != "t2" {
+		t.Fatalf("full 帧线上仍须带本轮新元数据，得到 %v", thirdMetadata)
+	}
+	fourthFields, _ := wsNativeDeltaFrame(t, frames[3])
+	if got := wsNativeDeltaFrameString(t, fourthFields, "previous_response_id"); got != "resp_1_3" {
+		t.Fatalf("第三轮再次增量应引用 resp_1_3，得到 %q", got)
+	}
+	fourthMetadata := wsNativeDeltaClientMetadata(t, fourthFields)
+	if fourthMetadata["x-codex-ws-stream-request-start-ms"] != "400" || fourthMetadata["trace"] != "t2" {
+		t.Fatalf("增量帧线上仍须带本轮新时间戳，得到 %v", fourthMetadata)
+	}
+}
+
+func TestWSNativeDeltaTimestampOnlyMetadataMatchesAbsent(t *testing.T) {
+	upstream := newWSNativeDeltaUpstream(t, func(connID, seq int, _ map[string]any) []string {
+		return wsNativeDeltaEvents(fmt.Sprintf("resp_%d_%d", connID, seq), fmt.Sprintf("reply-%d", seq))
+	})
+	dialer := newWSReuseTestDialer()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := WithSession(ctx)
+	headers := http.Header{"Authorization": []string{"Bearer sk-test"}}
+
+	user1 := wsNativeDeltaUser("turn 1")
+	first := wsNativeDeltaBody(t, []json.RawMessage{user1}, func(fields map[string]json.RawMessage) {
+		fields["client_metadata"] = json.RawMessage(`{"x-codex-ws-stream-request-start-ms":"100"}`)
+	})
+	req := Request{
+		EndpointURL: upstream.server.URL + "/v1/responses",
+		Headers:     headers,
+		Body:        first,
+		SessionID:   "sess-metadata-empty",
+		ProviderID:  1,
+		EndpointID:  10,
+		NativeDelta: true,
+	}
+	wsNativeDeltaDialRequest(t, dialer, session, req)
+
+	assistant1 := wsNativeDeltaAssistant("resp_1_1", "reply-1")
+	user2 := wsNativeDeltaUser("turn 2")
+	req.Body = wsNativeDeltaBody(t, []json.RawMessage{user1, assistant1, user2}, nil)
+	if outcome, _ := wsNativeDeltaDialRequest(t, dialer, session, req); !outcome.Reused {
+		t.Fatalf("剔除时间戳后剩空的 client_metadata 应按不存在比较: %+v", outcome)
+	}
+
+	assistant2 := wsNativeDeltaAssistant("resp_1_2", "reply-2")
+	user3 := wsNativeDeltaUser("turn 3")
+	req.Body = wsNativeDeltaBody(t, []json.RawMessage{user1, assistant1, user2, assistant2, user3}, func(fields map[string]json.RawMessage) {
+		fields["client_metadata"] = json.RawMessage(`{"x-codex-ws-stream-request-start-ms":"300"}`)
+	})
+	if outcome, _ := wsNativeDeltaDialRequest(t, dialer, session, req); !outcome.Reused {
+		t.Fatalf("仅含时间戳的 client_metadata 仍应走增量: %+v", outcome)
+	}
+	_, frames := upstream.snapshot()
+	if len(frames) != 3 {
+		t.Fatalf("上游应收到 3 帧，实得 %d", len(frames))
+	}
+	thirdFields, _ := wsNativeDeltaFrame(t, frames[2])
+	if got := wsNativeDeltaFrameString(t, thirdFields, "previous_response_id"); got != "resp_1_2" {
+		t.Fatalf("第三轮应引用 resp_1_2 走增量，得到 %q", got)
+	}
+	thirdMetadata := wsNativeDeltaClientMetadata(t, thirdFields)
+	if thirdMetadata["x-codex-ws-stream-request-start-ms"] != "300" {
+		t.Fatalf("线上帧仍须带本轮新时间戳，得到 %v", thirdMetadata)
+	}
+}
+
 func TestWSNativeDeltaMissRecovery(t *testing.T) {
 	upstream := newWSNativeDeltaUpstream(t, func(connID, seq int, _ map[string]any) []string {
 		switch seq {

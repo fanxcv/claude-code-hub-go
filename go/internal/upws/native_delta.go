@@ -11,6 +11,8 @@ import (
 const (
 	maxNativeHistoryBytes = 4 * 1024 * 1024
 	maxNativeHistoryItems = 4096
+	// Codex 每轮都会刷新该时间戳，但它不改变请求语义，比较参数时按不存在处理。
+	nativeMetadataTimestampKey = "x-codex-ws-stream-request-start-ms"
 )
 
 // nativeBase 是一次真实出站全量请求里可安全用于下次增量判定的信息。
@@ -74,6 +76,12 @@ func nativeBaseFromFields(fields map[string]json.RawMessage) (*nativeBase, strin
 		switch key {
 		case "input", "previous_response_id", "type":
 			continue
+		case "client_metadata":
+			normalized, keep := normalizeClientMetadata(value)
+			if !keep {
+				continue
+			}
+			paramsMap[key] = normalized
 		default:
 			paramsMap[key] = value
 		}
@@ -92,6 +100,22 @@ func nativeBaseFromFields(fields map[string]json.RawMessage) (*nativeBase, strin
 		params:     params,
 		inputItems: inputItems,
 	}, ""
+}
+
+func normalizeClientMetadata(raw json.RawMessage) (json.RawMessage, bool) {
+	fields, ok := parseJSONObject(raw)
+	if !ok {
+		return raw, true
+	}
+	delete(fields, nativeMetadataTimestampKey)
+	if len(fields) == 0 {
+		return nil, false
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return raw, true
+	}
+	return encoded, true
 }
 
 // buildNativeDelta 在真实全量出站 body 上判断能否缩为标准 previous_response_id + 新增 input。

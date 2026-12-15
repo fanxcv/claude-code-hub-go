@@ -24,7 +24,7 @@ import (
 type Downgrade string
 
 const (
-	// DowngradeEndpointCached：端点此前失败过，短期缓存窗口内不再尝试（未发起握手）。
+	// DowngradeEndpointCached：端点此前明确不支持 WS 升级，短期缓存窗口内不再尝试（未发起握手）。
 	DowngradeEndpointCached Downgrade = "endpoint_ws_unsupported_cached"
 	// DowngradeUpgradeRejected：握手被拒（非 101，例如 401/403/404）。
 	DowngradeUpgradeRejected Downgrade = "ws_upgrade_rejected"
@@ -92,7 +92,7 @@ type Dialer struct {
 	options Options
 
 	mu sync.Mutex
-	// unsupported 是「端点最近失败」的短期缓存：命中即不再尝试 WS（未发起握手）。
+	// unsupported 是「端点明确不支持 WS 升级」的短期缓存：命中即不再尝试 WS（未发起握手）。
 	// 条目按需过期（读时判定），容量有界；满载时先清过期再淘汰最早到期项。
 	unsupported map[string]time.Time
 }
@@ -260,7 +260,7 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			if !isLocalHandshakeError(err) {
+			if !isLocalHandshakeError(err) && isUpgradeUnsupportedResponse(resp) {
 				d.markUnsupported(req.EndpointURL)
 			}
 			d.logDowngrade("upws.ws_handshake_rejected", req.EndpointURL, reason, err)
@@ -312,7 +312,6 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 	}
 
 	frame, err := createFrame(effectiveBody)
-	localFrameError := err != nil
 	sent := false
 	if err == nil {
 		sent = true
@@ -344,9 +343,6 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 			reason = DowngradeClosedBeforeFirstEvent
 		}
 		if !reused {
-			if !localFrameError {
-				d.markUnsupported(req.EndpointURL)
-			}
 			d.logDowngrade("upws.ws_failed_before_first_event", req.EndpointURL, reason, err)
 		}
 		return Outcome{
@@ -519,6 +515,19 @@ func isCleanClose(err error) bool {
 		return false
 	}
 	return closeErr.Code == websocket.StatusNormalClosure || closeErr.Code == websocket.StatusGoingAway
+}
+
+// isUpgradeUnsupportedResponse 判定握手响应是否明确拒绝 WS 升级且与凭据无关。
+func isUpgradeUnsupportedResponse(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	switch resp.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUpgradeRequired, http.StatusNotImplemented:
+		return true
+	default:
+		return false
+	}
 }
 
 // isLocalHandshakeError 判定握手前的本地请求构造错误（例如鉴权头含非法字符）：

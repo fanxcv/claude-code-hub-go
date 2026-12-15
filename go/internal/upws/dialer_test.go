@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -206,7 +207,7 @@ func TestDialWSTranslatesFramesToSSE(t *testing.T) {
 // TestDialWSDowngradesWhenUpgradeRejected 钉住回落语义：握手被拒 → 降级事实 + 短期缓存。
 func TestDialWSDowngradesWhenUpgradeRejected(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
+		w.WriteHeader(http.StatusUpgradeRequired)
 	}))
 	defer server.Close()
 
@@ -275,6 +276,123 @@ func TestDialWSDowngradesWhenUpgradeRejected(t *testing.T) {
 	}
 	if !localDialer.EndpointEligible(localURL) {
 		t.Fatal("本地认证头错误不应污染端点级负缓存")
+	}
+}
+
+func TestDialWSDowngradesWhenUpgradeRejectedOnlyCachesExplicitUnsupported(t *testing.T) {
+	cases := []struct {
+		status int
+		cached bool
+	}{
+		{http.StatusNotFound, true},
+		{http.StatusMethodNotAllowed, true},
+		{http.StatusUpgradeRequired, true},
+		{http.StatusNotImplemented, true},
+		{http.StatusBadRequest, false},
+		{http.StatusUnauthorized, false},
+		{http.StatusForbidden, false},
+		{http.StatusTooManyRequests, false},
+		{http.StatusInternalServerError, false},
+		{http.StatusBadGateway, false},
+		{http.StatusServiceUnavailable, false},
+	}
+	for _, tc := range cases {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				writer.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+			dialer := New(Options{
+				ConnectTimeout:  2 * time.Second,
+				HeadersTimeout:  2 * time.Second,
+				BodyIdleTimeout: 2 * time.Second,
+				UnsupportedTTL:  time.Minute,
+			})
+			endpoint := server.URL + "/v1/responses"
+			first := dialer.DialWS(context.Background(), Request{EndpointURL: endpoint})
+			if first.Response != nil || !first.Attempted || first.Reason != DowngradeUpgradeRejected {
+				t.Fatalf("首次握手应被拒并留下降级原因，得到 %+v", first)
+			}
+			if tc.cached {
+				if dialer.EndpointEligible(endpoint) {
+					t.Fatalf("状态 %d 应写入共享 URL 不支持缓存", tc.status)
+				}
+				second := dialer.DialWS(context.Background(), Request{EndpointURL: endpoint})
+				if second.Attempted || second.Reason != DowngradeEndpointCached {
+					t.Fatalf("缓存命中不应再发起握手，得到 %+v", second)
+				}
+				if hits.Load() != 1 {
+					t.Fatalf("缓存命中后握手次数应保持 1，得到 %d", hits.Load())
+				}
+				return
+			}
+			if !dialer.EndpointEligible(endpoint) {
+				t.Fatalf("状态 %d 不应写入共享 URL 不支持缓存", tc.status)
+			}
+			second := dialer.DialWS(context.Background(), Request{EndpointURL: endpoint})
+			if second.Response != nil || !second.Attempted || second.Reason != DowngradeUpgradeRejected {
+				t.Fatalf("同端点应仍可再次尝试，得到 %+v", second)
+			}
+			if hits.Load() != 2 {
+				t.Fatalf("同端点应重新发起握手，实际 %d 次", hits.Load())
+			}
+		})
+	}
+}
+
+func TestDialWSDowngradesWhenUpgradeRejectedCancellationAndFrameErrorsDoNotCache(t *testing.T) {
+	accepted := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := websocket.Accept(writer, request, &websocket.AcceptOptions{OriginPatterns: []string{"*"}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_, _, _ = conn.Read(request.Context())
+	}))
+	defer accepted.Close()
+	dialer := New(Options{
+		ConnectTimeout:  2 * time.Second,
+		HeadersTimeout:  2 * time.Second,
+		BodyIdleTimeout: 2 * time.Second,
+	})
+	endpoint := accepted.URL + "/v1/responses"
+	if outcome := dialer.DialWS(context.Background(), Request{
+		EndpointURL: endpoint,
+		Body:        []byte(`"not-an-object"`),
+	}); outcome.Response != nil || !outcome.Attempted || outcome.Uncertain {
+		t.Fatalf("本地构帧错误应回落且未发送，得到 %+v", outcome)
+	}
+	if !dialer.EndpointEligible(endpoint) {
+		t.Fatal("本地构帧错误不应写入共享 URL 不支持缓存")
+	}
+
+	entered := make(chan struct{}, 1)
+	blocked := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-request.Context().Done()
+	}))
+	defer blocked.Close()
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+		}
+		cancel()
+	}()
+	cancelURL := blocked.URL + "/v1/responses"
+	cancelOutcome := dialer.DialWS(cancelCtx, Request{EndpointURL: cancelURL, Body: []byte(`{}`)})
+	if cancelOutcome.Response != nil || cancelOutcome.Err == nil {
+		t.Fatalf("取消应中断握手，得到 %+v", cancelOutcome)
+	}
+	if !dialer.EndpointEligible(cancelURL) {
+		t.Fatal("取消不应写入共享 URL 不支持缓存")
 	}
 }
 
