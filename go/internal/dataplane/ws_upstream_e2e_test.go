@@ -61,6 +61,10 @@ type wsE2EUpstream struct {
 	httpHits   atomic.Int64
 	frames     chan string
 	headers    chan http.Header
+	mu         sync.Mutex
+	httpPaths  []string
+	httpBodies []string
+	wsPaths    []string
 }
 
 // newWSE2EUpstream 起假上游。WS 分支读走首帧后按真实形状回三帧，终态后不主动关闭
@@ -75,6 +79,11 @@ func newWSE2EUpstream(t *testing.T) *wsE2EUpstream {
 	upstream.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if !ws.IsUpgrade(request) {
 			upstream.httpHits.Add(1)
+			body, _ := io.ReadAll(request.Body)
+			upstream.mu.Lock()
+			upstream.httpPaths = append(upstream.httpPaths, request.URL.Path)
+			upstream.httpBodies = append(upstream.httpBodies, string(body))
+			upstream.mu.Unlock()
 			if upstream.hangHTTP {
 				select {
 				case <-upstream.release:
@@ -92,6 +101,16 @@ func newWSE2EUpstream(t *testing.T) *wsE2EUpstream {
 			}
 			writer.Header().Set("Content-Type", "text/event-stream")
 			writer.WriteHeader(http.StatusOK)
+			if strings.HasSuffix(request.URL.Path, "/chat/completions") {
+				for _, event := range []string{
+					`{"id":"chatcmpl_http","object":"chat.completion.chunk","model":"` + wsE2EModel + `","choices":[{"index":0,"delta":{"role":"assistant","content":"chat"}}]}`,
+					`{"id":"chatcmpl_http","object":"chat.completion.chunk","model":"` + wsE2EModel + `","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+				} {
+					_, _ = io.WriteString(writer, "data: "+event+"\n\n")
+				}
+				_, _ = io.WriteString(writer, "data: [DONE]\n\n")
+				return
+			}
 			for _, event := range []string{
 				`{"type":"response.created","response":{"id":"resp_http","model":"` + wsE2EModel + `"}}`,
 				`{"type":"response.output_text.delta","delta":"http"}`,
@@ -102,6 +121,9 @@ func newWSE2EUpstream(t *testing.T) *wsE2EUpstream {
 			return
 		}
 		upstream.wsHits.Add(1)
+		upstream.mu.Lock()
+		upstream.wsPaths = append(upstream.wsPaths, request.URL.Path)
+		upstream.mu.Unlock()
 		if upstream.rejectUpgrade {
 			writer.WriteHeader(http.StatusUnauthorized)
 			return
@@ -146,6 +168,12 @@ func newWSE2EUpstream(t *testing.T) *wsE2EUpstream {
 	return upstream
 }
 
+func (u *wsE2EUpstream) requestSnapshot() (httpPaths, httpBodies, wsPaths []string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]string(nil), u.httpPaths...), append([]string(nil), u.httpBodies...), append([]string(nil), u.wsPaths...)
+}
+
 // wsE2ENotices 记录「跳过上游 WS」的上报（生产侧的去重、限频在 newWSNotice，这里只收事实）。
 type wsE2ENotices struct {
 	mu    sync.Mutex
@@ -166,7 +194,7 @@ func (n *wsE2ENotices) skips() []forward.WSSkip {
 
 // wsE2EAssembly 是一次端到端用例的装配参数。
 type wsE2EAssembly struct {
-	// providerType 是候选供应商类型（codex 才具备上游 WS 资格）。
+	// providerType 是候选供应商类型（codex 与允许转换的 openai-compatible 具备上游 WS 资格）。
 	providerType string
 	// firstByteMS 是候选的首字节阈值；> 0 且设置允许时请求会走竞速路径。
 	firstByteMS int

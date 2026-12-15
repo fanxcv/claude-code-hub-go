@@ -425,8 +425,6 @@ func (r *hedgeRace) runAttempt(c *Candidate, seq int, maxInFlight int) {
 		Client:            r.deps.Facts.Client,
 		Target:            Target{Provider: c.Provider, Endpoint: endpoint},
 		ConversionEnabled: c.ConversionEnabled,
-		WSRawResponses: r.deps.WSRawResponses != nil && r.deps.WSRawResponses(c.Provider) &&
-			IsWebSocketClientRequest(r.pc),
 		Overrides:         r.deps.Facts.Overrides,
 		CacheTTL1h:        r.deps.Facts.CacheTTL1h,
 		ClientUserAgent:   r.deps.Facts.ClientUserAgent,
@@ -480,14 +478,24 @@ func (r *hedgeRace) runAttempt(c *Candidate, seq int, maxInFlight int) {
 	// 绕过 executeStreamAttempt——2026-09-19 生产上「上游 WS 72 小时零尝试、链上无键、
 	// 日志无痕」就是这么来的：codex 供应商的首字节阈值 60000ms 让每个请求都命中竞速。
 	// 只修串行路径等于「看起来支持，实则从不生效」。
-	// 走到这里即为「真的尝试」：链上的 WS 事实由 wsAttempt 写进 outcome。
-	response := r.deps.wsAttempt(attemptCtx, r.pc, c.Provider, plan, &outcome)
+	// 走到这里即为「真的尝试」：链上的 WS 事实由 wsAttemptChecked 写进 outcome。
+	response, wsPlan, wsFailure := r.deps.wsAttemptChecked(attemptCtx, r.pc, c.Provider, plan, &outcome)
+	// 只有 WS 成功才切到临时派生的计划；握手未发或失败时继续使用原正常计划。
+	if wsPlan != nil {
+		plan = wsPlan
+		attempt.plan = plan
+		outcome.EndpointURL = plan.URL
+	}
 	// WS 事必在**回落 HTTP 之前**发布，理由有两条，都是「晚一步就丢事实」：
 	//  1. 回落之后 dialAttempt 失败时直接走 finishAttemptFailed，那条失败留痕会拿不到 WS 事实
 	//     （链上不会产生 WS 信息性条目），于是「试过 WS、回落了、HTTP 也挂了」看起来像「压根没试」。
 	//  2. 竞速胜者可能在**本 attempt 仍在途**时裁决（markLoserOutcomeLocked 落输家结局），
 	//     而裁决发生在别的协程、不回填已落的条目——输家同样会丢 WS 事实。
 	r.recordWSFacts(attempt, outcome.WS)
+	if wsFailure != nil {
+		r.finishAttemptFailed(attempt, wsFailure)
+		return
+	}
 	cancelDial := context.CancelFunc(func() {})
 	if response == nil {
 		// 拨号阶段单独加超时：attemptCtx 本身不带 deadline（胜者长流可能持续数分钟，

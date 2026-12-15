@@ -99,25 +99,19 @@ type Deps struct {
 	Rules RuleMatcher
 	// Detector 为 nil 时跳过 fake-200 检测（缺口记录在 Result.DetectorMissing）。
 	Detector BodyErrorDetector
-	// WS 是上游 WebSocket 拨号器（codex 类供应商专用）；nil 表示不尝试上游 WS。
+	// WS 是上游 WebSocket 拨号器（codex / openai-compatible 供应商）；nil 表示不尝试上游 WS。
 	//
-	// 何时会用到它：客户端本身走 WS + 候选是 codex 或显式 ws-prefer/ws-delta 的 Responses
-	// 兼容渠道 + 系统设置开关开 + 端点未命中不支持缓存，
-	// 四条全真（前三条由 WSEligible 判，第四条由 upws.Dialer.EndpointEligible 判）。
+	// 何时会用到它：客户端本身走 WS + 候选是可承载 Responses 的供应商类型 +
+	// 系统设置开关开 + 端点未命中不支持缓存，四条全真（前三条由 WSEligible 判，
+	// 第四条由 upws.Dialer.EndpointEligible 判）。
 	// 任一条不真都维持现状：走 HTTP 隧道，**不记任何降级痕迹**（与当前行为逐字一致）。
 	WS *upws.Dialer
-	// WSEligible 判定本次尝试是否具备走上游 WS 的资格（客户端传输层 / 供应商类型或偏好 / 全局开关）。
+	// WSEligible 判定本次尝试是否具备走上游 WS 的资格（客户端传输层 / 供应商类型 / 全局开关）。
 	// nil 表示永远不走 WS。
 	//
 	// 为什么带上 *pctx.Context：这三条判定的事实分别来自入口 headers（隧道标记）、候选供应商
 	// 与系统设置快照，而 Deps 是跨请求共享的——判定必须是**每请求**的函数，不能烘进构造期。
 	WSEligible func(ctx context.Context, pc *pctx.Context, provider Provider) bool
-	// WSRawResponses 报告该供应商在 WS 入站轮次是否按 Responses 原始协议构造计划
-	// （显式 ws-prefer / ws-delta 的 openai-compatible）。nil 表示否。
-	WSRawResponses func(provider Provider) bool
-	// WSNativeDelta 报告该供应商（按实际 ID）是否显式允许在复用的同一条上游 WS 上
-	// 使用 store:false previous_response_id 原生增量；nil 表示否。
-	WSNativeDelta func(provider Provider) bool
 	// WSNotice 是「本该走上游 WS 却没走」的上报缝（见 WSSkip 与 WSSkipCause）；
 	// nil 表示不上报。
 	//
@@ -542,8 +536,6 @@ func forwardLoop(
 				Client:            rectifier.client,
 				Target:            Target{Provider: current.Provider, Endpoint: endpoint},
 				ConversionEnabled: current.ConversionEnabled,
-				WSRawResponses: deps.WSRawResponses != nil && deps.WSRawResponses(current.Provider) &&
-					IsWebSocketClientRequest(pc),
 				Overrides:         deps.Facts.Overrides,
 				CacheTTL1h:        deps.Facts.CacheTTL1h,
 				ClientUserAgent:   deps.Facts.ClientUserAgent,
@@ -610,7 +602,11 @@ func forwardLoop(
 				result.Attempts = append(result.Attempts, outcome)
 				result.Provider = current.Provider
 				result.Endpoint = endpoint
-				result.Plan = plan
+				effectivePlan := plan
+				if response.Plan != nil {
+					effectivePlan = response.Plan
+				}
+				result.Plan = effectivePlan
 				result.StatusCode = response.StatusCode
 				result.Status = response.Status
 				result.Headers = response.Header
@@ -797,6 +793,8 @@ type attemptResponse struct {
 	Status     string
 	Header     http.Header
 	Body       []byte
+	// Plan 是本次成功响应实际使用的计划（WS 临时派生计划成功时与调用方原计划不同）。
+	Plan *Plan
 	// Stream 非空表示这是流式路径的成功产物：上游响应还活着，正文所有权已交给调用方。
 	// 此时 Body 必为空——正文不再完整驻留。
 	Stream *streamAttempt
@@ -1010,6 +1008,7 @@ func (d Deps) completeResponse(
 			Status:     response.Status,
 			Header:     response.Header,
 			Body:       body,
+			Plan:       plan,
 		}, nil
 	}
 

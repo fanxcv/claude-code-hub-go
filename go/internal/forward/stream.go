@@ -300,11 +300,17 @@ func (d Deps) executeStreamAttempt(
 	options StreamOptions,
 ) (*attemptResponse, *Failure) {
 	// 上游 WS：资格全真时先试 WS。成功时返回的响应与 HTTP 同形（Body 是 SSE 字节流），
-	// 下游（门控/整流/结算/留痕）完全不知道字节来自 WS；失败则继续走 HTTP，
+	// 并按 WS 实际采用的临时计划继续后续处理；失败则继续走原 HTTP 计划，
 	// **不记失败、不计熔断**（见 wsAttempt 的回落语义）。
-	response, wsFailure := d.wsAttemptChecked(ctx, pc, provider, plan, outcome)
+	response, wsPlan, wsFailure := d.wsAttemptChecked(ctx, pc, provider, plan, outcome)
 	if wsFailure != nil {
 		return nil, wsFailure
+	}
+	if wsPlan != nil {
+		plan = wsPlan
+		if outcome != nil {
+			outcome.EndpointURL = plan.URL
+		}
 	}
 	cancel := context.CancelFunc(func() {})
 	if response == nil {
@@ -339,6 +345,7 @@ func (d Deps) executeStreamAttempt(
 			StatusCode: response.StatusCode,
 			Status:     response.Status,
 			Header:     response.Header,
+			Plan:       plan,
 			Stream: &streamAttempt{
 				StatusCode: response.StatusCode,
 				Status:     response.Status,
@@ -401,6 +408,7 @@ func (d Deps) gateStreamAttempt(
 		StatusCode: response.StatusCode,
 		Status:     response.Status,
 		Header:     response.Header,
+		Plan:       plan,
 		Stream: &streamAttempt{
 			StatusCode:          response.StatusCode,
 			Status:              response.Status,
@@ -584,8 +592,8 @@ func (o StreamOptions) gateFamily(provider Provider) (gate.Family, bool) {
 	return o.gateFamilyFor(provider, nil)
 }
 
-// gateFamilyFor 按本次计划的实际出站协议线解家族：ws-prefer 的 openai-compatible
-// 在 WS 入站轮次走 Responses 原始协议，不能按 provider.Type 误判为 Chat 家族。
+// gateFamilyFor 按本次计划的实际出站协议线解家族：openai-compatible 的 WS 入站轮次
+// 成功连上时会切到临时派生的 Responses 原始协议计划，不能按 provider.Type 误判为 Chat 家族。
 func (o StreamOptions) gateFamilyFor(provider Provider, plan *Plan) (gate.Family, bool) {
 	if o.SkipGate {
 		return "", false

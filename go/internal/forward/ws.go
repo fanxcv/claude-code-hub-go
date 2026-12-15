@@ -38,7 +38,7 @@ type WSSkipCause string
 const (
 	// WSSkipCauseNotWired 表示转发层没接上 WS 拨号器或资格判定（装配缺口）。
 	WSSkipCauseNotWired WSSkipCause = "not_wired"
-	// WSSkipCauseNotEligible 表示资格判定不成立（客户端不是 WS / 供应商不是 codex / 开关关闭）。
+	// WSSkipCauseNotEligible 表示资格判定不成立（客户端不是 WS / 供应商类型不支持 / 开关关闭）。
 	WSSkipCauseNotEligible WSSkipCause = "not_eligible"
 	// WSSkipCauseEndpointCached 表示端点命中「不支持 WS」短期缓存，未发起握手。
 	WSSkipCauseEndpointCached WSSkipCause = "endpoint_cached"
@@ -65,8 +65,21 @@ func IsWebSocketClientRequest(pc *pctx.Context) bool {
 	return strings.EqualFold(strings.TrimSpace(pc.Headers().Get(wsClientTransportHeader)), wsClientTransportValue)
 }
 
+// wsPlanFor 按原正常计划的入参派生仅用于 WS 握手的临时计划。
+//
+// 只有 openai-compatible 的 Responses 入站轮次且转换准入允许时才会得到 Responses 原始
+// 协议计划；原计划保持不变，握手未发或失败时调用方继续使用原计划走 HTTP。
+func (p *Plan) wsPlanFor() (*Plan, error) {
+	if p == nil || p.planInput == nil || p.Protocol == convert.ProtocolOpenAIResponses {
+		return p, nil
+	}
+	input := *p.planInput
+	input.WSRawResponses = true
+	return BuildPlan(input)
+}
+
 // wsAttempt 是 wsAttemptChecked 的兼容包装：测试与旧调用方只需要响应，
-// 生产路径（串行流式与竞速）走 wsAttemptChecked 以拿到不可重放的失败归因。
+// 生产路径（串行流式与竞速）走 wsAttemptChecked 以拿到有效计划与不可重放的失败归因。
 func (d Deps) wsAttempt(
 	ctx context.Context,
 	pc *pctx.Context,
@@ -74,58 +87,69 @@ func (d Deps) wsAttempt(
 	plan *Plan,
 	outcome *AttemptOutcome,
 ) *dial.Response {
-	response, _ := d.wsAttemptChecked(ctx, pc, provider, plan, outcome)
+	response, _, _ := d.wsAttemptChecked(ctx, pc, provider, plan, outcome)
 	return response
 }
 
-// wsAttemptChecked 在具备资格时尝试上游 WS；成功则返回可直接当 HTTP 响应使用的响应。
+// wsAttemptChecked 在具备资格时尝试上游 WS；成功则返回可直接当 HTTP 响应使用的响应以及
+// 本次实际采用的计划（openai-compatible 可能是临时派生的 Responses 原始协议计划）。
 //
 // 只在**流式**路径调用：客户端 WS 通道的每一轮都是流（WS 客户端没有「非流式」形态）。
 //
-// 回落语义（本函数的全部要点）：握手失败（请求未发出）即让调用方继续走 HTTP，且
-// **不返回 Failure、不记账**——上游 WS 走不成本身不是供应商故障（Node 明示：不切换供应商、
-// 不计入熔断器）。但请求帧已开始发出后的失败结果不确定，返回 NoReplay 的 Failure，
-// 不得因复用或降级而重放。留痕只写 AttemptOutcome.WS，由落链侧决定怎么表达。
+// 回落语义（本函数的全部要点）：握手失败（请求未发出）或端点命中不支持缓存即让调用方
+// 继续走原 HTTP 计划，且**不返回 Failure、不记账**——上游 WS 走不成本身不是供应商故障
+// （Node 明示：不切换供应商、不计入熔断器）。但请求帧已开始发出后的失败结果不确定，返回
+// NoReplay 的 Failure，不得因复用或降级而重放。留痕只写 AttemptOutcome.WS，由落链侧决定怎么表达。
 func (d Deps) wsAttemptChecked(
 	ctx context.Context,
 	pc *pctx.Context,
 	provider Provider,
 	plan *Plan,
 	outcome *AttemptOutcome,
-) (*dial.Response, *Failure) {
+) (*dial.Response, *Plan, *Failure) {
 	if plan == nil || outcome == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if d.WS == nil || d.WSEligible == nil {
 		d.noticeWSSkip(pc, WSSkipCauseNotWired, provider, plan.URL)
-		return nil, nil
+		return nil, nil, nil
 	}
 	if !d.WSEligible(ctx, pc, provider) {
 		d.noticeWSSkip(pc, WSSkipCauseNotEligible, provider, plan.URL)
-		return nil, nil
+		return nil, nil, nil
+	}
+	// 原正常计划保持不变；仅在本轮具备 WS 资格时按入口与转换准入临时派生 WS 计划。
+	attemptPlan, err := plan.wsPlanFor()
+	if err != nil {
+		d.logger().Warn("forward: 派生上游 WS 计划失败，回落 HTTP", map[string]any{
+			"provider_id": provider.ID,
+			"error":       err.Error(),
+		})
+		d.noticeWSSkip(pc, WSSkipCauseProtocolMismatch, provider, plan.URL)
+		return nil, nil, nil
 	}
 	// 端点此前失败过（短期缓存）：不尝试、也不留痕——与「不具备资格」同语义：什么都没发生。
-	if !d.WS.EndpointEligible(plan.URL) {
-		d.noticeWSSkip(pc, WSSkipCauseEndpointCached, provider, plan.URL)
-		return nil, nil
+	if !d.WS.EndpointEligible(attemptPlan.URL) {
+		d.noticeWSSkip(pc, WSSkipCauseEndpointCached, provider, attemptPlan.URL)
+		return nil, nil, nil
 	}
 	// 防御：WS 通道的帧就是 Responses 事件，正文必须属于 Responses 线。不是该线时宁可不走，
 	// 也不把别的协议线的正文当 response.create 帧发出去——那是把请求发错形态，不是降级。
-	if plan.Protocol != convert.ProtocolOpenAIResponses {
-		d.noticeWSSkip(pc, WSSkipCauseProtocolMismatch, provider, plan.URL)
-		return nil, nil
+	if attemptPlan.Protocol != convert.ProtocolOpenAIResponses {
+		d.noticeWSSkip(pc, WSSkipCauseProtocolMismatch, provider, attemptPlan.URL)
+		return nil, nil, nil
 	}
 	// 走到这里即为「真的尝试」：链上的 WS 事实由下面的 result 分支写。
 
 	// WS 帧正文要一整片字节：分段正文在这里落地（仅 Responses 通道）。
 	result := d.WS.DialWS(ctx, upws.Request{
-		EndpointURL: plan.URL,
-		Headers:     plan.Headers,
-		Body:        plan.MaterializedBody(),
+		EndpointURL: attemptPlan.URL,
+		Headers:     attemptPlan.Headers,
+		Body:        attemptPlan.MaterializedBody(),
 		SessionID:   wsSessionID(pc),
 		ProviderID:  provider.ID,
 		EndpointID:  outcome.EndpointID,
-		NativeDelta: d.WSNativeDelta != nil && d.WSNativeDelta(provider),
+		NativeDelta: true,
 	})
 	facts := &AttemptWSFacts{ClientTransport: wsClientTransportValue}
 	switch {
@@ -135,7 +159,7 @@ func (d Deps) wsAttemptChecked(
 		facts.Reused = result.Reused
 		facts.ConnectMS = result.ConnectMS
 		outcome.WS = facts
-		return result.Response, nil
+		return result.Response, attemptPlan, nil
 	case result.Uncertain && ctx.Err() == nil:
 		// 请求帧已开始发出但结果不确定：既不能重试新连接，也不能降级 HTTP 重放。
 		facts.Attempted = true
@@ -148,7 +172,7 @@ func (d Deps) wsAttemptChecked(
 			"reused":      result.Reused,
 			"reason":      string(result.Reason),
 		})
-		return nil, &Failure{
+		return nil, nil, &Failure{
 			Category:     CategorySystemError,
 			StatusCode:   http.StatusBadGateway,
 			Message:      "上游 WebSocket 已发出请求但未确认结果，未自动重放",
@@ -157,7 +181,7 @@ func (d Deps) wsAttemptChecked(
 			ProviderID:   outcome.ProviderID,
 			ProviderName: outcome.ProviderName,
 			EndpointID:   outcome.EndpointID,
-			EndpointURL:  plan.URL,
+			EndpointURL:  attemptPlan.URL,
 			Attempt:      outcome.Attempt,
 			Err:          result.Err,
 		}
@@ -173,10 +197,10 @@ func (d Deps) wsAttemptChecked(
 			"endpoint_id": outcome.EndpointID,
 			"reason":      string(result.Reason),
 		})
-		return nil, nil
+		return nil, nil, nil
 	default:
 		// 上下文已取消（客户端中断）或压根没发起握手：不写降级——前者不是降级，后者没发生。
-		return nil, nil
+		return nil, nil, nil
 	}
 }
 

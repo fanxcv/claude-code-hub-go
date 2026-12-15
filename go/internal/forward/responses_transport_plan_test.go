@@ -28,7 +28,7 @@ func TestResponsesTransportPlanProtocols(t *testing.T) {
 		}
 	}
 
-	t.Run("WS 入站且显式 ws-prefer 按 Responses 原始协议发送", func(t *testing.T) {
+	t.Run("WS 计划按 Responses 原始协议发送", func(t *testing.T) {
 		plan, err := BuildPlan(PlanInput{
 			Client:            responsesClient(),
 			Target:            Target{Provider: provider},
@@ -75,6 +75,36 @@ func TestResponsesTransportPlanProtocols(t *testing.T) {
 		}
 	})
 
+	t.Run("自动派生临时 WS 计划且保持原 Chat 计划不变", func(t *testing.T) {
+		normal, err := BuildPlan(PlanInput{
+			Client:            responsesClient(),
+			Target:            Target{Provider: provider},
+			ConversionEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildPlan 失败: %v", err)
+		}
+		if normal.Protocol != convert.ProtocolOpenAIChat || normal.URL != "https://upstream.example.com/v1/chat/completions" {
+			t.Fatalf("原正常计划应保持 Chat 转换，收到 protocol=%s url=%s", normal.Protocol, normal.URL)
+		}
+		wsPlan, err := normal.wsPlanFor()
+		if err != nil {
+			t.Fatalf("派生 WS 计划失败: %v", err)
+		}
+		if wsPlan.Protocol != convert.ProtocolOpenAIResponses || wsPlan.Conversion != nil {
+			t.Fatalf("派生 WS 计划应为原始 Responses，收到 protocol=%s conversion=%+v", wsPlan.Protocol, wsPlan.Conversion)
+		}
+		if wsPlan.URL != "https://upstream.example.com/v1/responses" {
+			t.Fatalf("派生 WS 计划应发往 Responses 端点，收到 %s", wsPlan.URL)
+		}
+		if !bytes.Contains(wsPlan.Body, []byte(`"input"`)) || bytes.Contains(wsPlan.Body, []byte(`"messages"`)) {
+			t.Fatalf("派生 WS 正文应为原始 Responses body，收到 %s", wsPlan.Body)
+		}
+		if normal.Protocol != convert.ProtocolOpenAIChat || normal.Conversion == nil {
+			t.Fatalf("派生不得原地改写原正常计划，收到 protocol=%s conversion=%+v", normal.Protocol, normal.Conversion)
+		}
+	})
+
 	t.Run("未通过协议转换准入时不得绕过原语义", func(t *testing.T) {
 		plan, err := BuildPlan(PlanInput{
 			Client:            responsesClient(),
@@ -85,8 +115,23 @@ func TestResponsesTransportPlanProtocols(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildPlan 失败: %v", err)
 		}
-		if plan.Protocol != convert.ProtocolOpenAIChat {
+		if plan.Protocol != convert.ProtocolOpenAIChat || plan.Conversion != nil {
 			t.Fatalf("未开启转换准入时不得改写协议计划，收到 %s", plan.Protocol)
+		}
+		normal, err := BuildPlan(PlanInput{
+			Client:            responsesClient(),
+			Target:            Target{Provider: provider},
+			ConversionEnabled: false,
+		})
+		if err != nil {
+			t.Fatalf("BuildPlan 失败: %v", err)
+		}
+		wsPlan, err := normal.wsPlanFor()
+		if err != nil {
+			t.Fatalf("派生 WS 计划失败: %v", err)
+		}
+		if wsPlan.Protocol != convert.ProtocolOpenAIChat {
+			t.Fatalf("未开启转换准入时派生 WS 计划也不得改变协议，收到 %s", wsPlan.Protocol)
 		}
 	})
 

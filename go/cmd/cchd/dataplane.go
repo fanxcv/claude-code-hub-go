@@ -169,8 +169,6 @@ func openDataPlane(ctx context.Context, options dataPlaneOptions) (http.Handler,
 		// 进程级流式响应并发上限：唯一真源是 config 层解析的 CCH_GO_MAX_STREAMS。
 		// 装配处据此建出唯一一个名额闸门；不填就是静默不限流。
 		MaxStreams: options.Cfg.MaxStreams,
-		// 上游 Responses 传输偏好：唯一真源是 config 层解析的 CCH_RESPONSES_TRANSPORTS。
-		ResponsesTransports: options.Cfg.ResponsesTransports,
 		// 租约结算：由限流实例兼任（判定与结算必须落在同一组键上，见 leaseSettlerFor）。
 		LeaseSettler: leaseSettlerFor(rateLimiter),
 		// 同家重试的默认次数上限（MAX_RETRY_ATTEMPTS_DEFAULT，含首发；供应商显式

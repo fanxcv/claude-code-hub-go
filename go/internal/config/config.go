@@ -44,22 +44,6 @@ const (
 	EgressPagesEmbed EgressPages = "embed"
 )
 
-// ResponsesTransport 是 CCH_RESPONSES_TRANSPORTS 里单家供应商的上游传输偏好。
-type ResponsesTransport string
-
-const (
-	// ResponsesTransportAuto 保持原行为：仅 codex 在真实客户端 WS 且全局开关允许时尝试上游 WS。
-	ResponsesTransportAuto ResponsesTransport = "auto"
-	// ResponsesTransportHTTP 禁止该供应商尝试上游 WS，只走 HTTP。
-	ResponsesTransportHTTP ResponsesTransport = "http"
-	// ResponsesTransportWSPrefer 在真实客户端 WS、全局开关允许且渠道支持 Responses 时尝试上游 WS；
-	// 失败回落 HTTP SSE。
-	ResponsesTransportWSPrefer ResponsesTransport = "ws-prefer"
-	// ResponsesTransportWSDelta 与 ws-prefer 同样的 WS+SSE 资格，并显式允许在复用同一条上游 WS 时
-	// 对原生 store:false、无 conversation/previous 的后续轮次按 previous_response_id 缩为增量。
-	ResponsesTransportWSDelta ResponsesTransport = "ws-delta"
-)
-
 // PatrolConfig 是「未落终态行」自愈巡检的配置（CCH_PATROL_*）。
 //
 // 这是 Go 专有面：Node 侧没有对应实现（见 的
@@ -268,12 +252,6 @@ type Config struct {
 	// Go 专有旋钮：不属 env.schema.ts 契约，故不进 envSpecs / go/env-parity.txt，
 	// 避免被对账脚本判为「Go 多配」（同 CCH_GO_MAX_STREAMS 一类）。
 	SameProtocolWeightK int
-	// ResponsesTransports 是 CCH_RESPONSES_TRANSPORTS 的解析结果：供应商 ID 到上游 Responses
-	// 传输偏好的映射。缺省（nil/空）与 auto 完全保持现状。
-	//
-	// Go 专有配置：不属 env.schema.ts 契约，故不进 envSpecs / go/env-parity.txt。
-	ResponsesTransports map[int64]ResponsesTransport
-
 	// PlaceholderThinkingSignature 是 CCH_THINKING_SIGNATURE_PLACEHOLDER：允许给「思考来自
 	// 非 Anthropic 上游、没有 Anthropic 签名」的思考块补一个占位签名，让 Anthropic 客户端
 	// 愿意显示这段思考（语义见 convert/thinking_placeholder.go）。默认开。
@@ -362,12 +340,6 @@ func LoadLookup(lookup LookupEnvFunc) (Config, error) {
 	// 而那本质上是过滤而非偏好，应当先想清楚要求而不是把数调大。
 	sameProtocolWeightK, err := parseIntRange(
 		lookupValue(lookup, "CCH_SAME_PROTOCOL_WEIGHT_K"), "CCH_SAME_PROTOCOL_WEIGHT_K", 2, 1, 100)
-	if err != nil {
-		return Config{}, err
-	}
-
-	// 上游 Responses 传输偏好：非法配置启动即失败，避免坏值被当成启用 WS。
-	responsesTransports, err := parseResponsesTransports(lookupValue(lookup, "CCH_RESPONSES_TRANSPORTS"))
 	if err != nil {
 		return Config{}, err
 	}
@@ -475,7 +447,6 @@ func LoadLookup(lookup LookupEnvFunc) (Config, error) {
 		MaxStreams:              maxStreams,
 
 		SameProtocolWeightK: sameProtocolWeightK,
-		ResponsesTransports: responsesTransports,
 
 		PlaceholderThinkingSignature: placeholderThinkingSignature,
 		Patrol: PatrolConfig{
@@ -657,48 +628,6 @@ func parseInt64Range(raw, name string, fallback, minimum, maximum int64) (int64,
 		return 0, fmt.Errorf("%s 必须在 %d 到 %d 之间，收到 %d", name, minimum, maximum, value)
 	}
 	return value, nil
-}
-
-// parseResponsesTransports 解析 <供应商ID>=<http|ws-prefer|ws-delta|auto>[, ...] 形式的策略表。
-//
-// 空串返回 nil（完全保持现状）；格式错误、未知策略、非正 ID 与重复 ID 一律报错——
-// 配置写坏时宁可启动失败，也不能把它当成「允许尝试 WS」。
-func parseResponsesTransports(raw string) (map[int64]ResponsesTransport, error) {
-	text := strings.TrimSpace(raw)
-	if text == "" {
-		return nil, nil
-	}
-	parsed := make(map[int64]ResponsesTransport)
-	allowed := []ResponsesTransport{
-		ResponsesTransportHTTP, ResponsesTransportWSPrefer, ResponsesTransportWSDelta, ResponsesTransportAuto,
-	}
-	for _, item := range strings.Split(text, ",") {
-		entry := strings.TrimSpace(item)
-		if entry == "" {
-			return nil, fmt.Errorf("CCH_RESPONSES_TRANSPORTS 含空条目: %q", text)
-		}
-		idText, policyText, ok := strings.Cut(entry, "=")
-		if !ok {
-			return nil, fmt.Errorf("CCH_RESPONSES_TRANSPORTS 条目需为 <供应商ID>=<策略>，收到 %q", entry)
-		}
-		id, err := strconv.ParseInt(strings.TrimSpace(idText), 10, 64)
-		if err != nil || id <= 0 {
-			return nil, fmt.Errorf("CCH_RESPONSES_TRANSPORTS 的供应商 ID 必须是正整数，收到 %q", idText)
-		}
-		policyText = strings.TrimSpace(policyText)
-		if policyText == "" {
-			return nil, fmt.Errorf("CCH_RESPONSES_TRANSPORTS 的供应商 %d 缺少策略", id)
-		}
-		policy, err := parseEnum(policyText, "CCH_RESPONSES_TRANSPORTS", ResponsesTransport(""), allowed)
-		if err != nil {
-			return nil, err
-		}
-		if _, duplicate := parsed[id]; duplicate {
-			return nil, fmt.Errorf("CCH_RESPONSES_TRANSPORTS 的供应商 %d 重复配置", id)
-		}
-		parsed[id] = policy
-	}
-	return parsed, nil
 }
 
 func parseEnum[T ~string](raw, name string, fallback T, allowed []T) (T, error) {

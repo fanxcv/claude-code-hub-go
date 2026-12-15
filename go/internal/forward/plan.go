@@ -158,10 +158,10 @@ type PlanInput struct {
 	//
 	// 只有竞速会传它：一路请求的多个 attempt 才会同时需要同一份产物。
 	Shared *PlanShared
-	// WSRawResponses 为真表示接线层已声明：本次是 WS 入站轮次，该供应商应按 Responses
-	// 原始协议发送（显式 ws-prefer 的 openai-compatible）。仅当客户端为 Responses 协议、
-	// 开启协议转换准入且供应商类型为 openai-compatible 时生效：跳过 Responses→Chat 转换，
-	// 握手失败回落 HTTP 时仍使用同一份 Responses SSE 计划。
+	// WSRawResponses 为真表示本次计划仅用于 WS 握手：在客户端为 Responses 协议、
+	// 开启协议转换准入且供应商类型为 openai-compatible 时跳过 Responses→Chat 转换，
+	// 输出 Responses 原始协议计划。生产路径不在正常 BuildPlan 传入它，而是由 wsAttempt
+	// 在具备 WS 资格时按原正常计划的入参临时派生，原计划保持不变用于 HTTP 回落。
 	WSRawResponses bool
 }
 
@@ -221,6 +221,9 @@ type Plan struct {
 	// parts 是正文的**分段**形态（模型名改写的产物）：与 Body 互斥，各段引用入参切片。
 	// 出站时由 Request 交给拨号层；确实需要连续字节的读取方走 MaterializedBody。
 	parts *bodyParts
+
+	// planInput 是构造本计划的入参，供 wsAttempt 在不改动原计划的前提下按需派生临时 WS 计划。
+	planInput *PlanInput
 
 	// Protocol 是本次正文实际所属的协议线（转换生效时为目标线，否则为客户端线）。
 	Protocol convert.WireProtocol
@@ -350,6 +353,7 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 		Method:       strings.ToUpper(in.Client.Method),
 		Protocol:     targetProtocol,
 		Headers:      http.Header{},
+		planInput:    &in,
 		ClientStream: ClientStreamRequestedFor(in.Client.Path, in.Client.Query, in.Client.Body),
 		// 并发名额缝的唯一输入：见 Provider.LimitConcurrentSessions 与 Deps.ProviderInFlight。
 		LimitConcurrentSessions: provider.LimitConcurrentSessions,
@@ -358,8 +362,8 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 		plan.RequestTimeout = time.Duration(provider.RequestTimeoutNonStreamingMS) * time.Millisecond
 	}
 
-	// 1) 转换计划：multipart 图片请求、未开启转换的供应商与 ws-prefer 的 WS 原始 Responses
-	// 轮次一律原生直通（对齐 Node 的拒绝语义）。
+	// 1) 转换计划：multipart 图片请求、未开启转换的供应商与仅用于 WS 握手的原始 Responses
+	// 计划一律原生直通（对齐 Node 的拒绝语义）。
 	if in.ConversionEnabled && !in.Client.MultipartBody && !rawResponses {
 		plan.Conversion = convert.PlanConversion(in.Client.Format, provider.Type, true)
 	}

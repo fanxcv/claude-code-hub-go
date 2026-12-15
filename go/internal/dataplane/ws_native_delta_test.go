@@ -14,7 +14,6 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/fanxcv/claude-code-hub-go/go/internal/config"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/pctx"
@@ -216,62 +215,13 @@ func wsNativeDeltaDPCompleted(t *testing.T, events []string) (string, []json.Raw
 	return "", nil
 }
 
-func TestWSNativeDeltaPolicyEligibilityAndCapability(t *testing.T) {
-	policies := map[int64]config.ResponsesTransport{
-		301: config.ResponsesTransportWSDelta,
-		302: config.ResponsesTransportWSPrefer,
-		303: config.ResponsesTransportHTTP,
-		304: config.ResponsesTransportAuto,
-	}
-	delta := wsNativeDeltaFor(policies)
-	deltaCases := []struct {
-		name     string
-		provider forward.Provider
-		want     bool
-	}{
-		{"ws-delta codex", forward.Provider{ID: 301, Type: convert.ProviderCodex}, true},
-		{"ws-delta openai-compatible", forward.Provider{ID: 301, Type: convert.ProviderOpenAICompatible}, true},
-		{"ws-delta claude 不支持 Responses", forward.Provider{ID: 301, Type: convert.ProviderClaude}, false},
-		{"ws-prefer 不开启增量", forward.Provider{ID: 302, Type: convert.ProviderCodex}, false},
-		{"http 不开启增量", forward.Provider{ID: 303, Type: convert.ProviderCodex}, false},
-		{"auto 不开启增量", forward.Provider{ID: 304, Type: convert.ProviderCodex}, false},
-		{"未声明不开启增量", forward.Provider{ID: 999, Type: convert.ProviderCodex}, false},
-	}
-	for _, tc := range deltaCases {
-		t.Run("delta/"+tc.name, func(t *testing.T) {
-			if got := delta(tc.provider); got != tc.want {
-				t.Fatalf("wsNativeDeltaFor 应为 %v，收到 %v", tc.want, got)
-			}
-		})
-	}
-
-	raw := wsResponsesRawFor(policies)
-	rawCases := []struct {
-		name     string
-		provider forward.Provider
-		want     bool
-	}{
-		{"ws-delta openai-compatible", forward.Provider{ID: 301, Type: convert.ProviderOpenAICompatible}, true},
-		{"ws-delta codex 本来就原生", forward.Provider{ID: 301, Type: convert.ProviderCodex}, false},
-		{"ws-prefer openai-compatible", forward.Provider{ID: 302, Type: convert.ProviderOpenAICompatible}, true},
-		{"http openai-compatible", forward.Provider{ID: 303, Type: convert.ProviderOpenAICompatible}, false},
-		{"auto openai-compatible", forward.Provider{ID: 304, Type: convert.ProviderOpenAICompatible}, false},
-		{"未声明 openai-compatible", forward.Provider{ID: 999, Type: convert.ProviderOpenAICompatible}, false},
-	}
-	for _, tc := range rawCases {
-		t.Run("raw/"+tc.name, func(t *testing.T) {
-			if got := raw(tc.provider); got != tc.want {
-				t.Fatalf("wsResponsesRawFor 应为 %v，收到 %v", tc.want, got)
-			}
-		})
-	}
-
+func TestWSNativeDeltaAutomaticEligibility(t *testing.T) {
 	on := hedgeTestSettings{settings: store.SystemSettings{EnableOpenAIResponsesWebsocket: true}}
 	off := hedgeTestSettings{settings: store.SystemSettings{EnableOpenAIResponsesWebsocket: false}}
 	wsPC := responsesTransportTestContext(t, "websocket")
 	httpPC := responsesTransportTestContext(t, "http")
-	onJudge := wsEligibility(on, policies)
-	offJudge := wsEligibility(off, policies)
+	onJudge := wsEligibility(on)
+	offJudge := wsEligibility(off)
 	eligibilityCases := []struct {
 		name     string
 		judge    wsEligibleFunc
@@ -279,17 +229,15 @@ func TestWSNativeDeltaPolicyEligibilityAndCapability(t *testing.T) {
 		provider forward.Provider
 		want     bool
 	}{
-		{"ws-delta codex 走 WS", onJudge, wsPC, forward.Provider{ID: 301, Type: convert.ProviderCodex}, true},
-		{"ws-delta openai-compatible 走 WS", onJudge, wsPC, forward.Provider{ID: 301, Type: convert.ProviderOpenAICompatible}, true},
-		{"ws-delta claude 不走 WS", onJudge, wsPC, forward.Provider{ID: 301, Type: convert.ProviderClaude}, false},
-		{"ws-delta 普通 HTTP 客户端不走 WS", onJudge, httpPC, forward.Provider{ID: 301, Type: convert.ProviderOpenAICompatible}, false},
-		{"开关关闭否决 ws-delta", offJudge, wsPC, forward.Provider{ID: 301, Type: convert.ProviderOpenAICompatible}, false},
-		{"ws-prefer 资格不受影响", onJudge, wsPC, forward.Provider{ID: 302, Type: convert.ProviderOpenAICompatible}, true},
-		{"http 禁止走 WS", onJudge, wsPC, forward.Provider{ID: 303, Type: convert.ProviderCodex}, false},
-		{"auto 兼容渠道保持不启用", onJudge, wsPC, forward.Provider{ID: 304, Type: convert.ProviderOpenAICompatible}, false},
+		{"codex 自动走 WS", onJudge, wsPC, forward.Provider{ID: 301, Type: convert.ProviderCodex}, true},
+		{"openai-compatible 自动走 WS", onJudge, wsPC, forward.Provider{ID: 301, Type: convert.ProviderOpenAICompatible}, true},
+		{"claude 不支持 Responses", onJudge, wsPC, forward.Provider{ID: 301, Type: convert.ProviderClaude}, false},
+		{"普通 HTTP 客户端不走 WS", onJudge, httpPC, forward.Provider{ID: 301, Type: convert.ProviderOpenAICompatible}, false},
+		{"开关关闭否决 codex", offJudge, wsPC, forward.Provider{ID: 301, Type: convert.ProviderCodex}, false},
+		{"开关关闭否决 openai-compatible", offJudge, wsPC, forward.Provider{ID: 301, Type: convert.ProviderOpenAICompatible}, false},
 	}
 	for _, tc := range eligibilityCases {
-		t.Run("eligibility/"+tc.name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.judge(context.Background(), tc.pc, tc.provider); got != tc.want {
 				t.Fatalf("wsEligibility 应为 %v，收到 %v", tc.want, got)
 			}
@@ -301,12 +249,9 @@ func TestWSNativeDeltaDataplaneConnectionReuse(t *testing.T) {
 	upstream := newWSNativeDeltaDPUpstream(t, func(connID, seq int, _ map[string]any) []string {
 		return wsNativeDeltaDPEvents(fmt.Sprintf("resp_%d_%d", connID, seq), fmt.Sprintf("reply-%d", seq))
 	})
-	handler, _, _, candidate := newWSE2EAssembly(t, &wsE2EUpstream{server: upstream.server}, wsE2EAssembly{
+	handler, _, _, _ := newWSE2EAssembly(t, &wsE2EUpstream{server: upstream.server}, wsE2EAssembly{
 		providerType:     "codex",
 		websocketEnabled: true,
-	})
-	applyResponsesTransportPolicy(handler, candidate, map[int64]config.ResponsesTransport{
-		159: config.ResponsesTransportWSDelta,
 	})
 	edge := wsReuseStartEdge(t, handler)
 	conn, ctx := wsReuseDialEdge(t, edge.URL)
@@ -380,12 +325,9 @@ func TestWSNativeDeltaDataplaneMissRecovery(t *testing.T) {
 		}
 		return wsNativeDeltaDPEvents(fmt.Sprintf("resp_%d_%d", connID, seq), fmt.Sprintf("reply-%d", seq))
 	})
-	handler, _, _, candidate := newWSE2EAssembly(t, &wsE2EUpstream{server: upstream.server}, wsE2EAssembly{
+	handler, _, _, _ := newWSE2EAssembly(t, &wsE2EUpstream{server: upstream.server}, wsE2EAssembly{
 		providerType:     "codex",
 		websocketEnabled: true,
-	})
-	applyResponsesTransportPolicy(handler, candidate, map[int64]config.ResponsesTransport{
-		159: config.ResponsesTransportWSDelta,
 	})
 	edge := wsReuseStartEdge(t, handler)
 	conn, ctx := wsReuseDialEdge(t, edge.URL)
