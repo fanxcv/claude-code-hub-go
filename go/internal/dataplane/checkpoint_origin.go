@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -574,7 +575,129 @@ func (h *Handler) rejectCheckpointConstraint(
 		"conflict": constraint.kind == checkpointConstraintConflict || constraint.kind == checkpointConstraintModelMismatch,
 	})
 	h.settleFailure(ctx, state, http.StatusBadRequest, message)
-	h.writeGuardResponse(writer, state, guard.BuildError(http.StatusBadRequest, message, ""))
+	h.writeGuardResponse(writer, state, guard.BuildErrorWithDetails(
+		http.StatusBadRequest, message, "", checkpointRejectionDetails(constraint), "",
+	))
+}
+
+// 受限诊断的稳定标识：reason 说明「为什么只能这样」，recovery 说明「客户端还能做什么」。
+//
+// 客户端此前只看到一句笼统的 gate_error 或一段人话，分不清「上游一时抽风，稍后重试」
+// 与「原签发渠道或模型已不可用，得恢复配置或用完整历史重建上下文」。
+const (
+	checkpointReasonIssuerPinnedGateError = "issuer_pinned_gate_error"
+	checkpointReasonIssuerUnavailable     = "issuer_unavailable"
+	checkpointReasonIssuerConflict        = "issuer_conflict"
+	checkpointReasonModelMismatch         = "model_mismatch"
+
+	checkpointRecoveryRetryLater    = "retry_later"
+	checkpointRecoveryRestoreIssuer = "restore_origin_or_rebuild_context"
+
+	// 只有这两个上游 code 允许出现在受限诊断里：server_error 是上游自述的临时故障，
+	// model_not_found 可证「签发方已不认识该模型」。其余取值一律省略。
+	checkpointCodeServerError   = "server_error"
+	checkpointCodeModelNotFound = "model_not_found"
+)
+
+// checkpointRejectionDetails 给三种检查点拒绝补机器可读引导。
+//
+// 只多给稳定标识，与那句人话同义（恢复原签发方，或移除 checkpoint 后重开会话）：不写渠道
+// id、URL、凭据与密文，拒绝体的既有文案与 400 状态码逐字不变。
+func checkpointRejectionDetails(constraint checkpointConstraint) map[string]any {
+	reason := checkpointReasonIssuerUnavailable
+	switch constraint.kind {
+	case checkpointConstraintConflict:
+		reason = checkpointReasonIssuerConflict
+	case checkpointConstraintModelMismatch:
+		reason = checkpointReasonModelMismatch
+	}
+	return map[string]any{"checkpoint": map[string]any{
+		"reason":   reason,
+		"recovery": checkpointRecoveryRestoreIssuer,
+	}}
+}
+
+// checkpointGateErrorDetails 给「签发方锁定的续写在提交前收到 gate_error」补受限定位信息。
+//
+// 为什么需要：这类请求的候选被检查点钉在唯一签发方（见 checkpointConstraintOrigin），失败后
+// 不能换渠道重试，而客户端只看到一句笼统的 gate_error。这里只补机器可读事实
+// （error.details.checkpoint）：受限原因、真实提交次数、可证的上游 code 与恢复方向。
+// 文案、状态码、code/type、session 注入与脱敏开关一概不动；其余任何路径都进不了本函数。
+func checkpointGateErrorDetails(
+	constraint checkpointConstraint,
+	result *forward.StreamResult,
+	failure *forward.Failure,
+) map[string]any {
+	if constraint.kind != checkpointConstraintOrigin || failure == nil {
+		return nil
+	}
+	if result != nil && result.Stream != nil {
+		// 已提交的流走水泵，客户端已见过内容：那不是「提交前失败」，也不给恢复指引。
+		return nil
+	}
+	var precommit *gate.PrecommitError
+	if !errors.As(failure.Err, &precommit) || precommit.Reason != gate.FailGateError {
+		return nil
+	}
+	code := checkpointProvenUpstreamCode(failure)
+	facts := map[string]any{
+		"reason":   checkpointReasonIssuerPinnedGateError,
+		"attempts": checkpointRealAttempts(result),
+		"recovery": checkpointRecoveryRestoreIssuer,
+	}
+	if code == checkpointCodeServerError {
+		facts["recovery"] = checkpointRecoveryRetryLater
+	}
+	if code != "" {
+		facts["upstream_code"] = code
+	}
+	return map[string]any{"checkpoint": facts}
+}
+
+// checkpointProvenUpstreamCode 取可证的上游错误码：只认两个白名单取值，其余省略。
+//
+// server_error 直接用 forward 已算好的结构化判定（response.failed + 白名单 code），不重复解码；
+// model_not_found 只能按固定路径从上游错误帧里解出来（帧体已在 forward 里截断留存），解不出
+// 就省略——不从自由文案里猜。
+func checkpointProvenUpstreamCode(failure *forward.Failure) string {
+	if failure == nil {
+		return ""
+	}
+	if failure.TransientUpstreamError {
+		return checkpointCodeServerError
+	}
+	if failure.Body == "" {
+		return ""
+	}
+	var frame map[string]any
+	if json.Unmarshal([]byte(failure.Body), &frame) != nil {
+		return ""
+	}
+	for _, path := range [...]string{"response.error.code", "error.code"} {
+		if code, ok := gate.ResolvePath(frame, path).(string); ok && code == checkpointCodeModelNotFound {
+			return code
+		}
+	}
+	return ""
+}
+
+// checkpointRealAttempts 数真实发出去的尝试次数。
+//
+// 竞速启动与 WS 切换在尝试留痕里是信息性条目（没有计划、没有状态码），它们不是一次发送：
+// 算进「已发起尝试数」等于告诉客户端「我们重试过了」，而事实是没有。
+func checkpointRealAttempts(result *forward.StreamResult) int {
+	if result == nil {
+		return 0
+	}
+	attempts := 0
+	for _, outcome := range result.Attempts {
+		switch outcome.Reason {
+		case forward.ReasonHedgeLaunched, forward.ReasonResponsesWSAttempted, forward.ReasonResponsesWSFallback:
+			continue
+		}
+		attempts++
+	}
+	return attempts
 }
 
 // checkpointStreamOrigin 保存一条在途流的检查点归属：终态交付前先以在途约束供下一请求

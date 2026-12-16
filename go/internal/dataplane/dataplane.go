@@ -880,7 +880,11 @@ func (h *Handler) forward(
 			h.writeGuardResponse(writer, state, retryResponse)
 			return
 		}
-		h.writeGuardResponse(writer, state, guard.BuildError(status, message, ""))
+		response := guard.BuildError(status, message, "")
+		if details := checkpointGateErrorDetails(constraint, result, failure); details != nil {
+			response = guard.BuildErrorWithDetails(status, message, "", details, "")
+		}
+		h.writeGuardResponse(writer, state, response)
 		return
 	}
 	h.recordUpstream(state, planViewOf(&result.Result), result.Headers)
