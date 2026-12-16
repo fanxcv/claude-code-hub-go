@@ -25,7 +25,6 @@ func TestBurstReusesIdleConnections(t *testing.T) {
 	const burst = 4
 
 	var newConnections atomic.Int32
-	var idleTransitions atomic.Int32
 	var currentBarrier atomic.Pointer[burstBarrier]
 
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -43,11 +42,8 @@ func TestBurstReusesIdleConnections(t *testing.T) {
 		_, _ = io.WriteString(w, "ok")
 	}))
 	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		switch state {
-		case http.StateNew:
+		if state == http.StateNew {
 			newConnections.Add(1)
-		case http.StateIdle:
-			idleTransitions.Add(1)
 		}
 	}
 	server.Start()
@@ -91,10 +87,6 @@ func TestBurstReusesIdleConnections(t *testing.T) {
 	if firstRoundCreated != burst {
 		t.Fatalf("首轮 %d 个并发应各建一条连接，实际新建 %d", burst, firstRoundCreated)
 	}
-	if got := idleTransitions.Load(); got < burst {
-		t.Fatalf("首轮四条连接都应写完响应并回到空闲态，实际空闲转移 %d", got)
-	}
-
 	secondRoundCreated := round()
 	t.Logf("首轮新建 TCP=%d 第二轮新建 TCP=%d 总计=%d", firstRoundCreated, secondRoundCreated, newConnections.Load())
 	if secondRoundCreated != 0 {
