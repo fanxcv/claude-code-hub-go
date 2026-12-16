@@ -35,11 +35,11 @@ const (
 	quotaDefaultMessageHint = "请稍后重试"
 )
 
-type quotaRejectReason string
+type quotaRejectCode string
 
 const (
-	quotaRejectFull     quotaRejectReason = "quota_full"
-	quotaRejectNearBusy quotaRejectReason = "quota_near_busy"
+	quotaRejectFull     quotaRejectCode = "quota_full"
+	quotaRejectNearBusy quotaRejectCode = "quota_near_busy"
 )
 
 type quotaScopeKey struct {
@@ -134,7 +134,7 @@ func (s *quotaState) admit(
 	key quotaScopeKey,
 	now time.Time,
 	clock func() time.Time,
-) (*quotaTicket, quotaRejectReason, time.Time, bool) {
+) (*quotaTicket, quotaRejectCode, time.Time, bool) {
 	if clock == nil {
 		clock = time.Now
 	}
@@ -442,7 +442,7 @@ func parseQuotaEventWindows(data []byte, now time.Time) []quotaWindow {
 	return windows
 }
 
-func quotaRejectionMessage(reason quotaRejectReason, resetsAt time.Time, resetKnown bool) string {
+func quotaRejectionMessage(reason quotaRejectCode, resetsAt time.Time, resetKnown bool) string {
 	switch reason {
 	case quotaRejectFull:
 		if resetKnown && !resetsAt.IsZero() {
@@ -461,7 +461,7 @@ func newQuotaRejectionFailure(
 	provider Provider,
 	endpoint Endpoint,
 	attempt int,
-	reason quotaRejectReason,
+	reason quotaRejectCode,
 	resetsAt time.Time,
 	resetKnown bool,
 ) *Failure {
@@ -484,7 +484,7 @@ func newQuotaRejectionFailure(
 	}
 }
 
-func (d Deps) admitQuota(plan *Plan, provider Provider, endpoint Endpoint, attempt int) (*quotaTicket, quotaRejectReason, *Failure) {
+func (d Deps) admitQuota(plan *Plan, provider Provider, endpoint Endpoint, attempt int) (*quotaTicket, quotaRejectCode, *Failure) {
 	if !quotaEligible(provider) {
 		return nil, "", nil
 	}

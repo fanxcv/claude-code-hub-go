@@ -513,7 +513,7 @@ func backfillToolRecallChat(body []byte, scope string) ([]byte, bool, string) {
 		return body, false, anomaly
 	}
 	var edits []toolRecallEdit
-	reason := ""
+	skipCode := ""
 	for _, candidate := range candidates {
 		var missing [2]bool
 		uncertain := false
@@ -531,8 +531,8 @@ func backfillToolRecallChat(body []byte, scope string) ([]byte, bool, string) {
 			need = true
 		}
 		if uncertain {
-			reason = "field_type"
-			toolRecallDefault.note(reason)
+			skipCode = "field_type"
+			toolRecallDefault.note(skipCode)
 			continue
 		}
 		if !need {
@@ -543,8 +543,8 @@ func backfillToolRecallChat(body []byte, scope string) ([]byte, bool, string) {
 			continue
 		}
 		if !toolRecallEntryMatches(entry, candidate.calls) {
-			reason = "call_mismatch"
-			toolRecallDefault.note(reason)
+			skipCode = "call_mismatch"
+			toolRecallDefault.note(skipCode)
 			continue
 		}
 		var add []toolRecallField
@@ -564,11 +564,11 @@ func backfillToolRecallChat(body []byte, scope string) ([]byte, bool, string) {
 		edits = append(edits, toolRecallEdit{index: candidate.index, fields: add, replace: replace})
 	}
 	if len(edits) == 0 {
-		return body, false, reason
+		return body, false, skipCode
 	}
 	updated, ok := insertToolRecallFields(body, edits)
 	if !ok {
-		return body, false, reason
+		return body, false, skipCode
 	}
 	return updated, true, ""
 }

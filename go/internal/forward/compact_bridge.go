@@ -1163,22 +1163,22 @@ func (d Deps) completeCompactBridgeResponse(
 			compactBridgeReasonMessage("missing item"))
 	}
 	var reply []byte
-	var reason string
+	var parseCode string
 	if trimmed[0] == '{' {
-		reply, reason = parseCompactBridgeJSON(trimmed, kept)
+		reply, parseCode = parseCompactBridgeJSON(trimmed, kept)
 	} else {
 		collector := newCompactBridgeSSECollector()
 		if err := collector.push(trimmed); err != nil {
-			reason = "invalid"
+			parseCode = "invalid"
 		} else if err := collector.finish(); err != nil {
-			reason = "invalid"
+			parseCode = "invalid"
 		} else {
-			reply, reason = collector.reply(kept)
+			reply, parseCode = collector.reply(kept)
 		}
 	}
-	if reason != "" {
+	if parseCode != "" {
 		return nil, d.compactBridgeFailure(plan, outcome, CategoryProviderError, http.StatusBadGateway,
-			compactBridgeReasonMessage(reason))
+			compactBridgeReasonMessage(parseCode))
 	}
 	header := response.Header.Clone()
 	if header == nil {

@@ -965,7 +965,7 @@ func (r *hedgeRace) skipUnsupportedEffort(attempt *hedgeAttempt, effort string, 
 
 // skipQuota 处理上游额度受限导致的候选跳过：不拨号、不留失败留痕、不计健康度，
 // 把候选记入排除集并推进到下一个候选；池子耗尽时交回可重试归因与安全重置提示。
-func (r *hedgeRace) skipQuota(attempt *hedgeAttempt, rejection *Failure, reason quotaRejectReason) {
+func (r *hedgeRace) skipQuota(attempt *hedgeAttempt, rejection *Failure, reason quotaRejectCode) {
 	r.mu.Lock()
 	if r.winnerCommitted {
 		attempt.outcomeRecorded = true
