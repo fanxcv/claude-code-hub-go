@@ -309,6 +309,11 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 	if options.RouteOptions.SlowRate == nil {
 		options.RouteOptions.SlowRate = route.NewSlowRateReader(route.SlowRateOptions{Redis: options.Redis, Logger: logger})
 	}
+	// 模型不可用提示表：守卫链选路器与故障转移选路器必须共用同一实例，
+	// 否则一次缺模型只影响其中一条路径。
+	if options.RouteOptions.ModelUnavailable == nil {
+		options.RouteOptions.ModelUnavailable = route.NewModelUnavailableHints(options.Now)
+	}
 	routeOptions := options.RouteOptions
 	routeOptions.Health = healthReader
 
@@ -538,15 +543,16 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 	gates, providerCostUnwired := buildGates(options)
 
 	selector := route.NewSelector(route.Options{
-		Source:       route.NewStoreSource(options.Pools),
-		Health:       healthReader,
-		SlowRate:     options.RouteOptions.SlowRate,
-		Affinity:     options.RouteOptions.Affinity,
-		Gates:        gates,
-		Rand:         options.RouteOptions.Rand,
-		Now:          options.Now,
-		Logger:       logger,
-		EndpointGate: options.RouteOptions.EndpointGate,
+		Source:           route.NewStoreSource(options.Pools),
+		Health:           healthReader,
+		SlowRate:         options.RouteOptions.SlowRate,
+		ModelUnavailable: options.RouteOptions.ModelUnavailable,
+		Affinity:         options.RouteOptions.Affinity,
+		Gates:            gates,
+		Rand:             options.RouteOptions.Rand,
+		Now:              options.Now,
+		Logger:           logger,
+		EndpointGate:     options.RouteOptions.EndpointGate,
 		// 亲和开关逐请求读：总闸与模式都能在运行时由管理面改（设计稿 §7 把模式开关
 		// 明定为配置回滚手段）。调用方显式注入的读取面优先（测试用）。
 		AffinityIgnoreClientSessionID: options.RouteOptions.AffinityIgnoreClientSessionID,
@@ -588,6 +594,8 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 		Base:       deps,
 		Adapters:   adapters,
 		Candidates: newCandidateSource(options.Pools, selector, healthReader, logger),
+		// 与选路器共用同一份模型不可用提示表：转发回调写入、选路读取。
+		ModelUnavailable: options.RouteOptions.ModelUnavailable,
 		// 聚合式模型列表（`/v1/models` 一族）需读全量供应商/分组/系统时区，只存在于存储层；
 		// 不装配时这五条不注册并回退 Node（见 Options.ModelCatalog 的注释）。
 		ModelCatalog: StoreModelCatalog{Pools: options.Pools},

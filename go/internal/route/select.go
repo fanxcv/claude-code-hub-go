@@ -40,6 +40,9 @@ type Options struct {
 	// 它与 `SlowRateMonitorEnabled` 是**两层**门：本字段是进程级装配（整个机制开不开），
 	// 渠道级开关是逐渠道的（哪几家参与）。未装配时连读表函数都不进，故默认部署零开销。
 	SlowRate *SlowRateReader
+	// ModelUnavailable 是「上游结构化报 model_not_found」的短时提示表；
+	// nil 表示未装配（不记录也不读取）。
+	ModelUnavailable *ModelUnavailableHints
 	// Affinity 为 nil 时不启用前缀亲和。
 	Affinity *AffinityStore
 	// AffinityIgnoreClientSessionID 是**模式开关**（对应系统设置 affinityIgnoreClientSessionId）：
@@ -336,6 +339,8 @@ func (s *Selector) resolve(ctx context.Context, req Request, withAffinity bool) 
 		providerFilter: req.ProviderFilter,
 	})
 	dc := filtered.context
+	healthy, modelUnavailable := s.softenModelUnavailable(req, &dc, filtered.healthy)
+	filtered.healthy = healthy
 
 	// 探针租约：被隔离的组合只在「有替代候选」时让开；完全没人探它就会永远停在隔离里
 	// （干净样本只能由真的打到它的请求产出）。命中租约的本次请求被**定向**到该渠道。
@@ -392,7 +397,7 @@ func (s *Selector) resolve(ctx context.Context, req Request, withAffinity bool) 
 			bound, nomination := s.nominateBySessionBinding(ctx, req, excluded)
 			// 隔离必须能拦住**会话绑定**（否则被粘住的会话会一次次绕过隔离撞回同一家）。
 			// 拦下后不直接返回：走后续层级，仍记录本次跳过的原因。
-			if nomination == sessionBindingNominated && !underSlowQuarantine(bound.ID) {
+			if nomination == sessionBindingNominated && !underSlowQuarantine(bound.ID) && !modelUnavailable[bound.ID] {
 				selectedPriority := resolveEffectivePriority(bound, req.Group, penalties)
 				survivors := affinitySurvivors(filtered.healthy, bound.ID, req.Group, penalties)
 				dc.SurvivingCandidates = survivors
@@ -440,6 +445,12 @@ func (s *Selector) resolve(ctx context.Context, req Request, withAffinity bool) 
 		// 设计稿 §2 正是把该情形定义为前缀兜底，§9 验收项 2 要求其记 prefix_affinity。
 		if req.SessionID == "" || req.SessionIdentity != SessionIdentityClient || switches.ForcePrefix {
 			nominate, lookup, writeback, affinityIdentity, nominated = s.nominateByAffinity(ctx, req, dc.FilteredProviders, excluded)
+		}
+		if nominated && modelUnavailable[nominate.Provider.ID] {
+			nominated = false
+			if writeback != nil {
+				writeback.Bypass = AffinityBypassTransient
+			}
 		}
 	}
 	if nominated && !underSlowQuarantine(nominate.Provider.ID) {

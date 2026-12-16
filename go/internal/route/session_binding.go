@@ -167,7 +167,7 @@ func transientRejection(reason Reason) bool {
 	switch reason {
 	case ReasonCircuitOpen, ReasonSlowRateCooldown, ReasonSlowRateQuarantine,
 		ReasonProviderErrorCooldown, ReasonUpstreamStreamCutCooldown,
-		ReasonNoAlternativeFailOpen,
+		ReasonNoAlternativeFailOpen, ReasonUpstreamModelUnavailable,
 		ReasonScheduleInactive, ReasonRateLimited, ReasonExcluded:
 		return true
 	default:

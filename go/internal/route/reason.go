@@ -82,6 +82,13 @@ const (
 	// 为何是**新词**而不是改写既有词：`provider_chain` 里的词被 `usage_ledger` 触发器、
 	// 状态页分类器与前端渲染按**精确词**消费，改既有词等于改它们的语义。
 	ReasonNoAlternativeFailOpen Reason = "no_alternative_fail_open"
+	// ReasonUpstreamModelUnavailable 表示上游刚用结构化错误码（model_not_found）声明本
+	// 调用 key 在该渠道不认识这个模型：有替代候选时软让开，直到短 TTL 到期自愈。
+	//
+	// 为何是**新词**而非复用 model_not_allowed：后者是用户侧的模型配置不匹配（需改配置）；
+	// 本条是上游一次明确的、带 TTL 的临时结论，合并会把「渠道暂不认识这个模型」误报成
+	// 「用户的模型配置错了」。
+	ReasonUpstreamModelUnavailable Reason = "upstream_model_unavailable"
 )
 
 // Filtered 是一个被过滤的候选及其理由，对应 Node 的 decisionContext.filteredProviders[]。

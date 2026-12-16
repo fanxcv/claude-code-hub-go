@@ -243,6 +243,9 @@ type Options struct {
 	PostCommitSlow PostCommitSlowSink
 	// Forward 是转发主干依赖（Dial 必填）。
 	Forward forward.Deps
+	// ModelUnavailable 是「上游结构化报 model_not_found」的短时软规避提示表；
+	// nil 表示未装配（不记录也不读取）。
+	ModelUnavailable *route.ModelUnavailableHints
 	// Stream 是流式路径的基础配置（Format / ForceGate / Settle 由本包按请求填）。
 	Stream forward.StreamOptions
 	// BodyOptions 是入站正文的解压与限额参数；零值时用 ingress 默认（不做在途准入）。
@@ -722,6 +725,10 @@ func (h *Handler) forward(
 	}
 
 	fwd := h.options.Forward
+	if h.options.ModelUnavailable != nil {
+		// 保留原有熔断记账，只在同一次失败上补记模型不可用提示。
+		fwd.RecordFailure = wrapRecordFailure(facts, h.options.ModelUnavailable, fwd.RecordFailure)
+	}
 	// 整流器开关：六个 enable_*_rectifier，回落到 Node 默认（全开）的语义见 rectifySwitches。
 	fwd.RectifySwitches = func(ctx context.Context) rectify.Switches {
 		return rectifySwitches(ctx, h.options.Base.Settings, h.logger)

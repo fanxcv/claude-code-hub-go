@@ -132,6 +132,7 @@ func TestTransientRejectionClassifiesTemporaryReasons(t *testing.T) {
 	transient := []Reason{
 		ReasonCircuitOpen,
 		ReasonSlowRateCooldown,
+		ReasonUpstreamModelUnavailable,
 		ReasonScheduleInactive,
 		ReasonRateLimited,
 		ReasonExcluded,
