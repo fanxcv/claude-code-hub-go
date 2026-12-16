@@ -10,10 +10,18 @@ import "bytes"
 // HTTP 分块而漂移」的必要条件。
 type sseSplitter struct {
 	buf []byte
+	// consumed 是已切出为完整事件的字节数（buf[:consumed] 已交给调用方）。返回的事件切片
+	// 与 buf 共享底层数组，故搬移尾部推迟到下一次 push 的开头，避免当次切分就覆盖已返回的事件。
+	consumed int
 }
 
 // push 追加一段字节，返回本次新切出的完整事件块（不含分隔符）。
+// 返回的事件切片只在下次 push 之前有效。
 func (s *sseSplitter) push(chunk []byte) [][]byte {
+	if s.consumed > 0 {
+		s.buf = append(s.buf[:0], s.buf[s.consumed:]...)
+		s.consumed = 0
+	}
 	s.buf = append(s.buf, chunk...)
 	var events [][]byte
 	start := 0
@@ -25,20 +33,18 @@ func (s *sseSplitter) push(chunk []byte) [][]byte {
 		events = append(events, s.buf[start:start+offset])
 		start += offset + width
 	}
-	if start > 0 {
-		// 原地搬移剩余字节，避免每次切分都重新分配整个缓冲。
-		s.buf = append(s.buf[:0], s.buf[start:]...)
-	}
+	s.consumed = start
 	return events
 }
 
 // pending 返回尚未成块的尾部。
-func (s *sseSplitter) pending() []byte { return s.buf }
+func (s *sseSplitter) pending() []byte { return s.buf[s.consumed:] }
 
 // takePending 取走尾部并清空缓冲（收尾时把残留当作最后一个事件处理）。
 func (s *sseSplitter) takePending() []byte {
-	pending := s.buf
+	pending := s.buf[s.consumed:]
 	s.buf = nil
+	s.consumed = 0
 	return pending
 }
 
