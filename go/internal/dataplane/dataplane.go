@@ -859,7 +859,7 @@ func (h *Handler) forward(
 	if err != nil {
 		// 全部尝试耗尽：终态已由 forward 的结算缝落库，这里只把最后归因翻成响应。
 		failure := errorFailure(&result.Result, err)
-		status, message := h.failoverStatusFor(requestCtx, failure)
+		status, message, genericCopy := h.failoverPresentation(requestCtx, failure)
 		// 最终失败确因判慢（所有候选都被判慢或判慢后无替代可换）：客户端仍是零字节，
 		// 改回可重试的 503 + 重试头，触发 agent 自行重试。其余失败不进这条。
 		retryResponse, slowRateAbort := slowRateRetryResponse(state, failure)
@@ -880,11 +880,9 @@ func (h *Handler) forward(
 			h.writeGuardResponse(writer, state, retryResponse)
 			return
 		}
-		response := guard.BuildError(status, message, "")
-		if details := checkpointGateErrorDetails(constraint, result, failure); details != nil {
-			response = guard.BuildErrorWithDetails(status, message, "", details, "")
-		}
-		h.writeGuardResponse(writer, state, response)
+		// 签发方锁定的续写在提交前撞上 gate_error：details 与可见说明在此一并给出。
+		h.writeGuardResponse(writer, state,
+			checkpointGateErrorResponse(status, message, genericCopy, constraint, result, failure))
 		return
 	}
 	h.recordUpstream(state, planViewOf(&result.Result), result.Headers)

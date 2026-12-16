@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -175,6 +176,18 @@ func TestCheckpointOriginLockedGateErrorReportsRestrictedDetails(t *testing.T) {
 			}
 			if testCase.passThrough && !strings.Contains(message, "gate_error") {
 				t.Fatalf("透传开启时文案须保留原短语 gate_error，实际 %q", message)
+			}
+			if testCase.passThrough {
+				// 可见文案：gate_error 之后直接接上受限原因与恢复方向（Pi 一类客户端只看 message）。
+				reason := " 当前检查点仅限原签发渠道，已尝试 " +
+					strconv.Itoa(int(testCase.wantAttempts)) + " 次，不能切换其他渠道；"
+				advice := "恢复原渠道，或由持有完整历史的客户端重新压缩。"
+				if testCase.wantRecovery == "retry_later" {
+					advice = "请稍后重试。"
+				}
+				if !strings.HasSuffix(message, reason+advice) {
+					t.Fatalf("可见文案尾部应为受限原因与恢复方向，实际 %q", message)
+				}
 			}
 			if !testCase.passThrough && message != "上游服务暂时不可用，请稍后重试" {
 				t.Fatalf("透传关闭时应回到状态码通用文案，实际 %q", message)

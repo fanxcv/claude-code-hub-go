@@ -226,22 +226,67 @@ func failoverStatus(failure *forward.Failure) (int, string) {
 // 密钥形状的文本，因为这些属于内部信息。改造前 Go 直接回 upstream 抽出的原文，
 // 即缺少这一步脱敏——本条是向 Node 对齐。
 func (h *Handler) failoverStatusFor(ctx context.Context, failure *forward.Failure) (int, string) {
+	status, message, _ := h.failoverPresentation(ctx, failure)
+	return status, message
+}
+
+// failoverPresentation 是 failoverStatusFor 的实现，额外报告文案是不是状态码通用文案。
+//
+// 这一位给「检查点锁定签发方」的可见说明用：只有客户端本来就看得到网关的 gate_error 那句话时
+// 才往上追加中文原因，透传关闭（文案已换成通用档）时逐字不动。让它由本函数交出去，
+// 调用方既不必再查一次设置，也不必解析 message 反推是哪一档。
+func (h *Handler) failoverPresentation(ctx context.Context, failure *forward.Failure) (int, string, bool) {
 	status, message := failoverStatus(failure)
 	if !eligibleForClientMessageDerivation(failure) {
-		return status, message
+		return status, message, false
 	}
 	generic := genericUpstreamErrorMessage(status)
 	if !h.passThroughUpstreamErrorMessage(ctx) {
-		return status, generic
+		return status, generic, true
 	}
 	derived := deriveClientSafeUpstreamErrorMessage(deriveClientSafeUpstreamErrorMessageInput{
 		CandidateMessage: failure.Message,
 		ProviderName:     failure.ProviderName,
 	})
 	if derived == "" {
-		return status, generic
+		return status, generic, true
 	}
-	return status, derived
+	return status, derived, false
+}
+
+// checkpointGateErrorResponse 组装「检查点限定原签发渠道」时最终失败的错误体。
+//
+// details 只算一次（此前先 BuildError 再按需重建带 details 的同体响应）；并在客户端本来就看得到
+// gate_error 那句话时，把受限原因与恢复方向也写进 message——相当一部分客户端（如 Pi）只展示
+// error.message，不读 error.details.checkpoint，只给机器可读事实等于没给。genericCopy 为真时
+// message 是状态码通用文案，逐字保持不动。
+func checkpointGateErrorResponse(
+	status int,
+	message string,
+	genericCopy bool,
+	constraint checkpointConstraint,
+	result *forward.StreamResult,
+	failure *forward.Failure,
+) *guard.Response {
+	details := checkpointGateErrorDetails(constraint, result, failure)
+	if details != nil && !genericCopy {
+		message += checkpointGateErrorNote(details)
+	}
+	return guard.BuildErrorWithDetails(status, message, "", details, "")
+}
+
+// checkpointGateErrorNote 用受限事实里的真实尝试数与恢复方向拼一句可见说明。
+//
+// 只拼固定词与整数尝试数：不含上游自由文本、渠道标识、端点或密文；恢复方向与
+// error.details.checkpoint.recovery 同源，不另行判定。
+func checkpointGateErrorNote(details map[string]any) string {
+	facts, _ := details["checkpoint"].(map[string]any)
+	attempts, _ := facts["attempts"].(int)
+	recovery := "恢复原渠道，或由持有完整历史的客户端重新压缩"
+	if facts["recovery"] == checkpointRecoveryRetryLater {
+		recovery = "请稍后重试"
+	}
+	return " 当前检查点仅限原签发渠道，已尝试 " + strconv.Itoa(attempts) + " 次，不能切换其他渠道；" + recovery + "。"
 }
 
 // eligibleForClientMessageDerivation 判定这条失败是否走「上游错误文案」的两态口径。
