@@ -31,6 +31,17 @@ const (
 	DefaultBodyIdleTimeout = 600 * time.Second
 )
 
+// 出站连接池默认值：h1 与 h2 两套传输共用，避免同一上游在 h2 回落 h1 时换一套池语义。
+const (
+	// defaultMaxIdleConnsPerHost 取 8 而非 Go 默认的 2：并发突发后按 Go 默认只留两条空闲连接，
+	// 突发的其余连接在归还时即被关闭，下一轮突发要重新建连。
+	defaultMaxIdleConnsPerHost = 8
+	// defaultMaxIdleConns 是单套传输跨全部上游的总空闲上限，防止上游很多时池无界膨胀。
+	defaultMaxIdleConns = 100
+	// defaultIdleConnTimeout 让空闲连接不会无限期留在池里（与 Go 默认传输同取 90s）。
+	defaultIdleConnTimeout = 90 * time.Second
+)
+
 // Options 描述一次拨号所需的全部可配置项。零值可用，字段为零时取 Default* 兜底。
 type Options struct {
 	// ConnectTimeout 限制 TCP/TLS 建连阶段。对应 FETCH_CONNECT_TIMEOUT。
@@ -45,7 +56,8 @@ type Options struct {
 	// ProxyURL 非空即代表「需要自定义 dispatcher 的拨号形态」。当前实现不支持，返回
 	// ErrUnsupportedUpstreamTransport。它的存在是为了让不支持的供应商显式失败。
 	ProxyURL string
-	// MaxIdleConnsPerHost 交给 http.Transport 的连接复用上限；为零取 Go 默认。
+	// MaxIdleConnsPerHost 交给 http.Transport 的连接复用上限；为零取 defaultMaxIdleConnsPerHost，
+	// 显式值（含负值＝禁复用）原样下传。
 	MaxIdleConnsPerHost int
 	// DisableKeepAlives 为真时禁用连接复用（仅测试与诊断使用）。
 	DisableKeepAlives bool
@@ -119,17 +131,7 @@ func New(options Options) (*Client, error) {
 	}
 	transport := options.Transport
 	if transport == nil {
-		transport = &http.Transport{
-			Proxy:                 nil, // 显式禁用环境代理：代理只能经 ProxyURL 声明，而它当前不受支持
-			DisableCompression:    true,
-			DisableKeepAlives:     options.DisableKeepAlives,
-			MaxIdleConnsPerHost:   options.MaxIdleConnsPerHost,
-			ForceAttemptHTTP2:     false,
-			DialContext:           (&net.Dialer{Timeout: resolve(options.ConnectTimeout, DefaultConnectTimeout)}).DialContext,
-			TLSHandshakeTimeout:   resolve(options.ConnectTimeout, DefaultConnectTimeout),
-			ResponseHeaderTimeout: resolve(options.HeadersTimeout, DefaultHeadersTimeout),
-			ExpectContinueTimeout: time.Second,
-		}
+		transport = newBaseTransport(options, false)
 	}
 	client := &Client{
 		options:    options,
@@ -366,6 +368,34 @@ func resolve(value, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return value
+}
+
+// newBaseTransport 构造 h1/h2 共用的出站传输：两套传输只在 forceHTTP2 上分叉，超时、
+// 禁用环境代理、禁用自动解压、池上限与空闲超时必须逐项一致，避免同一上游因协议协商
+// 差异落到两套不同的连接复用语义上。
+func newBaseTransport(options Options, forceHTTP2 bool) *http.Transport {
+	return &http.Transport{
+		Proxy:                 nil, // 显式禁用环境代理：代理只能经 ProxyURL 声明，而它当前不受支持
+		DisableCompression:    true,
+		DisableKeepAlives:     options.DisableKeepAlives,
+		MaxIdleConns:          defaultMaxIdleConns,
+		MaxIdleConnsPerHost:   resolveMaxIdleConnsPerHost(options.MaxIdleConnsPerHost),
+		IdleConnTimeout:       defaultIdleConnTimeout,
+		ForceAttemptHTTP2:     forceHTTP2,
+		DialContext:           (&net.Dialer{Timeout: resolve(options.ConnectTimeout, DefaultConnectTimeout)}).DialContext,
+		TLSHandshakeTimeout:   resolve(options.ConnectTimeout, DefaultConnectTimeout),
+		ResponseHeaderTimeout: resolve(options.HeadersTimeout, DefaultHeadersTimeout),
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
+// resolveMaxIdleConnsPerHost 把「未配置」映射为有界默认值，显式值原样保留：负值在
+// http.Transport 里表示禁复用，不能被默认值悄悄覆盖。
+func resolveMaxIdleConnsPerHost(value int) int {
+	if value != 0 {
+		return value
+	}
+	return defaultMaxIdleConnsPerHost
 }
 
 // RedactURL 去掉 URL 里的用户信息与查询串，供错误信息与日志使用。

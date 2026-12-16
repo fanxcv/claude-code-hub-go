@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -173,20 +172,10 @@ func (c *Client) http2Eligible(ctx context.Context, targetURL string) bool {
 	return !c.quarantine.quarantined(targetURL, c.now())
 }
 
-// newHTTP2Transport 构造开启 ALPN h2 的传输，其余字段与 h1 传输逐项一致（超时、禁用环境代理、
-// 禁用自动解压、连接复用上限），避免两套传输在超时与压缩语义上分叉。
+// newHTTP2Transport 构造开启 ALPN h2 的传输：与 h1 传输共用 newBaseTransport，保证超时、
+// 禁用环境代理、禁用自动解压、连接池上限与空闲超时逐项一致，只有 ForceAttemptHTTP2 不同。
 func newHTTP2Transport(options Options) *http.Transport {
-	return &http.Transport{
-		Proxy:                 nil,
-		DisableCompression:    true,
-		DisableKeepAlives:     options.DisableKeepAlives,
-		MaxIdleConnsPerHost:   options.MaxIdleConnsPerHost,
-		ForceAttemptHTTP2:     true,
-		DialContext:           (&net.Dialer{Timeout: resolve(options.ConnectTimeout, DefaultConnectTimeout)}).DialContext,
-		TLSHandshakeTimeout:   resolve(options.ConnectTimeout, DefaultConnectTimeout),
-		ResponseHeaderTimeout: resolve(options.HeadersTimeout, DefaultHeadersTimeout),
-		ExpectContinueTimeout: time.Second,
-	}
+	return newBaseTransport(options, true)
 }
 
 // rewindBody 把正文回到起点，供 h2 失败后的 h1 重试复用。
