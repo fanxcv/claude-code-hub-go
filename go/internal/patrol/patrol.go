@@ -354,6 +354,8 @@ const costGapSampleLimit = 5
 // （模型价、long-context 溢价、分组倍率、本波 hedge 结果）只有结算路径手上才有；巡检
 // 用近似价重算会静默错账，比留空更糟，也不得直写 usage_ledger（触发器才是它的真源）。
 // 因此本阶段只做结构化告警：让人拿分类与样本 id 去查为什么那笔成本没写进去。
+// 纯已知非故障分类（非计费、无用量）只记 Debug：它们会每轮重复出现，用 Warn 报只会
+// 把真缺口淹掉。
 //
 // 跨轮游标：单轮上限（默认 2000 行）以内一次翻完并归零；超过它时保留游标，让下一轮从
 // 上一轮停下的位置继续——否则积压超过单轮上限时，前 2000 行会被永久重扫，后面的永远漏报。
@@ -371,6 +373,8 @@ func (p *Patrol) scanCostGaps(ctx context.Context) (int, map[store.CostGapReason
 	samples := make(map[store.CostGapReason][]int64)
 	found := 0
 	onlyLosers := 0
+	// alertWorthy 统计整批里「需要人看」的行；为 0 才允许把告警降级。
+	alertWorthy := 0
 	completed := false
 	for found < p.maxRowsPerRound {
 		limit := min(p.batchSize, p.maxRowsPerRound-found)
@@ -394,6 +398,9 @@ func (p *Patrol) scanCostGaps(ctx context.Context) (int, map[store.CostGapReason
 			if row.OnlyLosers {
 				onlyLosers++
 			}
+			if row.OnlyLosers || !costGapExpected(row.Reason) {
+				alertWorthy++
+			}
 			if len(samples[row.Reason]) < costGapSampleLimit {
 				samples[row.Reason] = append(samples[row.Reason], row.ID)
 			}
@@ -411,16 +418,32 @@ func (p *Patrol) scanCostGaps(ctx context.Context) (int, map[store.CostGapReason
 	p.costGapMu.Unlock()
 
 	if found > 0 {
-		p.logger.Warn("patrol_cost_gap_found", map[string]any{
+		fields := map[string]any{
 			"found":                 found,
 			"byReason":              reasonCounts(byReason),
 			"onlyLosers":            onlyLosers,
 			"samples":               reasonSamples(samples),
 			"cutoffUnix":            cutoff.Unix(),
 			"suspectedWriteFailure": byReason[store.CostGapWriteFailed],
-		})
+		}
+		if alertWorthy > 0 {
+			p.logger.Warn("patrol_cost_gap_found", fields)
+		} else {
+			p.logger.Debug("patrol_cost_gap_found", fields)
+		}
 	}
 	return found, byReason, onlyLosers
+}
+
+// costGapExpected 判断一条缺口事实是否属于「设计上就不该有成本」的已知非故障形态：
+// 只有它们可以把告警降级，其余（缺价、疑似写失败、未知分类）都仍是少账线索。
+func costGapExpected(reason store.CostGapReason) bool {
+	switch reason {
+	case store.CostGapNonBillable, store.CostGapNoUsage:
+		return true
+	default:
+		return false
+	}
 }
 
 // reasonCounts 把带类型的计数转成日志友好的字符串键（保持字段名稳定）。

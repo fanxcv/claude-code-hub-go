@@ -499,6 +499,118 @@ func TestRunOnceCostGapScanFailureDoesNotFailRound(t *testing.T) {
 	}
 }
 
+// TestRunOnceCostGapExpectedOnlyStaysQuiet：纯「非计费」「无用量」这类设计性空值不得每轮
+// Warn（否则真缺口被淹掉），但计数必须如实返回，降到 debug 后仍能查到同一条结构化事实。
+func TestRunOnceCostGapExpectedOnlyStaysQuiet(t *testing.T) {
+	previousLevel := logx.CurrentLevel()
+	if !logx.SetLevel(string(logx.LevelInfo)) {
+		t.Fatalf("设置 info 日志级别失败: %s", previousLevel)
+	}
+	t.Cleanup(func() { logx.SetLevel(previousLevel) })
+
+	old := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	fake := newFakeStore()
+	fake.gapRows = []store.CostGapRequest{
+		{ID: 21, CreatedAt: old, Reason: store.CostGapNonBillable},
+		{ID: 22, CreatedAt: old.Add(time.Second), Reason: store.CostGapNoUsage},
+	}
+	var logs strings.Builder
+	runner, err := New(Options{
+		Store:          fake,
+		Logger:         logx.New(&logs),
+		UnsettledAfter: time.Hour,
+		CostGapAfter:   time.Hour,
+		Now:            func() time.Time { return fakeStoreNow },
+	})
+	if err != nil {
+		t.Fatalf("构造巡检失败: %v", err)
+	}
+
+	result, err := runner.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("巡检轮次报错: %v", err)
+	}
+	if result.CostGapFound != 2 || result.CostGapByReason[store.CostGapNonBillable] != 1 ||
+		result.CostGapByReason[store.CostGapNoUsage] != 1 {
+		t.Fatalf("设计性空值仍须按分类计数，实际 %+v", result)
+	}
+	if strings.Contains(logs.String(), "patrol_cost_gap_found") {
+		t.Fatalf("纯预期缺口在 info 级别不得告警，实际日志: %s", logs.String())
+	}
+
+	logs.Reset()
+	if !logx.SetLevel(string(logx.LevelDebug)) {
+		t.Fatal("设置 debug 日志级别失败")
+	}
+	if _, err := runner.RunOnce(context.Background()); err != nil {
+		t.Fatalf("巡检轮次报错: %v", err)
+	}
+	log := logs.String()
+	if !strings.Contains(log, `"level":"debug"`) || !strings.Contains(log, "patrol_cost_gap_found") {
+		t.Fatalf("降级后仍应保留同一条结构化事实，实际日志: %s", log)
+	}
+	if !strings.Contains(log, "byReason") || !strings.Contains(log, "samples") || !strings.Contains(log, `"found":2`) {
+		t.Fatalf("降级日志应保留行数、分类计数与样本，实际日志: %s", log)
+	}
+}
+
+// TestRunOnceCostGapAlertWorthyStaysWarn：疑似写失败、缺价、未知分类、只有输家成本，以及
+// 预期与异常混在同一批里，都仍须 Warn——降噪不得把少账线索一起降掉。
+func TestRunOnceCostGapAlertWorthyStaysWarn(t *testing.T) {
+	previousLevel := logx.CurrentLevel()
+	if !logx.SetLevel(string(logx.LevelInfo)) {
+		t.Fatalf("设置 info 日志级别失败: %s", previousLevel)
+	}
+	t.Cleanup(func() { logx.SetLevel(previousLevel) })
+
+	old := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		rows []store.CostGapRequest
+	}{
+		{name: "疑似写失败", rows: []store.CostGapRequest{
+			{ID: 31, CreatedAt: old, Reason: store.CostGapWriteFailed},
+		}},
+		{name: "缺价", rows: []store.CostGapRequest{
+			{ID: 41, CreatedAt: old, Reason: store.CostGapPendingPrice},
+		}},
+		{name: "未知分类", rows: []store.CostGapRequest{
+			{ID: 51, CreatedAt: old, Reason: store.CostGapUnknown},
+		}},
+		{name: "只有输家成本", rows: []store.CostGapRequest{
+			{ID: 61, CreatedAt: old, Reason: store.CostGapWriteFailed, OnlyLosers: true},
+		}},
+		{name: "预期与异常混合", rows: []store.CostGapRequest{
+			{ID: 71, CreatedAt: old, Reason: store.CostGapNoUsage},
+			{ID: 72, CreatedAt: old.Add(time.Second), Reason: store.CostGapWriteFailed},
+		}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			fake := newFakeStore()
+			fake.gapRows = testCase.rows
+			var logs strings.Builder
+			runner, err := New(Options{
+				Store:          fake,
+				Logger:         logx.New(&logs),
+				UnsettledAfter: time.Hour,
+				CostGapAfter:   time.Hour,
+				Now:            func() time.Time { return fakeStoreNow },
+			})
+			if err != nil {
+				t.Fatalf("构造巡检失败: %v", err)
+			}
+			if _, err := runner.RunOnce(context.Background()); err != nil {
+				t.Fatalf("巡检轮次报错: %v", err)
+			}
+			log := logs.String()
+			if !strings.Contains(log, `"level":"warn"`) || !strings.Contains(log, "patrol_cost_gap_found") {
+				t.Fatalf("应仍按 warn 告警，实际日志: %s", log)
+			}
+		})
+	}
+}
+
 // TestNewRejectsZeroThreshold：阈值为 0 会把刚开行的请求当成丢失，必须在构造期拒绝。
 func TestNewRejectsZeroThreshold(t *testing.T) {
 	if _, err := New(Options{Store: newFakeStore(), UnsettledAfter: 0}); err == nil {
