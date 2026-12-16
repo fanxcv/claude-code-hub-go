@@ -256,9 +256,7 @@ export function SessionActivityDetails({
               className={cn("font-normal", UPSTREAM_BADGE_CLASS[upstreamState])}
             >
               {t(UPSTREAM_LABEL_KEYS[upstreamState])}
-              {upstreamState === "downgraded" && downgradeReason
-                ? `: ${downgradeReason}`
-                : ""}
+              {upstreamState === "downgraded" && downgradeReason ? `: ${downgradeReason}` : ""}
             </Badge>
           </span>
         ) : null}
@@ -347,9 +345,7 @@ export function SessionActivityDetails({
                 {shortSessionLabel(link.session)}
               </a>
               <span className="font-mono text-muted-foreground" title={t("activity.fields.cost")}>
-                {link.session.costUsd
-                  ? formatCurrency(link.session.costUsd, currencyCode, 6)
-                  : "-"}
+                {link.session.costUsd ? formatCurrency(link.session.costUsd, currencyCode, 6) : "-"}
               </span>
             </span>
           ))}
