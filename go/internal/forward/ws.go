@@ -103,7 +103,8 @@ func (d Deps) wsAttempt(
 //
 // 回落语义（本函数的全部要点）：握手失败（请求未发出）或端点命中不支持缓存即让调用方
 // 继续走原 HTTP 计划，且**不返回 Failure、不记账**——上游 WS 走不成本身不是供应商故障
-// （Node 明示：不切换供应商、不计入熔断器）。但请求帧已开始发出后的失败结果不确定，返回
+// （Node 明示：不切换供应商、不计入熔断器）。命中握手退避窗口同属「没尝试」，与二者同语义，
+// 只在传输指标里单记一档 backoffSkipped。但请求帧已开始写出后的失败结果不确定，返回
 // NoReplay 的 Failure，不得因复用或降级而重放。留痕只写 AttemptOutcome.WS，由落链侧决定怎么表达。
 func (d Deps) wsAttemptChecked(
 	ctx context.Context,
@@ -211,7 +212,7 @@ func (d Deps) wsAttemptChecked(
 		}
 		return result.Response, attemptPlan, nil
 	case result.Uncertain:
-		// 请求帧已开始发出但结果不确定：既不能重试新连接，也不能降级 HTTP 重放。
+		// 请求帧已开始写出、可能已经发出但结果不确定：既不能重试新连接，也不能降级 HTTP 重放。
 		transportstats.RecordWSUncertain(wsClient)
 		facts.Attempted = true
 		facts.Reused = result.Reused
@@ -236,6 +237,11 @@ func (d Deps) wsAttemptChecked(
 			Attempt:      outcome.Attempt,
 			Err:          result.Err,
 		}
+	case !result.Attempted && result.Reason == upws.DowngradeHandshakeBackoff:
+		// 握手退避窗口内主动不拨：没发起过握手，既不是握手失败也不是回落，单记一档以便
+		// 验证退避真实跳过了多少次拨号。facts 保持 nil（「没尝试」不写进链事实）。
+		transportstats.RecordWSBackoffSkipped(wsClient)
+		return nil, nil, nil
 	case result.Attempted && ctx.Err() == nil:
 		transportstats.RecordWSDowngraded(wsClient)
 		facts.Attempted = true
@@ -251,7 +257,8 @@ func (d Deps) wsAttemptChecked(
 		})
 		return nil, nil, nil
 	default:
-		// 上下文已取消（客户端中断）或压根没发起握手：不写降级——前者不是降级，后者没发生。
+		// 上下文已取消（客户端中断）或其它未发起握手的跳过：不写降级——前者不是降级，
+		// 后者没发生，也不进传输指标。
 		return nil, nil, nil
 	}
 }

@@ -29,6 +29,7 @@ func TestWSCountsByInboundAndRealBranch(t *testing.T) {
 	RecordWSConnected(true, true)
 	RecordWSUncertain(false)
 	RecordWSDowngraded(true)
+	RecordWSBackoffSkipped(true)
 	after := Snapshot()
 
 	transportstatstest.AssertDelta(t, before, after, 1, "ws", "http", "new")
@@ -36,6 +37,8 @@ func TestWSCountsByInboundAndRealBranch(t *testing.T) {
 	transportstatstest.AssertDelta(t, before, after, 0, "ws", "http", "reused")
 	transportstatstest.AssertDelta(t, before, after, 1, "ws", "http", "uncertain")
 	transportstatstest.AssertDelta(t, before, after, 1, "ws", "websocket", "downgraded")
+	transportstatstest.AssertDelta(t, before, after, 1, "ws", "websocket", "backoffSkipped")
+	transportstatstest.AssertDelta(t, before, after, 0, "ws", "http", "backoffSkipped")
 	transportstatstest.AssertDelta(t, before, after, 0, "ws", "websocket", "new")
 	transportstatstest.AssertDelta(t, before, after, 0, "ws", "http", "downgraded")
 }

@@ -12,8 +12,9 @@ import (
 )
 
 // TestDialWSCountsNativeDeltaChoices 用真实的两轮拨号钉住计数落点：
-// 首轮无历史只能是 full，同会话第二轮才允许 delta；首帧被拒时另记 miss，
-// 随后的全量重发复用同一请求，不额外记一次 full（也不是额外请求）。
+// 首轮无历史只能是 full，同会话第二轮才允许 delta；首帧被拒时另记 miss，随后的全量重发复用同一请求，
+// 不额外记一次 full（也不是额外请求）。delta 与 miss 都记在「选择/识别」处，早于写帧与恢复发帧，
+// 所以它们不代表已发出、更不代表成功。
 func TestDialWSCountsNativeDeltaChoices(t *testing.T) {
 	cases := []struct {
 		name      string

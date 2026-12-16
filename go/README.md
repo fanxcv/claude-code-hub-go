@@ -91,13 +91,17 @@ go build ./cmd/cchd
 只绑回环）读取 `collectors.transport` 的进程内累计计数。维度固定，不含用户、模型、凭据、渠道、
 URL、会话或正文：
 
-- `http.h1|h2.reused|new|unknown`：真实拿到响应的出站 HTTP 请求，按响应协议与实际 `GotConn`
-  观测分档；`unknown` 表示没拿到观测（不猜成新建），失败请求不计；
-- `ws.http|websocket.reused|new|downgraded|uncertain`：上游 WS 按入站传输分开计。`reused`/`new`
-  是成功建连时的连接来源；`downgraded` 是已发起握手但未走成并回落 HTTP；`uncertain` 是请求帧
-  已发出但结果不确定（不再重放）。未发起握手（资格不成立、端点缓存、上下文取消）不计回落；
-- `nativeDelta.delta|full|miss`：native delta 的发送选择。`delta` 只表示选择了增量并已发出，
-  **不代表上游接受**；`miss` 表示首帧被拒后在同一连接重发全量，**不是额外一次请求**。
+- `http.h1|h2.reused|new|unknown`：真实拿到响应的出站 HTTP 请求（有响应即计，**含非 2xx 状态码**），
+  按响应协议与实际 `GotConn` 观测分档；`unknown` 表示没拿到观测（不猜成新建），没拿到响应头的
+  失败请求（连接错误、超时）不计；
+- `ws.http|websocket.reused|new|downgraded|uncertain|backoffSkipped`：上游 WS 按入站传输分开计。
+  `reused`/`new` 是成功建连时的连接来源；`downgraded` 是已发起握手但未走成并回落 HTTP；
+  `uncertain` 是请求帧已开始写出、**可能已发出**但结果不确定（不再重放）；`backoffSkipped` 是同
+  （供应商、端点、出站凭据）连续握手失败后处于退避窗口、本轮没发起握手。各档互斥：一次尝试只落在
+  其中一档；未发起握手的其它原因（资格不成立、端点缓存、上下文取消）不计任一档；
+- `nativeDelta.delta|full|miss`：native delta 的选择，计数点在选择处，早于建帧与写帧。`delta` 只表示
+  本次**选择**了增量，不保证帧已写出，更不代表上游接受；`miss` 表示首帧被上游明确拒绝后进入同一连接
+  上的全量恢复（同样记在恢复发帧之前，不代表恢复成功），**不是额外一次请求**；`full` 表示本次选择全量。
 
 ## 环境变量
 

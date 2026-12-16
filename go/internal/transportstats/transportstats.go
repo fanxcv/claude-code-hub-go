@@ -6,9 +6,9 @@
 //
 // 维度全部封闭：HTTP 按真实响应协议分 h1/h2，按 GotConn 观测分 reused/new/unknown
 // （没有观测记 unknown，不猜成新建）；上游 WS 按入站传输（http/websocket）与真实分支分
-// reused/new/downgraded/uncertain；native delta 只有 delta/full/miss。不保存用户、模型、
-// 凭据、渠道、URL、会话或正文，也没有动态标签。计数只在一次请求的既有路径上加一，快照只在
-// 抓取时分配。
+// reused/new/downgraded/uncertain/backoffSkipped，同一维度的各档互斥——一次尝试只落在其中
+// 一档；native delta 只有 delta/full/miss。不保存用户、模型、凭据、渠道、URL、会话或正文，
+// 也没有动态标签。计数只在一次请求的既有路径上加一，快照只在抓取时分配。
 package transportstats
 
 import (
@@ -45,11 +45,12 @@ const (
 	wsNew
 	wsDowngraded
 	wsUncertain
+	wsBackoffSkipped
 	wsBranchCount
 )
 
 const (
-	nativeDeltaSent = iota
+	nativeDeltaChosen = iota
 	nativeFull
 	nativeMiss
 	nativeOutcomeCount
@@ -61,7 +62,8 @@ var counters struct {
 	nativeDelta [nativeOutcomeCount]atomic.Uint64
 }
 
-// RecordHTTPResponse 累计一次真实 HTTP 响应；没拿到响应头的失败请求不计。
+// RecordHTTPResponse 累计一次真实 HTTP 响应：有响应即计，含非 2xx 状态码；
+// 没拿到响应头的失败请求（连接错误、超时）不计。
 func RecordHTTPResponse(protocol string, state HTTPConnState) {
 	if state > HTTPConnReused {
 		state = HTTPConnUnknown
@@ -85,19 +87,31 @@ func RecordWSDowngraded(websocketInbound bool) {
 	counters.ws[inboundIndex(websocketInbound)][wsDowngraded].Add(1)
 }
 
-// RecordWSUncertain 累计一次「请求帧已发出但结果不确定、不再重放」的上游 WS 失败。
+// RecordWSUncertain 累计一次「请求帧已开始写出、可能已发出但结果不确定、不再重放」的上游 WS 失败。
+//
+// 写帧一开始就计：写没写完整、上游收没收到都无法确认，故口径是「可能已发出」而不是「已发出」。
 func RecordWSUncertain(websocketInbound bool) {
 	counters.ws[inboundIndex(websocketInbound)][wsUncertain].Add(1)
 }
 
-// RecordNativeDelta 累计一次 native delta 的发送选择，取值只接受 delta/full/miss。
+// RecordWSBackoffSkipped 累计一次「命中握手退避窗口、本轮没发起握手」的上游 WS 跳过。
 //
-// delta 只表示本次选择了增量并已发出，**不代表上游接受**；miss 表示首帧被明确拒绝后
-// 在同一连接上重发全量，**不是额外一次请求**。未知取值忽略，保持维度封闭。
+// 与 downgraded 互斥：这里没有拨过号，既不是握手失败也不是回落 HTTP 的一次尝试。
+// 单列一档是为了让「退避省掉了多少次握手」可直接读出，而不必从降级计数里反推。
+func RecordWSBackoffSkipped(websocketInbound bool) {
+	counters.ws[inboundIndex(websocketInbound)][wsBackoffSkipped].Add(1)
+}
+
+// RecordNativeDelta 累计一次 native delta 的选择，取值只接受 delta/full/miss。
+//
+// 计数点在选择处，早于 createFrame 与 writeWSFrame：delta 只表示本次**选择**了增量，
+// 既不保证帧已写出，更不代表上游接受；miss 表示首帧被上游明确拒绝、随即在同一连接上进入
+// 全量恢复，记录同样发生在恢复发帧之前——它不代表恢复成功，也**不是额外一次请求**。
+// full 表示本次选择全量。未知取值忽略，保持维度封闭。
 func RecordNativeDelta(outcome string) {
 	switch outcome {
 	case "delta":
-		counters.nativeDelta[nativeDeltaSent].Add(1)
+		counters.nativeDelta[nativeDeltaChosen].Add(1)
 	case "full":
 		counters.nativeDelta[nativeFull].Add(1)
 	case "miss":
@@ -117,7 +131,7 @@ func Snapshot() map[string]any {
 			"websocket": wsRow(&counters.ws[inboundWebSocket]),
 		},
 		"nativeDelta": map[string]any{
-			"delta": counters.nativeDelta[nativeDeltaSent].Load(),
+			"delta": counters.nativeDelta[nativeDeltaChosen].Load(),
 			"full":  counters.nativeDelta[nativeFull].Load(),
 			"miss":  counters.nativeDelta[nativeMiss].Load(),
 		},
@@ -148,9 +162,10 @@ func httpRow(row *[3]atomic.Uint64) map[string]any {
 
 func wsRow(row *[wsBranchCount]atomic.Uint64) map[string]any {
 	return map[string]any{
-		"reused":     row[wsReused].Load(),
-		"new":        row[wsNew].Load(),
-		"downgraded": row[wsDowngraded].Load(),
-		"uncertain":  row[wsUncertain].Load(),
+		"reused":         row[wsReused].Load(),
+		"new":            row[wsNew].Load(),
+		"downgraded":     row[wsDowngraded].Load(),
+		"uncertain":      row[wsUncertain].Load(),
+		"backoffSkipped": row[wsBackoffSkipped].Load(),
 	}
 }

@@ -17,6 +17,7 @@ import (
 
 // 本文件钉住上游 WS 累计计数只跟真实分支走：走成记 reused/new，握手失败记回落，
 // 资格不成立（未发起握手）什么都不记，且入站是 HTTP 还是 WS 分开计。
+// backoffSkipped 与这些分档互斥：命中退避时只加它自己，不加回落也不加握手失败。
 func TestWSAttemptCountsRealBranches(t *testing.T) {
 	provider := Provider{ID: 7, Type: convert.ProviderCodex}
 	cases := []struct {
@@ -60,7 +61,7 @@ func TestWSAttemptCountsRealBranches(t *testing.T) {
 
 			after := transportstats.Snapshot()
 			transportstatstest.AssertDelta(t, before, after, 1, "ws", inbound, testCase.wantBranch)
-			for _, branch := range []string{"reused", "new", "downgraded", "uncertain"} {
+			for _, branch := range []string{"reused", "new", "downgraded", "uncertain", "backoffSkipped"} {
 				if branch == testCase.wantBranch {
 					continue
 				}
@@ -87,9 +88,49 @@ func TestWSAttemptSkipCountsNothing(t *testing.T) {
 
 	after := transportstats.Snapshot()
 	for _, inbound := range []string{"http", "websocket"} {
-		for _, branch := range []string{"reused", "new", "downgraded", "uncertain"} {
+		for _, branch := range []string{"reused", "new", "downgraded", "uncertain", "backoffSkipped"} {
 			transportstatstest.AssertDelta(t, before, after, 0, "ws", inbound, branch)
 		}
+	}
+}
+
+// TestWSAttemptBackoffSkipCountsSeparately 钉住退避跳过与真实回落互斥：连续真实握手被拒的
+// 那几轮逐轮只记 downgraded；窗口内的那一轮没拨号、不留链事实，只记一次 backoffSkipped，
+// 不得顺带记成握手失败、回落或复用。
+func TestWSAttemptBackoffSkipCountsSeparately(t *testing.T) {
+	server := wsStatsServer(t, true)
+	deps := wsTestDeps(func(context.Context, *pctx.Context, Provider) bool { return true })
+	provider := Provider{ID: 7, Type: convert.ProviderCodex}
+	plan := wsTestPlan(t, server.URL+"/v1/responses")
+
+	skipped := false
+	// 最多 6 轮：连续 3 次真实失败后即进入退避窗口，后面每轮都应落在跳过档，留有余量。
+	for round := 1; round <= 6; round++ {
+		before := transportstats.Snapshot()
+		outcome := &AttemptOutcome{ProviderID: 7, EndpointID: 9}
+		response, _, failure := deps.wsAttemptChecked(context.Background(),
+			wsTestContext(t, "websocket"), provider, plan, outcome)
+		after := transportstats.Snapshot()
+		if response != nil || failure != nil {
+			t.Fatalf("第 %d 轮握手被拒时不应当成成功或不可重放失败: response=%v failure=%v", round, response != nil, failure)
+		}
+		if outcome.WS == nil {
+			skipped = true
+			transportstatstest.AssertDelta(t, before, after, 1, "ws", "websocket", "backoffSkipped")
+			for _, branch := range []string{"reused", "new", "downgraded", "uncertain"} {
+				transportstatstest.AssertDelta(t, before, after, 0, "ws", "websocket", branch)
+			}
+			transportstatstest.AssertDelta(t, before, after, 0, "ws", "http", "backoffSkipped")
+			continue
+		}
+		if !outcome.WS.Attempted || !outcome.WS.DowngradedToHTTP {
+			t.Fatalf("第 %d 轮应是真实握手失败后的回落，得到 %+v", round, outcome.WS)
+		}
+		transportstatstest.AssertDelta(t, before, after, 0, "ws", "websocket", "backoffSkipped")
+		transportstatstest.AssertDelta(t, before, after, 1, "ws", "websocket", "downgraded")
+	}
+	if !skipped {
+		t.Fatal("连续真实握手失败后应命中退避，未观测到 backoffSkipped")
 	}
 }
 
