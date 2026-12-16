@@ -92,7 +92,7 @@ func TestResponsesTransportOpenAICompatibleAutoUsesResponsesPlan(t *testing.T) {
 
 func TestResponsesTransportOpenAICompatibleFallbackUsesOriginalChatPlan(t *testing.T) {
 	upstream := newWSE2EUpstream(t)
-	upstream.rejectUpgrade = true
+	upstream.rejectUpgradeStatus = http.StatusUpgradeRequired
 	handler, settler, _, candidate := newWSE2EAssembly(t, upstream, wsE2EAssembly{
 		providerType:     "openai-compatible",
 		hedgeEnabled:     true,

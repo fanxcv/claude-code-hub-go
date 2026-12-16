@@ -44,8 +44,8 @@ const (
 // **升级请求**，被拒的握手同样计一次——那正是「我们真的尝试过」的证据）。
 type wsE2EUpstream struct {
 	server *httptest.Server
-	// rejectUpgrade 为真时对 WS 升级请求回 401：握手被拒，上游 WS 必然回落 HTTP。
-	rejectUpgrade bool
+	// 非零时拒绝握手：401 仅本次回落，426 还会触发端点负缓存。
+	rejectUpgradeStatus int
 	// brokenHTTP 为真时 HTTP 分支接管连接后直接关掉：这是**拨号层**失败（还没拿到响应头），
 	// 与「拿到 4xx/5xx 再按非 2xx 收口」是两条不同的路径。
 	brokenHTTP bool
@@ -124,8 +124,8 @@ func newWSE2EUpstream(t *testing.T) *wsE2EUpstream {
 		upstream.mu.Lock()
 		upstream.wsPaths = append(upstream.wsPaths, request.URL.Path)
 		upstream.mu.Unlock()
-		if upstream.rejectUpgrade {
-			writer.WriteHeader(http.StatusUnauthorized)
+		if upstream.rejectUpgradeStatus != 0 {
+			writer.WriteHeader(upstream.rejectUpgradeStatus)
 			return
 		}
 		conn, err := websocket.Accept(writer, request, &websocket.AcceptOptions{OriginPatterns: []string{"*"}})
@@ -488,7 +488,7 @@ func TestUpstreamWSConnecteWhenHedgeEnabled(t *testing.T) {
 // 串行路径上的用例对它没有任何约束力（这正是 2026-09-19 那次漏检的形态）。
 func TestUpstreamWSFallbackKeepsHTTPOutcome(t *testing.T) {
 	upstream := newWSE2EUpstream(t)
-	upstream.rejectUpgrade = true
+	upstream.rejectUpgradeStatus = http.StatusUnauthorized
 	handler, settler, notices, candidate := newWSE2EAssembly(t, upstream, wsE2EAssembly{
 		providerType:     "codex",
 		firstByteMS:      60000,
@@ -533,7 +533,7 @@ func TestUpstreamWSFallbackKeepsHTTPOutcome(t *testing.T) {
 // 本用例要钉的是事实内容，不是另一条结算缝隙。
 func TestUpstreamWSFallbackFailureKeepsWSFacts(t *testing.T) {
 	down := newWSE2EUpstream(t)
-	down.rejectUpgrade = true
+	down.rejectUpgradeStatus = http.StatusUnauthorized
 	down.brokenHTTP = true
 	up := newWSE2EUpstream(t)
 	handler, settler, _, candidate := newWSE2EAssembly(t, down, wsE2EAssembly{
@@ -581,7 +581,7 @@ func TestUpstreamWSFallbackFailureKeepsWSFacts(t *testing.T) {
 // 到点后启动备选，备选吐出内容即胜——胜者裁决时首候选仍在 dialAttempt 里，正是旧代码丢事实的窗口。
 func TestUpstreamWSFactsSurviveHedgeLoser(t *testing.T) {
 	down := newWSE2EUpstream(t)
-	down.rejectUpgrade = true
+	down.rejectUpgradeStatus = http.StatusUnauthorized
 	down.hangHTTP = true
 	up := newWSE2EUpstream(t)
 	handler, settler, _, candidate := newWSE2EAssembly(t, down, wsE2EAssembly{

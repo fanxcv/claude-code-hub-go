@@ -353,7 +353,7 @@ func TestWSReuseSentUncertainDoesNotReplay(t *testing.T) {
 // TestWSReuseHandshakeRejectedFallsBackHTTP：握手阶段被拒（请求未发出）仍保留原来的安全降级。
 func TestWSReuseHandshakeRejectedFallsBackHTTP(t *testing.T) {
 	upstream := newWSE2EUpstream(t)
-	upstream.rejectUpgrade = true
+	upstream.rejectUpgradeStatus = http.StatusUnauthorized
 	handler, _, _, _ := newWSE2EAssembly(t, upstream, wsE2EAssembly{
 		providerType:     "codex",
 		websocketEnabled: true,
