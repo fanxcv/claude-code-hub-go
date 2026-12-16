@@ -331,18 +331,12 @@ func (t *turnWriter) finish() {
 	t.commitContinuation()
 }
 
-// isClientGone 报告本轮是否因客户端不可达而中止。
-//
-// 本轮上下文的取消只有两个来源：客户端连接断开（连接上下文的子上下文）、本轮的写失败
-// （sendFrame 先置 failed 再取消连接上下文）。调用点都在 failed 已排除之后，故 ctx 已取消
-// 即客户端已收不到帧；runTurn 的 defer 顺序（cancel 在收口之后执行）保证收口时该判定仍有效。
+// isClientGone 报告本轮是否因客户端不可达而中止：本轮上下文的取消只有客户端连接断开与
+// 本轮的写失败（sendFrame 先置 failed 再取消连接上下文）两个来源，调用点都在 failed 已排除之后。
 func (t *turnWriter) isClientGone() bool { return t.ctx.Err() != nil }
 
-// abortTurn 收口一个客户端已不可达的本轮：不写帧、不发错误帧、不关连接（对端已收不到），
-// 只丢弃连接局部历史并留一条低基数诊断。
-//
-// 这条路径是「缺终态」与「客户端取消」的分水岭：客户端中途断开会让数据面按中断语义提前返回，
-// 若照常走 stream_ended_without_terminal，就会把一次正常的客户端取消记成上游协议缺陷。
+// abortTurn 收口一个客户端已不可达的本轮：不写帧、不发错误帧、不关连接，只丢弃连接局部历史
+// 并留一条低基数诊断。这是「缺终态」与「客户端取消」的分水岭。
 func (t *turnWriter) abortTurn() {
 	t.conn.history.clear()
 	t.conn.log.Info("ws_turn_aborted", map[string]any{
@@ -424,14 +418,8 @@ func (t *turnWriter) sendFrame(payload []byte) bool {
 		return false
 	}
 	if err := t.conn.writeFrame(t.ctx, payload); err != nil {
-		reason := "outbound_send_error"
-		if t.isClientGone() {
-			// 客户端已断开：这次写失败是对端不可达的结果，不是上游或服务端故障。
-			reason = "client_cancelled"
-		}
-		t.conn.log.Warn("ws_send_failed", map[string]any{
+		t.conn.logSendFailure(t.ctx, map[string]any{
 			"sessionId":  t.sessionID,
-			"reason":     reason,
 			"framesSent": t.framesSent,
 			"error":      err.Error(),
 		})

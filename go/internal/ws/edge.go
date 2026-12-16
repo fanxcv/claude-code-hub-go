@@ -352,6 +352,17 @@ func (c *connection) closeWith(status websocket.StatusCode, reason string) {
 	_ = c.conn.Close(status, reason)
 }
 
+// logSendFailure 以统一口径记录一次出站写失败：ctx 已取消即客户端断开，属对端不可达而非
+// 服务端发送故障。fields 带各发送点的现场（帧数等），reason 由本函数补齐。
+func (c *connection) logSendFailure(ctx context.Context, fields map[string]any) {
+	if ctx.Err() != nil {
+		fields["reason"] = "client_cancelled"
+	} else {
+		fields["reason"] = "outbound_send_error"
+	}
+	c.log.Warn("ws_send_failed", fields)
+}
+
 // emitError 发一帧 `{"type":"error","error":{code,message}}`（Node 的 emitErrorEvent 同形）。
 func (c *connection) emitError(code, message string) {
 	frame, err := json.Marshal(map[string]any{
@@ -363,16 +374,7 @@ func (c *connection) emitError(code, message string) {
 		return
 	}
 	if err := c.writeFrame(c.ctx, frame); err != nil {
-		reason := "outbound_send_error"
-		if c.ctx.Err() != nil {
-			// 客户端已断开：这次写失败是对端不可达的结果，不是上游或服务端故障。
-			reason = "client_cancelled"
-		}
-		c.log.Warn("ws_send_failed", map[string]any{
-			"sessionId": c.sessionID,
-			"reason":    reason,
-			"error":     err.Error(),
-		})
+		c.logSendFailure(c.ctx, map[string]any{"sessionId": c.sessionID, "error": err.Error()})
 	}
 }
 

@@ -66,16 +66,7 @@ func marshalWarmupEvent(eventType, responseID, model, status string) ([]byte, er
 
 func (c *connection) writeWarmupFrame(payload []byte) bool {
 	if err := c.writeFrame(c.ctx, payload); err != nil {
-		reason := "outbound_send_error"
-		if c.ctx.Err() != nil {
-			// 与 emitError / turnWriter.sendFrame 同口径：客户端断开导致的写失败不算服务端故障。
-			reason = "client_cancelled"
-		}
-		c.log.Warn("ws_send_failed", map[string]any{
-			"sessionId": c.sessionID,
-			"reason":    reason,
-			"error":     err.Error(),
-		})
+		c.logSendFailure(c.ctx, map[string]any{"sessionId": c.sessionID, "error": err.Error()})
 		c.cancel()
 		return false
 	}
