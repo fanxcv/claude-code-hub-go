@@ -45,3 +45,31 @@ describe("provider_error_cooldown translations", () => {
     });
   }
 });
+
+/**
+ * 钉住 `upstream_model_unavailable` 两条文案：Go 侧以 `reason` 与 `details` **同值原始 token**
+ * 写入 `filteredProviders`（`go/internal/route/model_unavailable.go`），界面按
+ * `filterReasons.*` / `filterDetails.*` 查词条，缺键即把 token 直接露给用户。
+ *
+ * 语义要求：上游只是**刚刚、这次**报告不认识该模型（键按 API Key + 请求协议 + 模型隔离，
+ * 60 秒自愈），无替代候选时仍用原渠道。故不得写成全局熔断或永久迁移。
+ */
+describe("upstream_model_unavailable translations", () => {
+  for (const [locale, chain] of Object.entries(locales)) {
+    const reason = chain.filterReasons.upstream_model_unavailable;
+    const detail = chain.filterDetails.upstream_model_unavailable;
+
+    it(`${locale} keeps both entries non-empty`, () => {
+      expect(reason.trim(), `${locale} filterReasons`).not.toBe("");
+      expect(detail.trim(), `${locale} filterDetails`).not.toBe("");
+    });
+
+    it(`${locale} states the avoidance duration`, () => {
+      expect(detail).toMatch(locale === "en" ? /60s/ : /60 秒/);
+    });
+
+    it(`${locale} does not overclaim a global circuit break`, () => {
+      expect(detail).not.toMatch(locale === "en" ? /circuit/i : /熔断/);
+    });
+  }
+});
