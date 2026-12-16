@@ -97,6 +97,9 @@ type Dialer struct {
 	// unsupported 是「端点明确不支持 WS 升级」的短期缓存：命中即不再尝试 WS（未发起握手）。
 	// 条目按需过期（读时判定），容量有界；满载时先清过期再淘汰最早到期项。
 	unsupported map[string]time.Time
+	// backoff 是「连续远端握手失败」的退避状态（见 handshake_backoff.go）：与 unsupported
+	// 分开存放——backoff 按凭据隔离、只拦新握手，unsupported 按 URL 共享、是明确的端点事实。
+	backoff map[string]*handshakeBackoffEntry
 }
 
 // New 构造拨号器。options 的零值可用。
@@ -110,7 +113,12 @@ func New(options Options) *Dialer {
 	if options.UnsupportedTTL <= 0 {
 		options.UnsupportedTTL = defaultUnsupportedTTL
 	}
-	return &Dialer{options: options, alive: defaultWSAliveBounds(), unsupported: map[string]time.Time{}}
+	return &Dialer{
+		options:     options,
+		alive:       defaultWSAliveBounds(),
+		unsupported: map[string]time.Time{},
+		backoff:     map[string]*handshakeBackoffEntry{},
+	}
 }
 
 // Request 是一次上游 WS 调用的输入。
@@ -144,7 +152,8 @@ type Request struct {
 type Outcome struct {
 	// Response 非 nil 表示 WS 已建连且首事件已到，可直接当 HTTP 响应使用（Body 是 SSE 字节流）。
 	Response *dial.Response
-	// Attempted 为真表示真的发起过握手。为假只有一种情形：端点命中不支持缓存。
+	// Attempted 为真表示真的发起过握手。为假有两种情形：端点命中不支持缓存，
+	// 或同一（供应商、端点、出站凭据）组合正处于握手退避窗口内。
 	//
 	// 调用方**必须**用它区分留痕语义：「没尝试」不该记成「尝试过但降级」。
 	Attempted bool
@@ -269,6 +278,11 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 		}
 	}
 	if sock == nil {
+		// 退避只拦**新拨号**：走到这里才判定，健康存量连接的复用完全不受影响。
+		backoffKey := handshakeBackoffKey(req, target)
+		if !d.allowHandshake(backoffKey) {
+			return Outcome{Attempted: false, Reason: DowngradeHandshakeBackoff}
+		}
 		dialStartedAt := time.Now()
 		connectCtx, cancelConnect := context.WithTimeout(ctx, d.resolveConnectTimeout())
 		dialHeader := headers
@@ -291,6 +305,7 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 			reason := DowngradeUpgradeRejected
 			if ctx.Err() != nil {
 				// 客户端已中断：这既不是端点不支持，也不值得进缓存（下次请求该照常尝试）。
+				d.releaseHandshakeProbe(backoffKey)
 				return Outcome{Attempted: true, Reason: DowngradeErrorPreFirstEvent, Err: ctx.Err(), ConnectMS: connectMS}
 			}
 			if resp != nil && resp.Body != nil {
@@ -299,9 +314,16 @@ func (d *Dialer) DialWS(ctx context.Context, req Request) Outcome {
 			if !isLocalHandshakeError(err) && isUpgradeUnsupportedResponse(resp) {
 				d.markUnsupported(req.EndpointURL)
 			}
+			if shouldRecordHandshakeFailure(err, resp) {
+				d.recordHandshakeFailure(backoffKey)
+			} else {
+				d.releaseHandshakeProbe(backoffKey)
+			}
 			d.logDowngrade("upws.ws_handshake_rejected", req.EndpointURL, reason, err)
 			return Outcome{Attempted: true, Reason: reason, Err: err, ConnectMS: connectMS}
 		}
+		// 握手成功即清退避：这是「单探测恢复」的收口——探通了，整条失败状态作废。
+		d.recordHandshakeSuccess(backoffKey)
 		dial.RecordTurnState(req.TurnState, resp)
 		sock = newWSSocket(dialed, d.options.Now)
 		sock.turnStateBinding = handshakeBinding
