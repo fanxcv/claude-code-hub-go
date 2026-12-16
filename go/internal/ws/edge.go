@@ -363,7 +363,16 @@ func (c *connection) emitError(code, message string) {
 		return
 	}
 	if err := c.writeFrame(c.ctx, frame); err != nil {
-		c.log.Warn("ws_send_failed", map[string]any{"reason": "outbound_send_error", "error": err.Error()})
+		reason := "outbound_send_error"
+		if c.ctx.Err() != nil {
+			// 客户端已断开：这次写失败是对端不可达的结果，不是上游或服务端故障。
+			reason = "client_cancelled"
+		}
+		c.log.Warn("ws_send_failed", map[string]any{
+			"sessionId": c.sessionID,
+			"reason":    reason,
+			"error":     err.Error(),
+		})
 	}
 }
 

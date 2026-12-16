@@ -389,3 +389,110 @@ func TestSplitterHandlesChunkBoundariesAndBothLineEndings(t *testing.T) {
 		t.Fatalf("无残留时 tail 应为空，实得 %q", pending)
 	}
 }
+
+// logSink 收集边缘处理器的结构化日志：turn goroutine 写、测试 goroutine 读，故读写均加锁。
+type logSink struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (s *logSink) Write(payload []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lines = append(s.lines, strings.Split(strings.TrimSuffix(string(payload), "\n"), "\n")...)
+	return len(payload), nil
+}
+
+func (s *logSink) snapshot() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.Join(s.lines, "\n")
+}
+
+// startEdgeLogged 与 startEdge 相同，但把结构化日志收进 sink 供断言。
+func startEdgeLogged(t *testing.T, inner http.Handler, sink *logSink) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(New(Options{Inner: inner, Logger: logx.New(sink), Secret: "test-secret"}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// waitForLogLine 等到日志里出现 needle。轮次收口在 drain goroutine 上，异步于测试，故必须轮询；
+// 超时即失败，不用固定等待换取绿。
+func waitForLogLine(t *testing.T, sink *logSink, needle string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(sink.snapshot(), needle) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("等待日志 %s 超时，实得:\n%s", needle, sink.snapshot())
+}
+
+// 客户端中途取消会让数据面按中断语义提前返回（不再写终态）；这不能被记成上游缺终态，
+// 也不能再对已不可达的对端补发错误帧。
+func TestEdgeClientCancelIsNotReportedAsMissingTerminal(t *testing.T) {
+	sink := &logSink{}
+	inner := &recordingInner{handler: func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("content-type", "text/event-stream")
+		writer.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(writer, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
+		<-request.Context().Done()
+	}}
+	server := startEdgeLogged(t, inner, sink)
+	conn, ctx := dialEdge(t, server)
+
+	sendCreateFrame(t, ctx, conn, `{"type":"response.create","model":"m"}`)
+	if frame := readJSONFrame(t, ctx, conn); frame["type"] != "response.output_text.delta" {
+		t.Fatalf("首个事件不符: %#v", frame)
+	}
+
+	_ = conn.CloseNow()
+
+	waitForLogLine(t, sink, `"event":"ws_turn_aborted"`)
+	logs := sink.snapshot()
+	for _, forbidden := range []string{
+		`"code":"stream_ended_without_terminal"`,
+		`"event":"ws_send_failed"`,
+		`"event":"ws_client_close_initiated"`,
+	} {
+		if strings.Contains(logs, forbidden) {
+			t.Fatalf("客户端取消不得产生 %s:\n%s", forbidden, logs)
+		}
+	}
+	if !strings.Contains(logs, `"reason":"client_cancelled"`) {
+		t.Fatalf("取消诊断应带低基数原因:\n%s", logs)
+	}
+}
+
+// 客户端已断开后的写失败是对端不可达的结果，不得记成上游/服务端写故障。
+func TestEdgeWriteAfterClientCancelIsAttributedToClient(t *testing.T) {
+	sink := &logSink{}
+	inner := &recordingInner{handler: func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("content-type", "text/event-stream")
+		writer.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(writer, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
+		<-request.Context().Done()
+		_, _ = io.WriteString(writer, terminalEvent)
+	}}
+	server := startEdgeLogged(t, inner, sink)
+	conn, ctx := dialEdge(t, server)
+
+	sendCreateFrame(t, ctx, conn, `{"type":"response.create","model":"m"}`)
+	if frame := readJSONFrame(t, ctx, conn); frame["type"] != "response.output_text.delta" {
+		t.Fatalf("首个事件不符: %#v", frame)
+	}
+
+	_ = conn.CloseNow()
+
+	waitForLogLine(t, sink, `"event":"ws_send_failed"`)
+	logs := sink.snapshot()
+	if !strings.Contains(logs, `"reason":"client_cancelled"`) {
+		t.Fatalf("对端断开后的写失败应归因客户端:\n%s", logs)
+	}
+	if strings.Contains(logs, `"reason":"outbound_send_error"`) {
+		t.Fatalf("不得把客户端断开记成写故障:\n%s", logs)
+	}
+}

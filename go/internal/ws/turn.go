@@ -238,6 +238,8 @@ type turnWriter struct {
 	// terminal 表示已发出终态事件；连接保持打开，等待下一轮。
 	terminal     bool
 	terminalType string
+	// framesSent 是本轮成功写出的帧数：写失败与取消的日志用它区分「断在开头」与「断在中途」。
+	framesSent int
 	// failed 表示本轮已因致命原因收口（错误帧已发），后续写入一律忽略。
 	failed bool
 	// continuation 非空表示本轮可保存连接局部快照；仅成功终态提交。
@@ -299,6 +301,10 @@ func (t *turnWriter) finish() {
 		t.conn.history.clear()
 		return
 	}
+	if t.isClientGone() {
+		t.abortTurn()
+		return
+	}
 	if t.sse {
 		if pending := t.splitter.takePending(); len(pending) > 0 {
 			// 收尾时残留的尾块按 Node 的做法补一个分隔后当作最后一个事件处理。
@@ -323,6 +329,28 @@ func (t *turnWriter) finish() {
 	}
 	t.sendFrame(t.completedFrameFromJSONBody())
 	t.commitContinuation()
+}
+
+// isClientGone 报告本轮是否因客户端不可达而中止。
+//
+// 本轮上下文的取消只有两个来源：客户端连接断开（连接上下文的子上下文）、本轮的写失败
+// （sendFrame 先置 failed 再取消连接上下文）。调用点都在 failed 已排除之后，故 ctx 已取消
+// 即客户端已收不到帧；runTurn 的 defer 顺序（cancel 在收口之后执行）保证收口时该判定仍有效。
+func (t *turnWriter) isClientGone() bool { return t.ctx.Err() != nil }
+
+// abortTurn 收口一个客户端已不可达的本轮：不写帧、不发错误帧、不关连接（对端已收不到），
+// 只丢弃连接局部历史并留一条低基数诊断。
+//
+// 这条路径是「缺终态」与「客户端取消」的分水岭：客户端中途断开会让数据面按中断语义提前返回，
+// 若照常走 stream_ended_without_terminal，就会把一次正常的客户端取消记成上游协议缺陷。
+func (t *turnWriter) abortTurn() {
+	t.conn.history.clear()
+	t.conn.log.Info("ws_turn_aborted", map[string]any{
+		"sessionId":  t.sessionID,
+		"reason":     "client_cancelled",
+		"framesSent": t.framesSent,
+		"terminal":   t.terminal,
+	})
 }
 
 // sendEvent 处理一个 SSE 事件块。
@@ -396,15 +424,23 @@ func (t *turnWriter) sendFrame(payload []byte) bool {
 		return false
 	}
 	if err := t.conn.writeFrame(t.ctx, payload); err != nil {
+		reason := "outbound_send_error"
+		if t.isClientGone() {
+			// 客户端已断开：这次写失败是对端不可达的结果，不是上游或服务端故障。
+			reason = "client_cancelled"
+		}
 		t.conn.log.Warn("ws_send_failed", map[string]any{
-			"reason": "outbound_send_error",
-			"error":  err.Error(),
+			"sessionId":  t.sessionID,
+			"reason":     reason,
+			"framesSent": t.framesSent,
+			"error":      err.Error(),
 		})
 		t.failed = true
 		// 写失败说明连接已不可用：取消连接上下文，让在途上游与结算按客户端中断语义收尾。
 		t.conn.cancel()
 		return false
 	}
+	t.framesSent++
 	return true
 }
 
