@@ -133,23 +133,30 @@ func isInertChatCompletionChoice(choice any) bool {
 	if finish, exists := record["finish_reason"]; exists && finish != nil {
 		return false
 	}
-	delta, exists := record["delta"]
-	if !exists {
-		return true
+	// `message` 是上游的声明式整帧快照（下游在 delta 缺席时改读它），其中带 tool_calls 等
+	// 实质字段时对下游有语义，整帧删掉就是丢数据。
+	if hasMeaningfulChoiceFields(record["message"]) {
+		return false
 	}
-	deltaRecord, ok := delta.(map[string]any)
+	return !hasMeaningfulChoiceFields(record["delta"])
+}
+
+// hasMeaningfulChoiceFields 判定 delta/message 里除 role 外是否有实质字段。
+// 非对象（含缺席、null）一律视为无实质字段。
+func hasMeaningfulChoiceFields(value any) bool {
+	fields, ok := value.(map[string]any)
 	if !ok {
-		return true
+		return false
 	}
-	for key, value := range deltaRecord {
+	for key, field := range fields {
 		if key == "role" {
 			continue
 		}
-		if hasMeaningfulJSONValue(value) {
-			return false
+		if hasMeaningfulJSONValue(field) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // hasMeaningfulJSONValue 对应 Node 的 hasMeaningfulValue。

@@ -153,9 +153,10 @@ func TestStreamFixerFiltersInertChatCompletionChunks(t *testing.T) {
 
 func TestStreamFixerKeepsMeaningfulChatCompletionChunks(t *testing.T) {
 	chunks := map[string]string{
-		"含内容":   `{"id":"chatcmpl-content","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"}}]}`,
-		"含结束原因": `{"id":"chatcmpl-finish","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
-		"含用量":   `{"id":"chatcmpl-usage","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`,
+		"含内容":     `{"id":"chatcmpl-content","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"}}]}`,
+		"含结束原因":   `{"id":"chatcmpl-finish","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		"含用量":     `{"id":"chatcmpl-usage","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`,
+		"含消息工具快照": `{"id":"chatcmpl-message-tools","object":"chat.completion.chunk","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_dummy","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]}`,
 	}
 	for name, chunk := range chunks {
 		t.Run(name, func(t *testing.T) {
