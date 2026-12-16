@@ -833,7 +833,7 @@ func (h *Handler) forward(
 	// 未接线时返回 nil，forward 整段跳过（行为与接线前逐字一致）。
 	streamOptions.OnPostCommitSlow = h.postCommitSlow(state, requestCtx)
 
-	result, err := h.forwardStream(requestCtx, pc, candidate, fwd, streamOptions, spec, state)
+	result, err := h.forwardStream(requestCtx, pc, candidate, fwd, streamOptions, spec, state, constraint)
 	h.observeSessionActivityResult(requestCtx, state, result)
 	if result == nil {
 		h.logger.Error("dataplane.forward_failed", map[string]any{"error": errorText(err)})

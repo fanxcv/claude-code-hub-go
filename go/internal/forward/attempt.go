@@ -95,6 +95,14 @@ type Deps struct {
 	Logger *logx.Logger
 	// Limits 是路径上限；零值取默认。
 	Limits Limits
+	// TransientRetryOnly 为真表示本次请求是“从竞速改走串行”的签发方锁定续写
+	// （候选被检查点约束钉在唯一一家，见 dataplane 的 checkpointConstraintOrigin）。
+	//
+	// 为何需要它：竞速在每个候选上只跑一次、不依赖同家重试，把这类请求改走串行本来只为
+	// 把“同家补试”还给它们；若一并发给串行的宽重试，就变成借道扩大发送。故本字段为真时
+	// 同家重试只承认上游结构化的临时错误帧（Failure.TransientUpstreamError），其余可重试
+	// 分类一律按“重试已耗尽”处理（照样计熔断、如实失败）。
+	TransientRetryOnly bool
 	// Rules 为 nil 时跳过错误规则匹配。
 	Rules RuleMatcher
 	// Detector 为 nil 时跳过 fake-200 检测（缺口记录在 Result.DetectorMissing）。
@@ -750,7 +758,12 @@ func forwardLoop(
 			// 同家重试只对「重试可能改变结果」的分类成立：CategoryProviderUnsupportedInput
 			// 声明的是「同一份输入再送也一样被拒」，重试只是把同一份反复送上去，故跳过重试、
 			// 直接走下面的换家分支（Category.RetriesSameProvider 是这一判断的唯一真源）。
-			if failure.Category.RetriesSameProvider() && attempt < maxAttempts {
+			//
+			// 第二道闸（Deps.TransientRetryOnly）：签发方锁定的请求从竞速改走串行后，只把
+			// 「上游结构化的临时错误帧」还给同家重试；其余分类不因“换了个转发模式”而被多发一次。
+			// 不满足时直接落到下面的「重试耗尽」分支（计熔断、换家或如实失败），不另开一条退出路。
+			if failure.Category.RetriesSameProvider() && attempt < maxAttempts &&
+				(!deps.TransientRetryOnly || failure.TransientUpstreamError) {
 				if err := deps.sleep(ctx, limits.RetryDelay); err != nil {
 					return exitWithError(&Failure{
 						Category:     CategoryClientAbort,

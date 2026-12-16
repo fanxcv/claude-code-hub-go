@@ -126,6 +126,8 @@ type checkpointTestCandidateSpec struct {
 	key         string
 	endpoints   []forward.Endpoint
 	firstByteMS int
+	// attempts 是该渠道的重试上限（含首发）；0 取 1，即禁用重试。
+	attempts int
 }
 
 type checkpointTestCandidateSource struct {
@@ -156,7 +158,10 @@ func (c *checkpointTestCandidateSource) candidate(id int64) *forward.Candidate {
 	if !ok {
 		return nil
 	}
-	attempts := 1
+	attempts := spec.attempts
+	if attempts <= 0 {
+		attempts = 1
+	}
 	endpoints := append([]forward.Endpoint(nil), spec.endpoints...)
 	return &forward.Candidate{
 		Provider: forward.Provider{
@@ -771,6 +776,146 @@ func TestCheckpointOriginFailoverAndHedgeStayOnIssuer(t *testing.T) {
 			t.Fatalf("竞速备选不得错投 B，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
 		}
 	})
+}
+
+// checkpointTestTransientFailureSSE 是上游**结构化的临时错误**：HTTP 200 的 SSE 流在提交
+// 任何有效内容之前以 response.failed + server_error 结束（门控把它判成预提交错误帧）。
+func checkpointTestTransientFailureSSE() compactTestResponse {
+	return compactTestSSE(
+		`{"type":"response.created","response":{"id":"resp_fail","status":"in_progress"}}`,
+		`{"type":"response.failed","response":{"id":"resp_fail","status":"failed","error":{"code":"server_error","message":"upstream hiccup"}}}`,
+	)
+}
+
+// checkpointTestPermanentFailureSSE 是同一位置上的**非临时**错误帧（客户端输入类）：
+// 用来钉住「补试只认 server_error 这一档结构化的临时错误」。
+func checkpointTestPermanentFailureSSE() compactTestResponse {
+	return compactTestSSE(
+		`{"type":"response.created","response":{"id":"resp_fail","status":"in_progress"}}`,
+		`{"type":"response.failed","response":{"id":"resp_fail","status":"failed","error":{"code":"invalid_request_error","message":"bad input"}}}`,
+	)
+}
+
+// checkpointTestCommittedFailureSSE 先交付一段有效内容再失败：已提交，任何补试都不发生。
+func checkpointTestCommittedFailureSSE() compactTestResponse {
+	return compactTestSSE(
+		`{"type":"response.created","response":{"id":"resp_fail","status":"in_progress"}}`,
+		`{"type":"response.output_text.delta","delta":"partial"}`,
+		`{"type":"response.failed","response":{"id":"resp_fail","status":"failed","error":{"code":"server_error","message":"after commit"}}}`,
+	)
+}
+
+// TestCheckpointOriginPinnedStreamRetriesTransientFailure 钉住「检查点把候选锁到唯一签发方」
+// 时的重试语义。
+//
+// 竞速在单签发方上不可能起第二路（选路被检查点约束拒绝），而竞速本身不做同家重试，
+// 于是「上游一次性 5xx / 预提交 server_error 帧」会把一条本可完成的续写直接打死。
+// 故此路径改走串行，且只对上述**结构化临时错误帧**在原渠道顺序补试，受 MaxRetryAttempts
+// （含首发，1 即禁用）约束：非临时错误帧、已提交的流、限次耗尽都不补试，竞速备选 B
+// 一次都不许被拨到。
+func TestCheckpointOriginPinnedStreamRetriesTransientFailure(t *testing.T) {
+	const carryItem = "sealed-retry"
+	carryBody := `{"model":"` + compactTestModel + `","stream":true,"input":[` +
+		`{"type":"compaction","encrypted_content":"` + carryItem + `"},` +
+		`{"type":"message","role":"user","content":"continue"}]}`
+
+	testCases := []struct {
+		name      string
+		failure   compactTestResponse
+		attempts  int
+		wantOK    bool
+		wantHitsA int
+		wantRetry bool
+	}{
+		{
+			name:      "transient_server_error_retries_same_issuer",
+			failure:   checkpointTestTransientFailureSSE(),
+			attempts:  2,
+			wantOK:    true,
+			wantHitsA: 3,
+			wantRetry: true,
+		},
+		{
+			name:      "retry_budget_one_disables_replay",
+			failure:   checkpointTestTransientFailureSSE(),
+			attempts:  1,
+			wantHitsA: 2,
+		},
+		{
+			name:      "non_transient_frame_not_replayed",
+			failure:   checkpointTestPermanentFailureSSE(),
+			attempts:  2,
+			wantHitsA: 2,
+		},
+		{
+			name:      "committed_content_not_replayed",
+			failure:   checkpointTestCommittedFailureSSE(),
+			attempts:  2,
+			wantOK:    true,
+			wantHitsA: 2,
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			upstreamA := newCompactTestUpstream(t, checkpointTestNormalSSE(),
+				checkpointTestCompactionJSON(carryItem), testCase.failure)
+			upstreamB := newCompactTestUpstream(t, checkpointTestNormalSSE())
+			source := &checkpointTestSource{}
+			source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
+				checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 1))
+			candidates := newCheckpointTestCandidateSource(nil)
+			candidates.set(7, checkpointTestCandidateSpec{url: upstreamA.server.URL, key: "key-a"})
+			candidates.set(8, checkpointTestCandidateSpec{url: upstreamB.server.URL, key: "key-b"})
+			handler, settler := newCheckpointTestHandler(t, source, candidates, checkpointTestDefaultAuth(), nil, true)
+
+			if recorder := checkpointTestPost(t, handler, "/v1/responses/compact", checkpointTestCompactEndpointBody(), checkpointTestClientKey); recorder.Code != http.StatusOK {
+				t.Fatalf("压缩应成功，实际 %d：%s", recorder.Code, recorder.Body.String())
+			}
+			// 压缩那一次的结算不算：下面只比较携带请求带来的增量。
+			settler.mu.Lock()
+			baselineStream := len(settler.stream)
+			baselineNonStream := len(settler.nonStream)
+			settler.mu.Unlock()
+			// 首字节阈值必须 > 0 才参与竞速；把签发方设成参与竞速、并让 B 成为选路首选，
+			// 才能证明「补试只发生在原渠道」。
+			candidates.set(7, checkpointTestCandidateSpec{
+				url: upstreamA.server.URL, key: "key-a", firstByteMS: 1, attempts: testCase.attempts,
+			})
+			candidates.set(8, checkpointTestCandidateSpec{
+				url: upstreamB.server.URL, key: "key-b", firstByteMS: 1,
+			})
+			source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 1),
+				checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
+
+			carried := checkpointTestPost(t, handler, "/v1/responses", carryBody, checkpointTestClientKey)
+			if testCase.wantOK != (carried.Code == http.StatusOK) {
+				t.Fatalf("状态码期望 200=%v，实际 %d：%s", testCase.wantOK, carried.Code, carried.Body.String())
+			}
+			if upstreamA.hitCount() != testCase.wantHitsA || upstreamB.hitCount() != 0 {
+				t.Fatalf("原渠道命中应为 %d、竞速备选零命中，实际 A=%d B=%d",
+					testCase.wantHitsA, upstreamA.hitCount(), upstreamB.hitCount())
+			}
+
+			settler.mu.Lock()
+			streamSettled := append([]forward.StreamOutcome(nil), settler.stream[baselineStream:]...)
+			nonStreamSettled := append([]settledNonStream(nil), settler.nonStream[baselineNonStream:]...)
+			settler.mu.Unlock()
+			if len(streamSettled)+len(nonStreamSettled) != 1 {
+				t.Fatalf("终态必须只结算一次，实际 stream=%d nonStream=%d", len(streamSettled), len(nonStreamSettled))
+			}
+			if testCase.wantRetry {
+				if len(streamSettled) != 1 {
+					t.Fatalf("补试成功应经流式结算缝落一次，实际 stream=%d", len(streamSettled))
+				}
+				attempts := streamSettled[0].Attempts
+				if len(attempts) != 2 ||
+					attempts[0].Reason != forward.ReasonRetryFailed ||
+					attempts[1].Reason != forward.ReasonRequestSuccess {
+					t.Fatalf("补试须留下两次真实留痕（失败 + 成功），实际 %+v", attempts)
+				}
+			}
+		})
+	}
 }
 
 type checkpointTestScriptedResponse struct {

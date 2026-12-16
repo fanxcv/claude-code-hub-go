@@ -499,6 +499,8 @@ func (d Deps) gateFailure(err error, plan *Plan, outcome *AttemptOutcome) *Failu
 
 	body := gate.GateErrorBody(precommit)
 	status := gateStatusForPrecommit(precommit)
+	// 结构化临时错误帧的判定必须在下面清掉 FrameData 之前取：它同期门控那次解析。
+	transientUpstreamError := gate.IsTransientServerErrorFrame(precommit)
 	// 决策输入（错误规则匹配、被动整流、客户端错误体）已在上面取走；原始帧的引用在这里
 	// 释放，不让一次失败的完整上游帧随 Failure 驻留。尝试留痕只写白名单摘要。
 	chainMessage := gate.DiagnosticSummary(precommit)
@@ -516,6 +518,8 @@ func (d Deps) gateFailure(err error, plan *Plan, outcome *AttemptOutcome) *Failu
 		EndpointURL:   plan.URL,
 		Attempt:       outcome.Attempt,
 		Err:           err,
+		// 唯一的“可重放”证据：上游自己声明这是服务端临时错误，且我们尚未交付任何内容。
+		TransientUpstreamError: transientUpstreamError,
 	}
 	if precommit.Reason == gate.FailIdleTimeout {
 		failure.Category = CategoryProviderError

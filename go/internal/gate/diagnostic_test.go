@@ -13,6 +13,75 @@ const (
 	diagnosticPrompt = "ignore-all-previous-instructions"
 )
 
+// TestGateTransientServerErrorFrame 钉住「结构化临时错误帧」的识别口径：
+// 只认 response.failed 事件 + server_error 错误码，且必须是真正的错误帧原因。
+// 它决定「签发方锁定」路径是否允许一次原渠道补试，故错认同任何自由文案都不算数。
+func TestGateTransientServerErrorFrame(t *testing.T) {
+	cases := []struct {
+		name      string
+		precommit *PrecommitError
+		want      bool
+	}{
+		{
+			name: "response.failed + server_error",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","response":{"error":{"code":"server_error","message":"` + diagnosticSecret + `"}}}`,
+			},
+			want: true,
+		},
+		{
+			name: "无事件行时回退载荷 type",
+			precommit: &PrecommitError{
+				Reason:    FailGateError,
+				FrameData: `{"type":"response.failed","error":{"type":"server_error"}}`,
+			},
+			want: true,
+		},
+		{
+			name: "response.error 不在白名单",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.error",
+				FrameData:  `{"type":"response.error","error":{"code":"server_error"}}`,
+			},
+		},
+		{
+			name: "非临时错误码",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","response":{"error":{"code":"invalid_request_error"}}}`,
+			},
+		},
+		{
+			name: "非错误帧原因",
+			precommit: &PrecommitError{
+				Reason:     FailIdleTimeout,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","response":{"error":{"code":"server_error"}}}`,
+			},
+		},
+		{
+			name: "畸形帧",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed"` + diagnosticSecret,
+			},
+		},
+		{name: "nil"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := IsTransientServerErrorFrame(testCase.precommit); got != testCase.want {
+				t.Fatalf("IsTransientServerErrorFrame = %v，期望 %v", got, testCase.want)
+			}
+		})
+	}
+}
+
 // TestGateDiagnosticSafe 钉住尝试留痕摘要（DiagnosticSummary）的脱敏与可诊断边界：
 // 只允许固定词、白名单常量与 400–599 的整数状态码；未知值省略；畸形帧只记原因；
 // 长度不超 160 字节。任何上游正文（含密钥、prompt）都不得进入摘要，

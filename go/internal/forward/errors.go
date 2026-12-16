@@ -234,6 +234,12 @@ type Failure struct {
 	// 记成供应商故障，会让客户端重试把健康供应商的熔断器打开。判定口径见
 	// gate.IsRequestScopedGateFailure。
 	RequestScoped bool
+	// TransientUpstreamError 为真表示失败来自上游**结构化的临时错误帧**：门控提交前收到
+	// response.failed 且错误码为 server_error（判据见 gate.IsTransientServerErrorFrame）。
+	//
+	// 它不是“可重试分类”之外的另一套分类，而是「同一个请求换一次可能就成」的上游自述。
+	// 唯一的读方是 Deps.TransientRetryOnly 路径上的同家补试判定——其余路径不看这个字段。
+	TransientUpstreamError bool
 
 	ProviderID   int64
 	ProviderName string

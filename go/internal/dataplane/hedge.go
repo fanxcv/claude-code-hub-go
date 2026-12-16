@@ -84,6 +84,11 @@ func clampLegacyHedgeMaxInFlight(value int) int {
 }
 
 // forwardStream 按竞速条件二选一：开启走 ForwardStreamHedge，否则走 ForwardStream。
+//
+// 竞速对**签发方锁定**的续写没有意义：检查点把候选钉在唯一一家（见 checkpointConstraintOrigin），
+// 而竞速只换候选、从不重试同一家，于是这类请求第二路永远起不来、失败也一次就打死。
+// 故锁定请求一律走串行，把同家重试还给既有机制；但只放行结构化临时错误帧
+// （Deps.TransientRetryOnly），不得借道扩大发送。
 func (h *Handler) forwardStream(
 	ctx context.Context,
 	pc *pctx.Context,
@@ -92,9 +97,17 @@ func (h *Handler) forwardStream(
 	options forward.StreamOptions,
 	spec routeSpec,
 	state *RequestState,
+	constraint checkpointConstraint,
 ) (*forward.StreamResult, error) {
 	hedge, enabled := h.hedgeDecision(ctx, spec, deps, candidate, state)
 	if !enabled {
+		return forward.ForwardStream(ctx, pc, candidate, deps, options)
+	}
+	if constraint.kind == checkpointConstraintOrigin {
+		deps.TransientRetryOnly = true
+		h.logger.Debug("dataplane.hedge_skipped_issuer_pinned", map[string]any{
+			"providerId": constraint.origin.providerID,
+		})
 		return forward.ForwardStream(ctx, pc, candidate, deps, options)
 	}
 	h.logger.Debug("dataplane.hedge_enabled", map[string]any{

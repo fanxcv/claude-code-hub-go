@@ -95,6 +95,23 @@ func diagnosticEvent(event string, record map[string]any) string {
 	return effective
 }
 
+// IsTransientServerErrorFrame 报告门控失败是否来自上游**结构化的临时错误帧**：
+// response.failed 事件且错误码为 server_error。
+//
+// 为什么只认这一档：它唯一的使用方是「签发方锁定」串行路径上的一次原渠道补试
+// （见 forward.Deps.TransientRetryOnly），多认一档就多一类会被重放的请求。判据全部来自
+// 结构（事件名 + 白名单错误码），不匹配任何自由文案——“临时”由上游自己声明，不是我们猜的。
+func IsTransientServerErrorFrame(e *PrecommitError) bool {
+	if e == nil || e.Reason != FailGateError {
+		return false
+	}
+	record, ok := parseJSONRecord(e.FrameData)
+	if !ok {
+		return false
+	}
+	return effectiveEventName(e.FrameEvent, record) == "response.failed" && diagnosticCode(record) == "server_error"
+}
+
 // diagnosticCode 按固定路径取首个命中白名单的错误码。
 func diagnosticCode(record map[string]any) string {
 	for _, path := range [...]string{
