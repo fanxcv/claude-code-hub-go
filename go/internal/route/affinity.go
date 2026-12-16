@@ -344,8 +344,7 @@ func extractOpenAIChat(body map[string]any) *extractedConversation {
 	return &extractedConversation{sysSegments: segments, messages: out}
 }
 
-// responseCompactionTrigger 是远程压缩的控制项类型：请求把「请就地压缩这段历史」写在 input 末项。
-// 它是控制信号而不是对话内容，故不进指纹（判据见 extractResponses 内的跳过分支）。
+// responseCompactionTrigger 是远程压缩的末项控制项，与 dataplane 的 hasCompactionTrigger 同口径。
 const responseCompactionTrigger = "compaction_trigger"
 
 func extractResponses(body map[string]any) *extractedConversation {
@@ -367,7 +366,7 @@ func extractResponses(body map[string]any) *extractedConversation {
 	case string:
 		out = append(out, normalizedMessage{bytes: sep + "user" + sep + "text:" + typed})
 	case []any:
-		for _, raw := range typed {
+		for index, raw := range typed {
 			item, ok := raw.(map[string]any)
 			if !ok {
 				continue
@@ -376,10 +375,9 @@ func extractResponses(body map[string]any) *extractedConversation {
 			if itemType == "" {
 				itemType = "message"
 			}
-			// 压缩控制项不是对话消息：它的载荷对同一段历史恒等，计入指纹只会把 tip 推到
-			// 一个此后不会重现的合成边界上（写回落空、查找白丢一个可用历史键）。跳过它之后，
-			// 压缩请求（input 即本会话完整历史）的 tip 与同一段历史的普通请求逐字节相同。
-			if itemType == responseCompactionTrigger {
+			// 只有末项是控制信号：它不计入指纹，否则 tip 会落到此后不会重现的合成边界上；
+			// 中间出现的同名条目属于真实历史，照常入指纹。
+			if index == len(typed)-1 && itemType == responseCompactionTrigger {
 				continue
 			}
 			parts := []string{sep}
