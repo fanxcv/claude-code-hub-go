@@ -2,7 +2,6 @@ package dataplane
 
 import (
 	"context"
-	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -105,7 +104,7 @@ func (h *Handler) forwardStream(
 		return forward.ForwardStream(ctx, pc, candidate, deps, options)
 	}
 	if constraint.kind == checkpointConstraintOrigin {
-		if !lockedContinuationReplaySafe(spec, deps) {
+		if !constraint.replaySafe {
 			// 不可安全重放的锁定续写（压缩生成、托管副作用工具等）留在竞速路径上：
 			// 它本来就只发一次，不能因为改走串行而被补发。
 			return forward.ForwardStreamHedge(ctx, pc, candidate, deps, options, hedge)
@@ -123,47 +122,14 @@ func (h *Handler) forwardStream(
 	return forward.ForwardStreamHedge(ctx, pc, candidate, deps, options, hedge)
 }
 
-// lockedContinuationReplaySafe 判定一条签发方锁定续写能否安全地再次发送。
+// requestsHostedTool 报告正文里是否可能出现服务端执行或无法确认的工具：重放这类请求会让上游
+// 重复产生外部副作用，故一律不扩大重放。
 //
-// 只有普通 /v1/responses（压缩端点与末尾 compaction_trigger 都不算）、正文可解析、
-// 且未声明托管/外部副作用工具时才成立：这类请求重放一遍只是让上游重读同一份检查点与
-// 相同输入，不会重复执行服务端工具。其余情形（压缩生成、web_search / mcp /
-// code_interpreter 等托管工具、mcp_approval_response 这类批准动作）保持「只发一次」的
-// 既有语义——没给客户端首字节并不等于重放安全。
-func lockedContinuationReplaySafe(spec routeSpec, deps forward.Deps) bool {
-	if strings.ToLower(spec.Path) != "/v1/responses" || !deps.Facts.Client.HasBody {
-		return false
-	}
-	var tree map[string]any
-	if json.Unmarshal(deps.Facts.Client.Body, &tree) != nil || tree == nil {
-		return false
-	}
-	return !hasCompactionTrigger(tree) && !requestsHostedTool(tree)
-}
-
-// hostedToolTypes 是服务端执行、重放可能重复产生外部副作用的工具类型
-// （与 convert 的「非 function 工具」分档同源：托管执行类与远程 MCP）。
-var hostedToolTypes = map[string]bool{
-	"mcp":                  true,
-	"mcp_call":             true,
-	"mcp_list_tools":       true,
-	"mcp_approval_request": true,
-	"web_search":           true,
-	"web_search_call":      true,
-	"web_search_preview":   true,
-	"file_search":          true,
-	"file_search_call":     true,
-	"web_fetch":            true,
-	"code_execution":       true,
-	"code_interpreter":     true,
-	"computer_use":         true,
-	"computer_use_preview": true,
-	"url_context":          true,
-	"image_generation":     true,
-}
-
+// 判据是**允许清单**：没有工具、或工具全是已知的本地 function 才安全。未知类型、非对象条目、
+// 带嵌套 tools 的畸形结构一律按不安全处理——原先的托管类型禁止清单恰好漏掉了这些形态，
+// 把它们当成了可重放。
 func requestsHostedTool(tree map[string]any) bool {
-	if toolListHasHostedTool(tree["tools"]) {
+	if raw, present := tree["tools"]; present && !localFunctionToolsOnly(raw) {
 		return true
 	}
 	input, _ := tree["input"].([]any)
@@ -176,7 +142,7 @@ func requestsHostedTool(tree map[string]any) bool {
 		case "mcp_approval_response":
 			return true
 		case "additional_tools":
-			if toolListHasHostedTool(item["tools"]) {
+			if tools, present := item["tools"]; !present || !localFunctionToolsOnly(tools) {
 				return true
 			}
 		}
@@ -184,7 +150,8 @@ func requestsHostedTool(tree map[string]any) bool {
 	return false
 }
 
-func toolListHasHostedTool(raw any) bool {
+// localFunctionToolsOnly 报告工具列表是否「全部是已知的本地 function 工具」。
+func localFunctionToolsOnly(raw any) bool {
 	tools, ok := raw.([]any)
 	if !ok {
 		return false
@@ -192,14 +159,17 @@ func toolListHasHostedTool(raw any) bool {
 	for _, entry := range tools {
 		tool, ok := entry.(map[string]any)
 		if !ok {
-			continue
+			return false
 		}
-		kind, _ := tool["type"].(string)
-		if hostedToolTypes[kind] {
-			return true
+		if kind, _ := tool["type"].(string); kind != "function" {
+			return false
+		}
+		// 本地 function 工具没有子工具：出现嵌套 tools 即形态未知，按不安全处理。
+		if _, nested := tool["tools"]; nested {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // slowProbeTarget 报告本次请求是否为**低速隔离的探针**，是则给出被探的渠道 id。

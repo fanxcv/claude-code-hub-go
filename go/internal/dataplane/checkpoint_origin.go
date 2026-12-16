@@ -240,6 +240,10 @@ const (
 type checkpointConstraint struct {
 	kind   checkpointConstraintKind
 	origin checkpointOrigin
+	// replaySafe 记录这条锁定续写的正文能否安全地再次发送（口径见
+	// checkpointContinuationReplaySafe）。默认 false：不确定即按不可重放处理——放行一次不安全的
+	// 重放会让上游重复执行服务端工具，代价远高于少补试一次。
+	replaySafe bool
 }
 
 func (c checkpointConstraint) active() bool {
@@ -556,7 +560,22 @@ func (h *Handler) calculateCheckpointConstraint(state *RequestState, body *bodyA
 			return checkpointConstraint{kind: checkpointConstraintConflict}
 		}
 	}
+	if constraint.kind == checkpointConstraintOrigin {
+		constraint.replaySafe = checkpointContinuationReplaySafe(state.PC.Path(), tree)
+	}
 	return constraint
+}
+
+// checkpointContinuationReplaySafe 判定一条签发方锁定续写能否安全地再次发送。
+//
+// 只在普通 /v1/responses（压缩端点与末尾 compaction_trigger 都不算）且正文未声明托管/外部
+// 副作用工具时成立。判定必须在这一处做一次并压成 bool：正文树在转发前就被释放
+// （body.releaseTree），转发层若要再判一次就得把整个大请求重新解析一遍。
+func checkpointContinuationReplaySafe(path string, tree map[string]any) bool {
+	if !strings.EqualFold(egress.NormalizePath(path), "/v1/responses") {
+		return false
+	}
+	return !hasCompactionTrigger(tree) && !requestsHostedTool(tree)
 }
 
 func (h *Handler) rejectCheckpointConstraint(

@@ -89,6 +89,31 @@ func TestGateTransientServerErrorFrame(t *testing.T) {
 			},
 		},
 		{
+			name: "未知 code 与 server_error 冲突",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","response":{"error":{"code":"server_error"}},"error":{"code":"upstream_shed_beta"}}`,
+			},
+		},
+		{
+			name: "显式 4xx 状态不算临时",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","response":{"error":{"code":"server_error","status_code":404}}}`,
+			},
+		},
+		{
+			name: "显式 5xx 状态仍算临时",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","response":{"error":{"code":"server_error","status_code":503}}}`,
+			},
+			want: true,
+		},
+		{
 			name: "response.error 不在白名单",
 			precommit: &PrecommitError{
 				Reason:     FailGateError,

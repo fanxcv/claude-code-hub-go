@@ -101,7 +101,8 @@ type Deps struct {
 	// 为何需要它：竞速在每个候选上只跑一次、不依赖同家重试，把这类请求改走串行本来只为
 	// 把“同家补试”还给它们；若一并发给串行的宽重试，就变成借道扩大发送。故本字段为真时
 	// 同家重试只承认上游结构化的临时错误帧（Failure.TransientUpstreamError），其余可重试
-	// 分类一律按“重试已耗尽”处理（照样计熔断、如实失败）。
+	// 分类一律按“重试已耗尽”处理（照样计熔断、如实失败）；被动整流同属“同一家再发一次”的
+	// 借道，本字段为真时一并停用。
 	TransientRetryOnly bool
 	// Rules 为 nil 时跳过错误规则匹配。
 	Rules RuleMatcher
@@ -726,9 +727,10 @@ func forwardLoop(
 			//
 			// 原始透传短路：它的契约是「不重试、不切换」，整流器的同供应商重试与之相冲，
 			// 故对 skipRetryAndSwitch 不做被动整流（Node 侧无此分支，属有意的 Go 侧限制）。
-			// 锁定路径（TransientRetryOnly）在预算用尽时同样不整流：整流器唯一的出路是再发一次，
-			// 而本路径的发送总量是硬上限（见 transientRetryOnlyMaxAttempts），不得借道扩预算。
-			if !skipRetryAndSwitch && (!deps.TransientRetryOnly || attempt < maxAttempts) {
+			// 锁定路径（TransientRetryOnly）完全不整流：整流器唯一的出路是「同一供应商再发一次」，
+			// 而本路径只因上游结构化的临时错误帧补试（见下面的第二道闸）；让整流器借道会把首次
+			// 非临时错误也变成一次额外发送，超出该路径的发送总量硬上限。
+			if !skipRetryAndSwitch && !deps.TransientRetryOnly {
 				rectified := deps.applyReactiveRectifier(ctx, current.Provider, failure, &rectifier, attempt)
 				if rectified.Matched && !rectified.Applied {
 					// already_retried / not_applicable：Node 归为不可重试的客户端错误并直接终止

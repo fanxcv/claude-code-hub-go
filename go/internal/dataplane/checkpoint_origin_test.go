@@ -896,6 +896,35 @@ func TestCheckpointOriginPinnedStreamRetriesTransientFailure(t *testing.T) {
 			wantHitsA: 3,
 			wantRetry: true,
 		},
+		{
+			name: "unknown_tool_type_not_replayed",
+			body: `{"model":"` + compactTestModel + `","stream":true,"input":[` +
+				`{"type":"compaction","encrypted_content":"` + carryItem + `"},` +
+				`{"type":"message","role":"user","content":"continue"}],` +
+				`"tools":[{"type":"future_hosted_tool"}]}`,
+			failure:   checkpointTestTransientFailureSSE(),
+			attempts:  10,
+			wantHitsA: 2,
+		},
+		{
+			name: "nested_tools_under_function_not_replayed",
+			body: `{"model":"` + compactTestModel + `","stream":true,"input":[` +
+				`{"type":"compaction","encrypted_content":"` + carryItem + `"},` +
+				`{"type":"message","role":"user","content":"continue"}],` +
+				`"tools":[{"type":"function","name":"lookup","tools":[{"type":"web_search"}]}]}`,
+			failure:   checkpointTestTransientFailureSSE(),
+			attempts:  10,
+			wantHitsA: 2,
+		},
+		{
+			name: "additional_tools_hosted_not_replayed",
+			body: `{"model":"` + compactTestModel + `","stream":true,"input":[` +
+				`{"type":"compaction","encrypted_content":"` + carryItem + `"},` +
+				`{"type":"additional_tools","tools":[{"type":"mcp"}]}]}`,
+			failure:   checkpointTestTransientFailureSSE(),
+			attempts:  10,
+			wantHitsA: 2,
+		},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {

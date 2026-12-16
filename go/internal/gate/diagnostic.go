@@ -116,6 +116,11 @@ func IsTransientServerErrorFrame(e *PrecommitError) bool {
 	if explicitServerErrorCode(record) != "server_error" {
 		return false
 	}
+	// 显式声明的 HTTP 状态与之矛盾时以它为准：上游自己说了 4xx（而 error.code 的数值
+	// 写法也是 Gemini 的状态码位），就不是服务端临时故障，不得触发同家补试。
+	if status := diagnosticUpstreamStatus(record); status >= 400 && status < 500 {
+		return false
+	}
 	// 显式声明的错误类型与之相反时按冲突处理（保守侧：不重放）。
 	for _, path := range [...]string{"response.error.type", "error.type"} {
 		if declared, ok := ResolvePath(record, path).(string); ok {
@@ -150,18 +155,19 @@ func transientFailedEvent(event string, record map[string]any) bool {
 }
 
 // explicitServerErrorCode 只从显式 code 字段取错误码（不含 type / status 回退）；
-// 两个 code 字段相互矛盾时视为不可认定。
+// 任一 code 字段取到的值不是 server_error（含白名单外的未知值）即视为两个字段相互矛盾，
+// 一律返回空——只跳过不认识的 code 会让「未知 code + 另一路 server_error」被当成临时错误。
 func explicitServerErrorCode(record map[string]any) string {
 	found := ""
 	for _, path := range [...]string{"response.error.code", "error.code"} {
 		code, ok := ResolvePath(record, path).(string)
-		if !ok || !diagnosticCodes[code] {
+		if !ok {
 			continue
 		}
-		if code != "server_error" {
+		if strings.TrimSpace(code) != "server_error" {
 			return ""
 		}
-		found = code
+		found = "server_error"
 	}
 	return found
 }
