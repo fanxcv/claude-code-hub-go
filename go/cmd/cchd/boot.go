@@ -490,7 +490,7 @@ func runWith(rootCtx context.Context, options startup) error {
 		plane, debugErr := options.OpenDebugPlane(debugOptions{
 			Cfg:        cfg,
 			Logger:     logger,
-			Collectors: newDebugCollectors(storePools),
+			Collectors: append(newDebugCollectors(storePools), newTransportCollector()),
 		})
 		if debugErr != nil {
 			logger.Error("debug_plane_unavailable", map[string]any{

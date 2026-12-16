@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/config"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/transportstats"
 )
 
 // debugConfig 按给定环境变量装载配置；地址固定为回环上的空闲端口，避免与生产/其它用例撞端口。
@@ -122,6 +124,66 @@ func TestOpenDebugPlaneEnabledServesMetrics(t *testing.T) {
 func TestNewDebugCollectorsWithoutPools(t *testing.T) {
 	if got := newDebugCollectors(nil); got != nil {
 		t.Fatalf("无连接池时应返回 nil，收到 %v", got)
+	}
+}
+
+// TestTransportCollectorLandsInMetrics 钉住传输累计计数真的经剖析面输出。
+func TestTransportCollectorLandsInMetrics(t *testing.T) {
+	transportstats.RecordNativeDelta("delta")
+	cfg := debugConfig(t, map[string]string{
+		"PORT":                 "23112",
+		"CCH_PPROF_ENABLED":    "true",
+		"CCH_PPROF_BLOCK_RATE": "0",
+	})
+	plane, err := openDebugPlane(debugOptions{
+		Cfg:        cfg,
+		Logger:     logx.New(io.Discard),
+		Collectors: append(newDebugCollectors(nil), newTransportCollector()),
+	})
+	if err != nil {
+		t.Fatalf("起剖析面失败: %v", err)
+	}
+	defer func() { _ = plane.Close(context.Background()) }()
+
+	status, body := debugGet(t, "http://"+plane.Addr()+"/debug/metrics")
+	if status != http.StatusOK {
+		t.Fatalf("指标端点应为 200，收到 %d", status)
+	}
+	var payload struct {
+		Collectors map[string]map[string]any `json:"collectors"`
+	}
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
+		t.Fatalf("指标不是可解析 JSON: %v", err)
+	}
+	transport, ok := payload.Collectors["transport"]
+	if !ok {
+		t.Fatalf("指标缺少 transport 段（收集器没接上？）: %s", body)
+	}
+	nativeDelta, ok := transport["nativeDelta"].(map[string]any)
+	if !ok {
+		t.Fatalf("transport 应含 nativeDelta 段，收到 %v", transport)
+	}
+	if delta, ok := nativeDelta["delta"].(float64); !ok || delta < 1 {
+		t.Fatalf("nativeDelta.delta 应至少为 1，收到 %v", nativeDelta["delta"])
+	}
+	if _, ok := transport["http"].(map[string]any); !ok {
+		t.Fatalf("transport 应含 http 段，收到 %v", transport)
+	}
+}
+
+var transportCollectorWiring = regexp.MustCompile(`(?m)^\s*Collectors:\s+append\(newDebugCollectors\(storePools\), newTransportCollector\(\)\),\s*$`)
+
+// TestTransportCollectorProductionWiringNail 钉住 boot 的剖析面装配真的带上传输收集器。
+//
+// 与 ws_wiring_nail_test 同一套做法：装配需要真库，没有用例能走到 boot 的这一行；
+// 摘掉它只会让 transport 指标在生产上静默缺席。
+func TestTransportCollectorProductionWiringNail(t *testing.T) {
+	source, err := os.ReadFile("boot.go")
+	if err != nil {
+		t.Fatalf("读 boot.go 失败: %v", err)
+	}
+	if !transportCollectorWiring.Match(source) {
+		t.Fatalf("boot.go 的剖析面装配里找不到 newTransportCollector()：生产上 transport 指标会静默缺席")
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"github.com/fanxcv/claude-code-hub-go/go/internal/debugapi"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/store"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/transportstats"
 )
 
 // debugOptions 是剖析面的装配输入。
@@ -31,6 +32,13 @@ func openDebugPlane(options debugOptions) (*debugapi.Plane, error) {
 		BlockProfileRate:     options.Cfg.Pprof.BlockProfileRate,
 		MutexProfileFraction: options.Cfg.Pprof.MutexProfileFraction,
 	})
+}
+
+// newTransportCollector 把出站传输的进程内累计计数汇进指标面。
+//
+// 与 dbPool 分开：池读数依赖 DB 装配，传输计数不依赖任何外部依赖，故未装配池时也要出现。
+func newTransportCollector() debugapi.Collector {
+	return debugapi.Collector{Name: "transport", Collect: transportstats.Snapshot}
 }
 
 // newDebugCollectors 把连接池的既有计数器汇进指标面。

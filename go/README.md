@@ -85,6 +85,20 @@ go build ./cmd/cchd
 
 重定向或多跳取连接时只记录最后一次；日志不含 URL、请求 ID 或请求头。
 
+## 传输累计指标
+
+`LOG_LEVEL=info` 下不逐请求记日志，但可从剖析面的 `/debug/metrics`（需 `CCH_PPROF_ENABLED=true`，
+只绑回环）读取 `collectors.transport` 的进程内累计计数。维度固定，不含用户、模型、凭据、渠道、
+URL、会话或正文：
+
+- `http.h1|h2.reused|new|unknown`：真实拿到响应的出站 HTTP 请求，按响应协议与实际 `GotConn`
+  观测分档；`unknown` 表示没拿到观测（不猜成新建），失败请求不计；
+- `ws.http|websocket.reused|new|downgraded|uncertain`：上游 WS 按入站传输分开计。`reused`/`new`
+  是成功建连时的连接来源；`downgraded` 是已发起握手但未走成并回落 HTTP；`uncertain` 是请求帧
+  已发出但结果不确定（不再重放）。未发起握手（资格不成立、端点缓存、上下文取消）不计回落；
+- `nativeDelta.delta|full|miss`：native delta 的发送选择。`delta` 只表示选择了增量并已发出，
+  **不代表上游接受**；`miss` 表示首帧被拒后在同一连接重发全量，**不是额外一次请求**。
+
 ## 环境变量
 
 沿用上游既有变量，[.env.example](../.env.example) 是唯一真源；Go 侧只新增下面这组（不进 env 契约，

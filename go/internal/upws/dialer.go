@@ -14,6 +14,7 @@ import (
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/dial"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/transportstats"
 )
 
 // Downgrade 是「本可走上游 WS、为什么没走成」的事实，取值域逐字对齐 Node 的
@@ -488,6 +489,7 @@ func (d *Dialer) recoverNativeDeltaFull(ctx context.Context, conn *websocket.Con
 }
 
 func (d *Dialer) logNativeDelta(outcome, reason string, size int, providerID int64) {
+	transportstats.RecordNativeDelta(outcome)
 	if d.options.Logger == nil {
 		return
 	}

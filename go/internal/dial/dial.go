@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/transportstats"
 )
 
 // DefaultTimeout 是 Options 各超时字段为 0 时使用的兜底值，与 Node 侧环境变量默认值一致。
@@ -235,6 +236,7 @@ func (c *Client) attempt(ctx context.Context, request Request, client *http.Clie
 }
 
 func (c *Client) logHTTPTransport(response *http.Response, facts *httpTransportFacts) {
+	transportstats.RecordHTTPResponse(response.Proto, facts.connState())
 	if c.options.Logger == nil {
 		return
 	}
@@ -279,6 +281,18 @@ func (f *httpTransportFacts) trace() *httptrace.ClientTrace {
 			f.mu.Unlock()
 		},
 	}
+}
+
+func (f *httpTransportFacts) connState() transportstats.HTTPConnState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.gotConn {
+		return transportstats.HTTPConnUnknown
+	}
+	if f.reused {
+		return transportstats.HTTPConnReused
+	}
+	return transportstats.HTTPConnNew
 }
 
 func (f *httpTransportFacts) appendFields(fields map[string]any) {

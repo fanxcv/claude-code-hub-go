@@ -14,6 +14,7 @@ import (
 	"github.com/fanxcv/claude-code-hub-go/go/internal/dial"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/egress"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/pctx"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/transportstats"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/upws"
 )
 
@@ -198,6 +199,7 @@ func (d Deps) wsAttemptChecked(
 	facts := &AttemptWSFacts{ClientTransport: clientTransport}
 	switch {
 	case result.Response != nil:
+		transportstats.RecordWSConnected(wsClient, result.Reused)
 		facts.Attempted = true
 		facts.Connected = true
 		facts.Reused = result.Reused
@@ -210,6 +212,7 @@ func (d Deps) wsAttemptChecked(
 		return result.Response, attemptPlan, nil
 	case result.Uncertain:
 		// 请求帧已开始发出但结果不确定：既不能重试新连接，也不能降级 HTTP 重放。
+		transportstats.RecordWSUncertain(wsClient)
 		facts.Attempted = true
 		facts.Reused = result.Reused
 		facts.ConnectMS = result.ConnectMS
@@ -234,6 +237,7 @@ func (d Deps) wsAttemptChecked(
 			Err:          result.Err,
 		}
 	case result.Attempted && ctx.Err() == nil:
+		transportstats.RecordWSDowngraded(wsClient)
 		facts.Attempted = true
 		facts.DowngradedToHTTP = true
 		facts.DowngradeReason = string(result.Reason)
