@@ -186,6 +186,28 @@ func TestForwardReactiveRectifierStopsAfterOneRetry(t *testing.T) {
 	}
 }
 
+// TestForwardTransientRetryOnlyRectifierCannotExpandBudget 钉住「签发方锁定」路径的发送总量
+// 硬上限：整流器命中也不能把配置为 1（禁用补试）的预算扩到两次发送。
+func TestForwardTransientRetryOnlyRectifierCannotExpandBudget(t *testing.T) {
+	trigger := `{"error":{"message":"thinking options type cannot be disabled when reasoning_effort is set"}}`
+	server := newRecordingServer(t, []int{http.StatusBadRequest}, []string{trigger})
+
+	body := `{"model":"claude-sonnet-4-5-20250929","thinking":{"type":"disabled"},"output_config":{"effort":"max"},"messages":[{"role":"user","content":"ping"}]}`
+	deps := Deps{
+		Dial:               newTestDial(t),
+		Facts:              PlanFacts{Client: newClaudeRequest(body)},
+		Limits:             Limits{RetryDelay: time.Millisecond},
+		TransientRetryOnly: true,
+	}
+
+	if _, err := Forward(context.Background(), nil, newTestCandidate(1, "供应商甲", server.URL, 1), deps); err == nil {
+		t.Fatal("400 应失败")
+	}
+	if hits := len(server.received(t)); hits != 1 {
+		t.Fatalf("上限 1 时整流器不得借道多发，实际 %d 次上游调用", hits)
+	}
+}
+
 // TestForwardBillingHeaderRectifierStripsSystemBeforeSend 断言主动型 billing header 整流：
 // 只按供应商类型（claude 系）门控，不等上游报错，发送前剥离 system 里的计费头文本块。
 func TestForwardBillingHeaderRectifierStripsSystemBeforeSend(t *testing.T) {

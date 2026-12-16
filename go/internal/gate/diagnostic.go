@@ -96,11 +96,12 @@ func diagnosticEvent(event string, record map[string]any) string {
 }
 
 // IsTransientServerErrorFrame 报告门控失败是否来自上游**结构化的临时错误帧**：
-// response.failed 事件且错误码为 server_error。
+// response.failed 事件且错误码字段显式等于 server_error。
 //
-// 为什么只认这一档：它唯一的使用方是「签发方锁定」串行路径上的一次原渠道补试
-// （见 forward.Deps.TransientRetryOnly），多认一档就多一类会被重放的请求。判据全部来自
-// 结构（事件名 + 白名单错误码），不匹配任何自由文案——“临时”由上游自己声明，不是我们猜的。
+// 只认显式 code 字段：error.type / error.status 是别的字段（自由类型名与 Gemini 的状态名），
+// 拿它们当 code 会把永久错误读成临时错误。事件名、载荷 type/status 与显式错误类型的任何
+// 冲突一律不认——本函数唯一的用途是放行一次原渠道重放（forward.Deps.TransientRetryOnly），
+// 认错一档就多发一次不可安全重放的请求。
 func IsTransientServerErrorFrame(e *PrecommitError) bool {
 	if e == nil || e.Reason != FailGateError {
 		return false
@@ -109,7 +110,60 @@ func IsTransientServerErrorFrame(e *PrecommitError) bool {
 	if !ok {
 		return false
 	}
-	return effectiveEventName(e.FrameEvent, record) == "response.failed" && diagnosticCode(record) == "server_error"
+	if !transientFailedEvent(e.FrameEvent, record) {
+		return false
+	}
+	if explicitServerErrorCode(record) != "server_error" {
+		return false
+	}
+	// 显式声明的错误类型与之相反时按冲突处理（保守侧：不重放）。
+	for _, path := range [...]string{"response.error.type", "error.type"} {
+		if declared, ok := ResolvePath(record, path).(string); ok {
+			if trimmed := strings.TrimSpace(declared); trimmed != "" && trimmed != "server_error" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// transientFailedEvent 判定这一帧自称且仅自称「response.failed」。
+func transientFailedEvent(event string, record map[string]any) bool {
+	kind, _ := record["type"].(string)
+	kind = strings.TrimSpace(kind)
+	if kind != "" && kind != "response.failed" {
+		return false
+	}
+	if trimmed := strings.TrimSpace(event); trimmed != "" {
+		if trimmed != "response.failed" {
+			return false
+		}
+	} else if kind == "" {
+		return false
+	}
+	if status, ok := ResolvePath(record, "response.status").(string); ok {
+		if trimmed := strings.TrimSpace(status); trimmed != "" && trimmed != "failed" {
+			return false
+		}
+	}
+	return true
+}
+
+// explicitServerErrorCode 只从显式 code 字段取错误码（不含 type / status 回退）；
+// 两个 code 字段相互矛盾时视为不可认定。
+func explicitServerErrorCode(record map[string]any) string {
+	found := ""
+	for _, path := range [...]string{"response.error.code", "error.code"} {
+		code, ok := ResolvePath(record, path).(string)
+		if !ok || !diagnosticCodes[code] {
+			continue
+		}
+		if code != "server_error" {
+			return ""
+		}
+		found = code
+	}
+	return found
 }
 
 // diagnosticCode 按固定路径取首个命中白名单的错误码。

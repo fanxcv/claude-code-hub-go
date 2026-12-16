@@ -35,9 +35,58 @@ func TestGateTransientServerErrorFrame(t *testing.T) {
 			name: "无事件行时回退载荷 type",
 			precommit: &PrecommitError{
 				Reason:    FailGateError,
-				FrameData: `{"type":"response.failed","error":{"type":"server_error"}}`,
+				FrameData: `{"type":"response.failed","response":{"error":{"code":"server_error"}}}`,
 			},
 			want: true,
+		},
+		{
+			name: "仅 error.type 不算显式 code",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","error":{"type":"server_error"}}`,
+			},
+		},
+		{
+			name: "顶层 error.code 也是显式 code",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","error":{"code":"server_error"}}`,
+			},
+			want: true,
+		},
+		{
+			name: "事件名与载荷类型冲突",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.completed","response":{"error":{"code":"server_error"}}}`,
+			},
+		},
+		{
+			name: "响应状态非 failed",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","response":{"status":"completed","error":{"code":"server_error"}}}`,
+			},
+		},
+		{
+			name: "错误类型与 code 冲突",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","response":{"error":{"code":"server_error","type":"invalid_request_error"}}}`,
+			},
+		},
+		{
+			name: "两个 code 字段冲突",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","response":{"error":{"code":"server_error"}},"error":{"code":"context_length_exceeded"}}`,
+			},
 		},
 		{
 			name: "response.error 不在白名单",

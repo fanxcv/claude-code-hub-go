@@ -18,6 +18,10 @@ const (
 	MaxRetryAttempts = 10
 	// DefaultRetryAttempts 对齐 PROVIDER_DEFAULTS.MAX_RETRY_ATTEMPTS。
 	DefaultRetryAttempts = 2
+	// transientRetryOnlyMaxAttempts 是「签发方锁定续写」一次请求的发送总量硬上限：
+	// 首发 + 一次原渠道补试。供应商配置可到 MaxRetryAttempts（10），不钳制就会把同一条
+	// 续写最多发十次；配置为 1 时仍按 1 执行（不补试）。
+	transientRetryOnlyMaxAttempts = 2
 	// DefaultProviderSwitches 对齐 MAX_PROVIDER_SWITCHES：最多切换 20 次供应商。
 	DefaultProviderSwitches = 20
 	// DefaultRetryDelay 对齐 Node 内层重试前的固定等待。

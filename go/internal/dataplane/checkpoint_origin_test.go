@@ -820,12 +820,16 @@ func TestCheckpointOriginPinnedStreamRetriesTransientFailure(t *testing.T) {
 		`{"type":"message","role":"user","content":"continue"}]}`
 
 	testCases := []struct {
-		name      string
-		failure   compactTestResponse
-		attempts  int
-		wantOK    bool
-		wantHitsA int
-		wantRetry bool
+		name string
+		// body 为空时用 carryBody。
+		body    string
+		failure compactTestResponse
+		// persistent 为真表示上游此后每次都返回 failure（用于钉住发送总量硬上限）。
+		persistent bool
+		attempts   int
+		wantOK     bool
+		wantHitsA  int
+		wantRetry  bool
 	}{
 		{
 			name:      "transient_server_error_retries_same_issuer",
@@ -834,6 +838,13 @@ func TestCheckpointOriginPinnedStreamRetriesTransientFailure(t *testing.T) {
 			wantOK:    true,
 			wantHitsA: 3,
 			wantRetry: true,
+		},
+		{
+			name:       "retry_budget_ten_caps_at_two_sends",
+			failure:    checkpointTestTransientFailureSSE(),
+			persistent: true,
+			attempts:   10,
+			wantHitsA:  3,
 		},
 		{
 			name:      "retry_budget_one_disables_replay",
@@ -854,11 +865,47 @@ func TestCheckpointOriginPinnedStreamRetriesTransientFailure(t *testing.T) {
 			wantOK:    true,
 			wantHitsA: 2,
 		},
+		{
+			name: "trailing_compaction_trigger_not_replayed",
+			body: `{"model":"` + compactTestModel + `","stream":true,"input":[` +
+				`{"type":"compaction","encrypted_content":"` + carryItem + `"},` +
+				`{"type":"compaction_trigger"}]}`,
+			failure:   checkpointTestTransientFailureSSE(),
+			attempts:  10,
+			wantHitsA: 2,
+		},
+		{
+			name: "hosted_tool_not_replayed",
+			body: `{"model":"` + compactTestModel + `","stream":true,"input":[` +
+				`{"type":"compaction","encrypted_content":"` + carryItem + `"},` +
+				`{"type":"message","role":"user","content":"continue"}],` +
+				`"tools":[{"type":"web_search"}]}`,
+			failure:   checkpointTestTransientFailureSSE(),
+			attempts:  10,
+			wantHitsA: 2,
+		},
+		{
+			name: "local_function_tool_still_replayed",
+			body: `{"model":"` + compactTestModel + `","stream":true,"input":[` +
+				`{"type":"compaction","encrypted_content":"` + carryItem + `"},` +
+				`{"type":"message","role":"user","content":"continue"}],` +
+				`"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`,
+			failure:   checkpointTestTransientFailureSSE(),
+			attempts:  2,
+			wantOK:    true,
+			wantHitsA: 3,
+			wantRetry: true,
+		},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			upstreamA := newCompactTestUpstream(t, checkpointTestNormalSSE(),
-				checkpointTestCompactionJSON(carryItem), testCase.failure)
+			var upstreamA *compactTestUpstream
+			if testCase.persistent {
+				upstreamA = newCompactTestUpstream(t, testCase.failure, checkpointTestCompactionJSON(carryItem))
+			} else {
+				upstreamA = newCompactTestUpstream(t, checkpointTestNormalSSE(),
+					checkpointTestCompactionJSON(carryItem), testCase.failure)
+			}
 			upstreamB := newCompactTestUpstream(t, checkpointTestNormalSSE())
 			source := &checkpointTestSource{}
 			source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 0),
@@ -887,7 +934,11 @@ func TestCheckpointOriginPinnedStreamRetriesTransientFailure(t *testing.T) {
 			source.set(checkpointTestRouteProvider(7, upstreamA.server.URL, "key-a", 1),
 				checkpointTestRouteProvider(8, upstreamB.server.URL, "key-b", 0))
 
-			carried := checkpointTestPost(t, handler, "/v1/responses", carryBody, checkpointTestClientKey)
+			requestBody := carryBody
+			if testCase.body != "" {
+				requestBody = testCase.body
+			}
+			carried := checkpointTestPost(t, handler, "/v1/responses", requestBody, checkpointTestClientKey)
 			if testCase.wantOK != (carried.Code == http.StatusOK) {
 				t.Fatalf("状态码期望 200=%v，实际 %d：%s", testCase.wantOK, carried.Code, carried.Body.String())
 			}

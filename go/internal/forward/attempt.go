@@ -517,6 +517,10 @@ func forwardLoop(
 		if skipRetryAndSwitch {
 			maxAttempts = 1
 		}
+		// 锁定路径的发送总量是硬上限：供应商配置的 10 次在这里一律压到首发 + 一次补试。
+		if deps.TransientRetryOnly && maxAttempts > transientRetryOnlyMaxAttempts {
+			maxAttempts = transientRetryOnlyMaxAttempts
+		}
 
 		// 整流器：幂等标记按供应商轮次重置（Node forwarder.ts:1766-1772），
 		// 并在发送前执行主动型 billing header 剥离（只对 ANTHROPIC 供应商，
@@ -722,7 +726,9 @@ func forwardLoop(
 			//
 			// 原始透传短路：它的契约是「不重试、不切换」，整流器的同供应商重试与之相冲，
 			// 故对 skipRetryAndSwitch 不做被动整流（Node 侧无此分支，属有意的 Go 侧限制）。
-			if !skipRetryAndSwitch {
+			// 锁定路径（TransientRetryOnly）在预算用尽时同样不整流：整流器唯一的出路是再发一次，
+			// 而本路径的发送总量是硬上限（见 transientRetryOnlyMaxAttempts），不得借道扩预算。
+			if !skipRetryAndSwitch && (!deps.TransientRetryOnly || attempt < maxAttempts) {
 				rectified := deps.applyReactiveRectifier(ctx, current.Provider, failure, &rectifier, attempt)
 				if rectified.Matched && !rectified.Applied {
 					// already_retried / not_applicable：Node 归为不可重试的客户端错误并直接终止
