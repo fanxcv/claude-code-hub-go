@@ -1,0 +1,42 @@
+diff --git a/dist/index.ts b/dist/index.ts
+index d972664..80b28f1 100644
+--- a/dist/index.ts
++++ b/dist/index.ts
+@@ -1103,6 +1103,7 @@ async function compactRemotely(pi, event, ctx, settings, ownerSignal, rejected,
+       return { compaction };
+     }
+     const codexV2 = route.protocol === "remote-v2" && model.api === "openai-codex-responses";
++    const openaiResponsesV2 = route.protocol === "remote-v2" && model.api === "openai-responses";
+     const messages = convertToLlm2(current.messages);
+     let context;
+     if (!codexV2 || messages[0]?.role !== "system") {
+@@ -1138,7 +1139,7 @@ async function compactRemotely(pi, event, ctx, settings, ownerSignal, rejected,
+       provider,
+       model,
+       context,
+-      sessionId: codexV2 ? sessionId : void 0,
++      sessionId: codexV2 || openaiResponsesV2 ? sessionId : void 0,
+       transport: useSocket ? "websocket" : "sse",
+       protocol: route.protocol,
+       profile: route.profile,
+diff --git a/src/codex-compact.ts b/src/codex-compact.ts
+index 3276cd1..6ec0fd5 100644
+--- a/src/codex-compact.ts
++++ b/src/codex-compact.ts
+@@ -280,6 +280,7 @@ async function compactRemotely(
+       return { compaction };
+     }
+     const codexV2 = route.protocol === "remote-v2" && model.api === "openai-codex-responses";
++    const openaiResponsesV2 = route.protocol === "remote-v2" && model.api === "openai-responses";
+     const messages = convertToLlm(current.messages);
+     let context: Context;
+     if (!codexV2 || messages[0]?.role !== "system") {
+@@ -326,7 +327,7 @@ async function compactRemotely(
+       provider,
+       model,
+       context,
+-      sessionId: codexV2 ? sessionId : undefined,
++      sessionId: codexV2 || openaiResponsesV2 ? sessionId : undefined,
+       transport: useSocket ? "websocket" : "sse",
+       protocol: route.protocol,
+       profile: route.profile,
