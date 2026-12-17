@@ -151,6 +151,17 @@ func TestStreamFixerFiltersInertChatCompletionChunks(t *testing.T) {
 	}
 }
 
+func TestStreamFixerKeepsToolDeltaBetweenInertChunks(t *testing.T) {
+	const inert = `data: {"object":"chat.completion.chunk","choices":[{"delta":{"content":""}}]}` + "\n\n"
+	const args = `data: {"object":"chat.completion.chunk","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}` + "\n\n"
+	const done = "data: [DONE]\n\n"
+
+	got, _ := runStream(NewStreamFixer(DefaultConfig(), true), inert+args+inert+done)
+	if got != args+done {
+		t.Fatalf("两条惰性帧之间的工具参数分片须原样保留：got %q", got)
+	}
+}
+
 func TestStreamFixerKeepsMeaningfulChatCompletionChunks(t *testing.T) {
 	chunks := map[string]string{
 		"含内容":     `{"id":"chatcmpl-content","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"}}]}`,

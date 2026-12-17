@@ -57,8 +57,8 @@ func filterInertChatCompletionChunks(data []byte) Result {
 			applied = true
 			if out == nil {
 				out = make([]byte, 0, len(data))
-				out = append(out, data[:pos]...)
 			}
+			out = append(out, data[keepStart:pos]...)
 			keepStart = posEnd
 		}
 		skipNextBlank = inert
