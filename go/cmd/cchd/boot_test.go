@@ -294,14 +294,16 @@ func TestDrainAndShutdownReportsDrainTimeout(t *testing.T) {
 		drained <- drainAndShutdown(context.Background(), server, frontDoor, nil, nil, logx.New(nil), 100*time.Millisecond, 100*time.Millisecond)
 	}()
 
-	waitFor(t, "排空窗口拒绝新请求", func() bool {
-		response, err := http.Get("http://" + listener.Addr().String() + "/v1/models")
-		if err != nil {
-			return false
-		}
-		defer func() { _ = response.Body.Close() }()
-		return response.StatusCode == http.StatusServiceUnavailable
-	})
+	// 先等前门停止接纳，否则探测本身也会进入阻塞的上游处理器。
+	waitFor(t, "前门进入排空状态", frontDoor.Draining)
+	response, err := http.Get("http://" + listener.Addr().String() + "/v1/models")
+	if err != nil {
+		t.Fatalf("排空窗口探测失败: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("排空窗口内新请求应返回 503，实际为 %d", response.StatusCode)
+	}
 
 	select {
 	case err := <-drained:
