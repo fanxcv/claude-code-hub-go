@@ -10,15 +10,16 @@ import (
 // 本地门控预算排队期间暂停：排队时长不是上游响应时间，不得计入首字节阈值；
 // 等待结束后按暂停时剩余的时长重新计时。真实上游慢仍照常到期触发。
 type attemptThreshold struct {
-	mu        sync.Mutex
-	after     func(time.Duration, func()) hedgeTimer
-	fire      func()
-	timer     hedgeTimer
-	remaining time.Duration
-	deadline  time.Time
-	paused    bool
-	fired     bool
-	stopped   bool
+	mu         sync.Mutex
+	after      func(time.Duration, func()) hedgeTimer
+	fire       func()
+	timer      hedgeTimer
+	remaining  time.Duration
+	deadline   time.Time
+	paused     bool
+	fired      bool
+	stopped    bool
+	generation uint64
 }
 
 func newAttemptThreshold(d time.Duration, after func(time.Duration, func()) hedgeTimer, fire func()) *attemptThreshold {
@@ -28,13 +29,19 @@ func newAttemptThreshold(d time.Duration, after func(time.Duration, func()) hedg
 		remaining: d,
 		deadline:  time.Now().Add(d),
 	}
-	threshold.timer = after(d, threshold.onTimer)
+	threshold.arm(d)
 	return threshold
 }
 
-func (t *attemptThreshold) onTimer() {
+func (t *attemptThreshold) arm(d time.Duration) {
+	t.generation++
+	generation := t.generation
+	t.timer = t.after(d, func() { t.onTimer(generation) })
+}
+
+func (t *attemptThreshold) onTimer(generation uint64) {
 	t.mu.Lock()
-	if t.stopped || t.paused || t.fired {
+	if generation != t.generation || t.stopped || t.paused || t.fired {
 		t.mu.Unlock()
 		return
 	}
@@ -53,6 +60,7 @@ func (t *attemptThreshold) pause() {
 		return
 	}
 	t.paused = true
+	t.generation++
 	if t.timer != nil {
 		t.timer.Stop()
 		t.timer = nil
@@ -77,7 +85,7 @@ func (t *attemptThreshold) resume() {
 	}
 	t.paused = false
 	t.deadline = time.Now().Add(t.remaining)
-	t.timer = t.after(t.remaining, t.onTimer)
+	t.arm(t.remaining)
 	t.mu.Unlock()
 }
 
