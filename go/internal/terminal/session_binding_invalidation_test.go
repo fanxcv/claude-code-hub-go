@@ -17,6 +17,7 @@ type stubSessionBinding struct {
 	clearIDs   []int64
 	cooldowns  []int64
 	streamCuts []int64
+	ambiguous  []int64
 	winners    []int64
 }
 
@@ -32,6 +33,11 @@ func (s *stubSessionBinding) CooldownOnFailure(_ context.Context, providerID int
 
 func (s *stubSessionBinding) CooldownOnUpstreamStreamCut(_ context.Context, providerID int64) bool {
 	s.streamCuts = append(s.streamCuts, providerID)
+	return true
+}
+
+func (s *stubSessionBinding) CooldownOnAmbiguousPrecommit(_ context.Context, providerID int64) bool {
+	s.ambiguous = append(s.ambiguous, providerID)
 	return true
 }
 

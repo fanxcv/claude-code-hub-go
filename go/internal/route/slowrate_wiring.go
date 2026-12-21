@@ -65,3 +65,12 @@ func (s *Selector) slowRateCooldown(
 	}
 	return cooldown
 }
+
+func (s *Selector) ambiguousCooldownProbe(req Request) func(context.Context, int64) bool {
+	if s.opts.SlowRate == nil || req.SessionID == "" || req.KeyID == 0 {
+		return nil
+	}
+	return func(ctx context.Context, providerID int64) bool {
+		return s.opts.SlowRate.ClaimAmbiguousPrecommitProbe(ctx, req.SessionID, req.KeyID, providerID)
+	}
+}

@@ -238,6 +238,7 @@ export interface ProviderChainItem {
         | "client_restriction" // Provider filtered due to client restriction
         | "slow_rate_cooldown" // This session recently hit a slow response on this provider
         | "provider_error_cooldown" // This session recently hit a provider error on this provider
+        | "ambiguous_precommit_cooldown" // Brief cooldown after an unclassified precommit error
         | "upstream_stream_cut_cooldown" // This session recently hit an upstream mid-stream cut on this provider
         | "checkpoint_origin_mismatch" // Provider is outside the encrypted checkpoint's known compatible origin
         | "upstream_model_unavailable" // Upstream reported model_not_found for this key/protocol/model; skipped for 60s when an alternative exists

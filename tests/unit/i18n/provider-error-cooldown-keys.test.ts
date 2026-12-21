@@ -73,3 +73,14 @@ describe("upstream_model_unavailable translations", () => {
     });
   }
 });
+
+it("keeps ambiguous precommit cooldown and recovery probe translations in both locales", () => {
+  for (const [locale, chain] of Object.entries(locales)) {
+    const reason = chain.filterReasons.ambiguous_precommit_cooldown;
+    const detail = chain.filterDetails.ambiguous_precommit_cooldown;
+    expect(reason.trim()).not.toBe("");
+    expect(detail).toMatch(locale === "en" ? /2s/ : /2 秒/);
+    expect(detail).toMatch(locale === "en" ? /recovery probe/i : /恢复探测/);
+    expect(detail).not.toMatch(/60/);
+  }
+});

@@ -26,6 +26,7 @@ type recordingSessionBinding struct {
 	clearIDs   []int64
 	cooldowns  []int64
 	streamCuts []int64
+	ambiguous  []int64
 	winners    []int64
 }
 
@@ -41,6 +42,11 @@ func (r *recordingSessionBinding) CooldownOnFailure(_ context.Context, providerI
 
 func (r *recordingSessionBinding) CooldownOnUpstreamStreamCut(_ context.Context, providerID int64) bool {
 	r.streamCuts = append(r.streamCuts, providerID)
+	return true
+}
+
+func (r *recordingSessionBinding) CooldownOnAmbiguousPrecommit(_ context.Context, providerID int64) bool {
+	r.ambiguous = append(r.ambiguous, providerID)
 	return true
 }
 
@@ -305,5 +311,42 @@ func TestSessionBindingInvalidationFollowsFailureKind(t *testing.T) {
 				t.Errorf("墓碑路径不该有 CompareAndSet，实得 %v", recorder.winners)
 			}
 		})
+	}
+}
+
+func TestAmbiguousPrecommitWritesDistinctCooldown(t *testing.T) {
+	pc, err := pctx.New(pctx.Init{Method: "POST", Path: "/v1/responses"})
+	if err != nil {
+		t.Fatalf("构造上下文失败: %v", err)
+	}
+	if err := pc.SetMessageRequestID(80); err != nil {
+		t.Fatalf("写入行标识失败: %v", err)
+	}
+	recorder := &recordingSessionBinding{}
+	pc.SetSessionBindingWriteback(recorder)
+	directive := affinityDirectiveForNonStream(nil, &forward.Failure{
+		Category:                forward.CategoryProviderError,
+		StatusCode:              502,
+		ProviderID:              9,
+		AmbiguousPrecommitError: true,
+	})
+	if directive.TombstoneKind != terminal.AffinityTombstoneAmbiguousPrecommit {
+		t.Fatalf("墓碑种类 = %d，期望 %d", directive.TombstoneKind, terminal.AffinityTombstoneAmbiguousPrecommit)
+	}
+	if _, err := terminal.New(alwaysCommitWriter{}, terminal.Options{}).SettleContext(
+		context.Background(), pc,
+		terminal.Settlement{StatusCode: 502, Affinity: directive},
+		nil,
+	); err != nil {
+		t.Fatalf("终态结算失败: %v", err)
+	}
+	if len(recorder.cooldowns) != 0 {
+		t.Errorf("不得写普通故障冷却，收到 %v", recorder.cooldowns)
+	}
+	if len(recorder.ambiguous) != 1 || recorder.ambiguous[0] != 9 {
+		t.Fatalf("未分类预提交冷却 = %v，期望 [9]", recorder.ambiguous)
+	}
+	if len(recorder.clearIDs) != 0 || len(recorder.winners) != 0 {
+		t.Errorf("不得清绑定或写 winner，clear=%v winners=%v", recorder.clearIDs, recorder.winners)
 	}
 }

@@ -101,8 +101,12 @@ func (w *sessionBindingWriteback) CooldownOnUpstreamStreamCut(ctx context.Contex
 	return w.cooldownOn(ctx, providerID, UpstreamStreamCutCooldownMarker)
 }
 
-// cooldownOn 是两类冷却的共同实现：同一 fence（绑定恰好指向该家）+ 同一冷却键与 TTL，
-// 只有写入值不同。
+// CooldownOnAmbiguousPrecommit 在提交前收到未分类通用 error 帧后写会话级冷却标记。
+func (w *sessionBindingWriteback) CooldownOnAmbiguousPrecommit(ctx context.Context, providerID int64) bool {
+	return w.cooldownOn(ctx, providerID, AmbiguousPrecommitCooldownMarker)
+}
+
+// cooldownOn 共用绑定围栏与冷却键；歧义错误仅短暂冷却，避免恢复后仍被一分钟窗口限频。
 func (w *sessionBindingWriteback) cooldownOn(ctx context.Context, providerID int64, value string) bool {
 	if w == nil || providerID <= 0 {
 		return false
@@ -119,12 +123,19 @@ func (w *sessionBindingWriteback) cooldownOn(ctx context.Context, providerID int
 		return false
 	}
 	if err := w.binder.writeProviderCooldown(
-		ctx, w.sessionID, w.keyID, providerID, value, sessionCooldownTTL,
+		ctx, w.sessionID, w.keyID, providerID, value, sessionCooldownTTLFor(value),
 	); err != nil {
 		w.warn("session.binding.cooldown_failed", err)
 		return false
 	}
 	return true
+}
+
+func sessionCooldownTTLFor(value string) time.Duration {
+	if value == AmbiguousPrecommitCooldownMarker {
+		return 2 * time.Second
+	}
+	return sessionCooldownTTL
 }
 
 // ClearBinding 在「配置变更导致绑定失效」（停用、不支持模型）时清空绑定且不写冷却。
@@ -207,3 +218,7 @@ const sessionCooldownTTL = 60 * time.Second
 // 用同一个值会让「断流冷却可在无替代候选时放行」无法实现。route 侧镜像一份常量，
 // 由 route 包的 TestUpstreamStreamCutMarkerMirrorsWriteSide 逐字钉住。
 const UpstreamStreamCutCooldownMarker = "stream_cut"
+
+// AmbiguousPrecommitCooldownMarker 是提交前未分类通用 error 帧写进冷却键的固定值。
+// 读侧只对它允许一次受控恢复探针，不软化普通故障冷却。
+const AmbiguousPrecommitCooldownMarker = "ambiguous_precommit"

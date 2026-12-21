@@ -27,6 +27,7 @@ type sessionBindingRecorder struct {
 	casIDs       []int64
 	cooldownIDs  []int64
 	streamCutIDs []int64
+	ambiguousIDs []int64
 	clearIDs     []int64
 	ctxErrs      []error
 }
@@ -54,6 +55,15 @@ func (r *sessionBindingRecorder) CooldownOnUpstreamStreamCut(ctx context.Context
 	defer r.mu.Unlock()
 	r.events = append(r.events, "binding_stream_cut_cooldown")
 	r.streamCutIDs = append(r.streamCutIDs, providerID)
+	r.ctxErrs = append(r.ctxErrs, ctx.Err())
+	return true
+}
+
+func (r *sessionBindingRecorder) CooldownOnAmbiguousPrecommit(ctx context.Context, providerID int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "binding_ambiguous_cooldown")
+	r.ambiguousIDs = append(r.ambiguousIDs, providerID)
 	r.ctxErrs = append(r.ctxErrs, ctx.Err())
 	return true
 }

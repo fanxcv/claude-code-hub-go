@@ -131,6 +131,9 @@ const (
 	// 「健康候选为空」时允许 fail-open 放行（读侧按写入值分流，见 route.CooldownKind）。
 	// 零内容的错误帧（提交前就失败）不属于本类，仍按故障冷却（见 dataplane/affinity.go）。
 	AffinityTombstoneUpstreamStreamCut
+	// AffinityTombstoneAmbiguousPrecommit 是提交前收到未分类通用 error 帧的终态。
+	// 会话绑定写独立冷却标记，读侧只对该类在无替代候选时发放有限探针。
+	AffinityTombstoneAmbiguousPrecommit
 )
 
 // ErrIncompleteTerminalPatch 表示终态 patch 会写出残缺的终态：要么没有状态码，

@@ -166,7 +166,7 @@ func sessionBindingBypass(
 func transientRejection(reason Reason) bool {
 	switch reason {
 	case ReasonCircuitOpen, ReasonSlowRateCooldown, ReasonSlowRateQuarantine,
-		ReasonProviderErrorCooldown, ReasonUpstreamStreamCutCooldown,
+		ReasonProviderErrorCooldown, ReasonAmbiguousPrecommitCooldown, ReasonUpstreamStreamCutCooldown,
 		ReasonNoAlternativeFailOpen, ReasonUpstreamModelUnavailable,
 		ReasonScheduleInactive, ReasonRateLimited, ReasonExcluded:
 		return true

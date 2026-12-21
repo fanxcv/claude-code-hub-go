@@ -374,7 +374,7 @@ func (r *Result) Duration() time.Duration {
 // 结算纪律：无论尝试了多少次，本函数只在最终结果上调用一次 pctx.MarkSettled——
 // 中间失败不做任何终态落库，否则重试会导致同一条请求被结算多次（重复计费）。
 func Forward(ctx context.Context, pc *pctx.Context, initial *Candidate, deps Deps) (*Result, error) {
-	return forwardLoop(ctx, pc, initial, deps, deps.executeAttempt,
+	return forwardLoop(ctx, pc, initial, deps, false, deps.executeAttempt,
 		func(result *Result, response *attemptResponse) {
 			result.Body = response.Body
 			settleNonStream(pc, result, response.StatusCode)
@@ -420,6 +420,7 @@ func forwardLoop(
 	pc *pctx.Context,
 	initial *Candidate,
 	deps Deps,
+	allowAmbiguousRetry bool,
 	execute attemptExecutor,
 	onSuccess onAttemptSuccess,
 ) (*Result, error) {
@@ -501,6 +502,7 @@ func forwardLoop(
 	// 终止性不靠额度兜底：每轮外层迭代要么消耗一次额度、要么把候选记进 seen 与排除集，两者
 	// 都单调，故有界；seen 再兜一层「选路不守排除列表」的异常实现，避免退化成死循环。
 	seen := make(map[int64]struct{}, 4)
+	ambiguousRetries := 0
 	for attempted := 0; attempted < limits.MaxProviderSwitches; {
 		if _, repeat := seen[current.Provider.ID]; repeat {
 			deps.logger().Warn("forward: 选路返回了已排除的候选，按候选耗尽处理", map[string]any{
@@ -515,6 +517,7 @@ func forwardLoop(
 
 		skipRetryAndSwitch := current.RawPassthrough && !current.RawCrossProviderFallback
 		maxAttempts := ResolveMaxAttempts(current.Provider, limits)
+		ambiguousRetried := false
 		if skipRetryAndSwitch {
 			maxAttempts = 1
 		}
@@ -730,7 +733,7 @@ func forwardLoop(
 			// 锁定路径（TransientRetryOnly）完全不整流：整流器唯一的出路是「同一供应商再发一次」，
 			// 而本路径只因上游结构化的临时错误帧补试（见下面的第二道闸）；让整流器借道会把首次
 			// 非临时错误也变成一次额外发送，超出该路径的发送总量硬上限。
-			if !skipRetryAndSwitch && !deps.TransientRetryOnly {
+			if !skipRetryAndSwitch && !deps.TransientRetryOnly && !failure.AmbiguousPrecommitError && !ambiguousRetried {
 				rectified := deps.applyReactiveRectifier(ctx, current.Provider, failure, &rectifier, attempt)
 				if rectified.Matched && !rectified.Applied {
 					// already_retried / not_applicable：Node 归为不可重试的客户端错误并直接终止
@@ -770,8 +773,12 @@ func forwardLoop(
 			// 第二道闸（Deps.TransientRetryOnly）：签发方锁定的请求从竞速改走串行后，只把
 			// 「上游结构化的临时错误帧」还给同家重试；其余分类不因“换了个转发模式”而被多发一次。
 			// 不满足时直接落到下面的「重试耗尽」分支（计熔断、换家或如实失败），不另开一条退出路。
-			if failure.Category.RetriesSameProvider() && attempt < maxAttempts &&
-				(!deps.TransientRetryOnly || failure.TransientUpstreamError) {
+			retryAmbiguous := failure.AmbiguousPrecommitError && allowAmbiguousRetry &&
+				ambiguousRetries == 0 && attempt == 1 && maxAttempts > 1
+			retrySameProvider := !ambiguousRetried && !failure.AmbiguousPrecommitError &&
+				failure.Category.RetriesSameProvider() && attempt < maxAttempts &&
+				(!deps.TransientRetryOnly || failure.TransientUpstreamError)
+			if retryAmbiguous || retrySameProvider {
 				if err := deps.sleep(ctx, limits.RetryDelay); err != nil {
 					return exitWithError(&Failure{
 						Category:     CategoryClientAbort,
@@ -783,6 +790,10 @@ func forwardLoop(
 						Attempt:      attempt,
 						Err:          err,
 					})
+				}
+				if retryAmbiguous {
+					ambiguousRetries++
+					ambiguousRetried = true
 				}
 				continue
 			}

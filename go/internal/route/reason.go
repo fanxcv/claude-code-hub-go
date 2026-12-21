@@ -60,6 +60,8 @@ const (
 	// 为何不并进 ReasonCircuitOpen：熔断是**全局**硬故障排除（整家渠道对所有会话都不可用），
 	// 本理由是**本会话**对该家的短期回避（其他会话照常选它），两者不可互换。
 	ReasonProviderErrorCooldown Reason = "provider_error_cooldown"
+	// ReasonAmbiguousPrecommitCooldown 是未分类首字前错误的短暂回避；无备选时可受控探测。
+	ReasonAmbiguousPrecommitCooldown Reason = "ambiguous_precommit_cooldown"
 	// ReasonUpstreamStreamCutCooldown 本会话对该渠道正在**断流**冷却期内：该家刚在**本会话**里
 	// 于正文中途干净断流（无协议终止标记），60 秒内先绕开它。
 	//

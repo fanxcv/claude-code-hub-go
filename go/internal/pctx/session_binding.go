@@ -28,6 +28,9 @@ type SessionBindingWriteback interface {
 	// 前者在健康候选为空时允许 fail-open 放行，后者仍为硬信号。
 	// 返回 false 表示未写（同一 fence：绑定此刻指向别家或本会话无绑定，或 Redis 失败）。
 	CooldownOnUpstreamStreamCut(ctx context.Context, providerID int64) bool
+	// CooldownOnAmbiguousPrecommit 共用冷却键，但仅短暂冷却并写入独立标记，
+	// 使读侧只对这一类未分类的提交前错误提供受控探针，不软化普通故障冷却。
+	CooldownOnAmbiguousPrecommit(ctx context.Context, providerID int64) bool
 	// ClearBinding 在「资源/配置类失效」时清空绑定且**不写冷却**。
 	//
 	// 设计稿 §4：模型不支持、渠道停用属配置决策而非故障，不该染污「低速」语义。

@@ -240,6 +240,10 @@ type Failure struct {
 	// 它不是“可重试分类”之外的另一套分类，而是「同一个请求换一次可能就成」的上游自述。
 	// 唯一的读方是 Deps.TransientRetryOnly 路径上的同家补试判定——其余路径不看这个字段。
 	TransientUpstreamError bool
+	// AmbiguousPrecommitError 为真表示门控提交前收到无明确永久/临时声明的通用
+	// event=error，且既有规则分类仍为供应商错误/502。它不等于可重试：还需调用方
+	// 确认正文可安全重放，且只允许一次独立于供应商重试上限的同家补试。
+	AmbiguousPrecommitError bool
 
 	ProviderID   int64
 	ProviderName string

@@ -95,6 +95,63 @@ func diagnosticEvent(event string, record map[string]any) string {
 	return effective
 }
 
+// IsAmbiguousPrecommitErrorFrame 报告门控失败是否来自无明确错误声明的通用 error 帧。
+// 只接受 error / response.error，并要求所有 code/type/status 字段为空，避免把显式永久、
+// 鉴权、配额或限流错误误判为可补试的歧义错误。
+func IsAmbiguousPrecommitErrorFrame(e *PrecommitError) bool {
+	if e == nil || e.Reason != FailGateError {
+		return false
+	}
+	record, ok := parseJSONRecord(e.FrameData)
+	if !ok {
+		return false
+	}
+	event := effectiveEventName(e.FrameEvent, record)
+	if event != "error" && event != "response.error" {
+		return false
+	}
+	if declared, present := record["type"]; present && declared != nil {
+		payloadType, ok := declared.(string)
+		if !ok {
+			return false
+		}
+		if trimmed := strings.TrimSpace(payloadType); trimmed != "" && trimmed != event {
+			return false
+		}
+	}
+	for _, field := range []string{"error", "response"} {
+		if declared, present := record[field]; present && declared != nil {
+			if _, ok := declared.(map[string]any); !ok {
+				return false
+			}
+		}
+	}
+	for _, path := range [...]string{
+		"code",
+		"status",
+		"statusCode",
+		"error.statusCode",
+		"response.status_code",
+		"response.statusCode",
+		"response.error.statusCode",
+		"error.code",
+		"error.type",
+		"error.status",
+		"error.status_code",
+		"response.error.code",
+		"response.error.type",
+		"response.error.status",
+		"response.error.status_code",
+		"status_code",
+		"response.status",
+	} {
+		if IsNonEmptyValue(ResolvePath(record, path)) {
+			return false
+		}
+	}
+	return true
+}
+
 // IsTransientServerErrorFrame 报告门控失败是否来自上游**结构化的临时错误帧**：
 // response.failed 事件且错误码字段显式等于 server_error。
 //

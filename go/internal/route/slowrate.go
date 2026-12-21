@@ -555,12 +555,14 @@ func deriveSlowRatePenalty(liveCount int, params slowRatePenaltyParams) int {
 
 // CooldownKind 是「本会话对该渠道正在冷却中」的成因。
 //
-// 为什么必须分种类：同一个冷却键有**三个写入者**，语义不同——
+// 为什么必须分种类：同一个冷却键有**四个写入者**，语义不同——
 //   - 绑定写入侧（`session.Binder.Clear` 的 cooldown 参数，由供应商侧失败触发，见
 //     `terminal/settle.go` 的 `sessionBindingFailure`）写的是下一代的 generation（正整数字符串），
 //     这是**故障回避**：刚失败的家本会话先绕开它；
 //   - 绑定写入侧的断流分支（`session.sessionBindingWriteback.CooldownOnUpstreamStreamCut`）
 //     写固定标记 `stream_cut`，这是**偶发收尾瑕疵的回避**（唯一一条可 fail-open 的冷却）；
+//   - 绑定写入侧的未分类预提交分支（`CooldownOnAmbiguousPrecommit`）写固定标记
+//     `ambiguous_precommit`，只允许无替代时领取一次有限的恢复探针；
 //   - 低速写入侧（`slowrate.Recorder.writeCooldown`）写的是固定标记 `slow`，这是**低速降权**。
 //
 // 三者的开关也不同：低速那条受「渠道是否开启低速监控」约束（关掉监控就该立即停止该渠道的低速
@@ -582,6 +584,10 @@ const (
 	// 为何单列：它与故障冷却共用同一个键与 TTL，但成因是上游偶发的收尾瑕疵而非持续故障；
 	// 只有它在健康候选为空时允许 fail-open（见 softSignalRejection）。
 	CooldownUpstreamStreamCut CooldownKind = "upstream_stream_cut"
+	// CooldownAmbiguousPrecommit 是提交前未分类通用 error 帧的会话冷却。
+	// 不加入 softSignalRejection：只在无健康候选且无其他软回退时通过一次
+	// 原子 Redis SETNX 探针恢复，不是整段 fail-open。
+	CooldownAmbiguousPrecommit CooldownKind = "ambiguous_precommit"
 )
 
 // SlowRateCooldownMarker 是低速写入侧写进冷却键的固定值，镜像
@@ -598,6 +604,38 @@ const SlowRateCooldownMarker = "slow"
 // 与 SlowRateCooldownMarker 同理由：读侧只能按值分流，而本包不能 import `session`（同一条环）。
 // 由 `slowrate_keys_mirror_test.go` 的 TestUpstreamStreamCutMarkerMirrorsWriteSide 逐字钉住。
 const UpstreamStreamCutCooldownMarker = "stream_cut"
+
+// AmbiguousPrecommitCooldownMarker 镜像 session.AmbiguousPrecommitCooldownMarker。
+const AmbiguousPrecommitCooldownMarker = "ambiguous_precommit"
+
+const ambiguousPrecommitProbeTTL = 2 * time.Second
+
+const claimAmbiguousPrecommitProbeLua = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if redis.call('SET', KEYS[2], '1', 'NX', 'PX', ARGV[2]) then return 1 end
+return 0
+`
+
+// AmbiguousPrecommitProbeKey 是恢复探针的独立租约键；与冷却键分开，TTL 固定为 2 秒。
+func AmbiguousPrecommitProbeKey(sessionID string, keyID, providerID int64) string {
+	return SlowRateCooldownKey(sessionID, keyID, providerID) + ":probe"
+}
+
+// ClaimAmbiguousPrecommitProbe 原子领取一次恢复探针租约；失败或 Redis 故障时 fail-closed。
+func (r *SlowRateReader) ClaimAmbiguousPrecommitProbe(ctx context.Context, sessionID string, keyID, providerID int64) bool {
+	if r == nil || r.redis == nil || sessionID == "" || keyID == 0 || providerID <= 0 {
+		return false
+	}
+	claimed, err := r.redis.Eval(ctx, claimAmbiguousPrecommitProbeLua, []string{
+		SlowRateCooldownKey(sessionID, keyID, providerID),
+		AmbiguousPrecommitProbeKey(sessionID, keyID, providerID),
+	}, AmbiguousPrecommitCooldownMarker, ambiguousPrecommitProbeTTL.Milliseconds()).Int64()
+	if err != nil {
+		r.warn("route.ambiguous_precommit_probe_failed", "", err)
+		return false
+	}
+	return claimed == 1
+}
 
 // InCooldown 批量判定候选里哪些「对本会话正在冷却期内」，并给出成因。
 //
@@ -667,6 +705,8 @@ func slowRateCooldownKind(value string, monitorEnabled bool) (CooldownKind, bool
 	case UpstreamStreamCutCooldownMarker:
 		// 断流写入侧所写：与低速监控开关无关（写入者本来就不看它），无替代候选时可放行。
 		return CooldownUpstreamStreamCut, true
+	case AmbiguousPrecommitCooldownMarker:
+		return CooldownAmbiguousPrecommit, true
 	}
 	return CooldownProviderError, true
 }

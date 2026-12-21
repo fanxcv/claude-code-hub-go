@@ -118,6 +118,12 @@ func tombstoneDirective(failure *forward.Failure) terminal.AffinityDirective {
 	if failure.RequestScoped {
 		return terminal.AffinityDirective{}
 	}
+	if failure.AmbiguousPrecommitError {
+		return terminal.AffinityDirective{
+			TombstoneProviderID: failure.ProviderID,
+			TombstoneKind:       terminal.AffinityTombstoneAmbiguousPrecommit,
+		}
+	}
 	switch failure.Category {
 	case forward.CategoryProviderError:
 		return terminal.AffinityDirective{TombstoneProviderID: failure.ProviderID}

@@ -137,6 +137,13 @@ func TestUpstreamStreamCutMarkerMirrorsWriteSide(t *testing.T) {
 	}
 }
 
+func TestAmbiguousPrecommitMarkerMirrorsWriteSide(t *testing.T) {
+	if route.AmbiguousPrecommitCooldownMarker != session.AmbiguousPrecommitCooldownMarker {
+		t.Errorf("未分类预提交冷却标记不一致：\n  route   = %q\n  session = %q",
+			route.AmbiguousPrecommitCooldownMarker, session.AmbiguousPrecommitCooldownMarker)
+	}
+}
+
 // TestSamplesKeyMirrorsWriteSide 钉住慢样本滑窗键逐字节一致。
 //
 // 读侧（route）因 import 环只能自拼这个键，而它现在是**惩罚的唯一真源**：读侧据窗内活成员

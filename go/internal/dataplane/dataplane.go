@@ -809,6 +809,16 @@ func (h *Handler) forward(
 		return
 	}
 	defer slot.Release()
+	// 判断本次请求正文是否可安全重放；仅用于提交前未分类 gate_error 的一次补试。
+	ambiguousRetrySafe := false
+	if body != nil && body.access != nil && state != nil && state.PC != nil {
+		tree, treeErr := body.json()
+		if treeErr != nil {
+			h.logger.Warn("dataplane.ambiguous_retry_safety_failed", map[string]any{"path": state.PC.Path(), "error": treeErr.Error()})
+		} else if tree != nil {
+			ambiguousRetrySafe = checkpointContinuationReplaySafe(state.PC.Path(), tree)
+		}
+	}
 	// 正文树到此不再需要：选路（亲和指纹已在守卫阶段预算）、计划字节（planFacts 刚取走
 	// 补丁后的那份）与观测事实各已取所需。现在放掉它，省下一份与正文同量级的常驻；原文
 	// 与已物化的补丁字节保留，后续 Bytes（回放、定点重写）不受影响。
@@ -831,6 +841,7 @@ func (h *Handler) forward(
 	streamOptions := h.options.Stream
 	streamOptions.Format = spec.Format
 	streamOptions.ForceGate = spec.ForceGate
+	streamOptions.AmbiguousRetrySafe = ambiguousRetrySafe
 	// 门控模式逐请求解析：设置快照优先、env 兜底，回放 owner 强制 enforce
 	// （见 gate_mode.go 的判据与出处）。
 	streamOptions.GateMode = h.gateModeForRequest(requestCtx, state)

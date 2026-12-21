@@ -39,7 +39,8 @@ type slowRateRedis struct {
 	mu sync.Mutex
 	// getErrs 让指定键的 Get 返回**真实错误**（非 redis.Nil），用于钉住「基线读失败也不施惩罚」。
 	// 它与「键缺失」（values 未命中 ⇒ redis.Nil）是两条不同的路径，必须能分别构造。
-	getErrs map[string]error
+	getErrs  map[string]error
+	probeTTL time.Duration
 }
 
 func (f *slowRateRedis) Pipelined(
@@ -56,27 +57,6 @@ func (f *slowRateRedis) Pipelined(
 	return pending.cmds, pending.firstErr
 }
 
-// SetNX 实现探针租约的取用：本替身其余部分只覆盖读侧，这里是唯一的写路径。
-//
-// 为何要真做「键存在即失败」而不是恒真：租约唯一性（最多 1 个在飞）就是靠这个语义，
-// 替身比真依赖宽容的话，那条钉子会退化成假绿。
-func (f *slowRateRedis) SetNX(_ context.Context, key string, value any, _ time.Duration) *redis.BoolCmd {
-	cmd := redis.NewBoolCmd(context.Background())
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.values == nil {
-		f.values = map[string]string{}
-	}
-	if _, ok := f.values[key]; ok {
-		cmd.SetVal(false)
-		return cmd
-	}
-	text, _ := value.(string)
-	f.values[key] = text
-	cmd.SetVal(true)
-	return cmd
-}
-
 // Eval 实现探针租约的续租与释放两条 Lua（compare-and-*）。
 //
 // 替身按脚本**内容**分派，不是按调用点硬编码：脚本里出现 GET 才做持有者比对，出现 DEL 才删，
@@ -86,8 +66,8 @@ func (f *slowRateRedis) SetNX(_ context.Context, key string, value any, _ time.D
 // 替身仍会拒绝删别人的键，那条钉子就假绿了。
 func (f *slowRateRedis) Eval(_ context.Context, script string, keys []string, args ...any) *redis.Cmd {
 	cmd := redis.NewCmd(context.Background())
-	if len(keys) != 1 || len(args) < 1 {
-		cmd.SetErr(errors.New("slowRateRedis: 只支持单键 + 至少一个参数"))
+	if (len(keys) != 1 && len(keys) != 2) || len(args) < 1 {
+		cmd.SetErr(errors.New("slowRateRedis: 只支持一至两个键 + 至少一个参数"))
 		return cmd
 	}
 	holder, _ := args[0].(string)
@@ -99,6 +79,13 @@ func (f *slowRateRedis) Eval(_ context.Context, script string, keys []string, ar
 		return cmd
 	}
 	switch {
+	case len(keys) == 2 && len(args) == 2 && strings.Contains(script, "'NX'") && strings.Contains(script, "'PX'"):
+		if _, exists := f.values[keys[1]]; exists {
+			cmd.SetVal(int64(0))
+			return cmd
+		}
+		f.values[keys[1]] = "1"
+		f.probeTTL = time.Duration(args[1].(int64)) * time.Millisecond
 	case strings.Contains(script, "DEL"):
 		delete(f.values, key)
 	case strings.Contains(script, "PEXPIRE"):

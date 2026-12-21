@@ -336,6 +336,7 @@ func (s *Selector) resolve(ctx context.Context, req Request, withAffinity bool) 
 		clientGate:     req.ClientGate,
 		cooldown:       cooldown,
 		quarantined:    quarantineExcluded,
+		ambiguousProbe: s.ambiguousCooldownProbe(req),
 		providerFilter: req.ProviderFilter,
 	})
 	dc := filtered.context

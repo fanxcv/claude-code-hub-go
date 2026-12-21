@@ -71,6 +71,9 @@ type StreamOptions struct {
 	Family gate.Family
 	// FamilyResolved 为真表示 Family 是调用方显式给的（含显式要求「不做门控」）。
 	FamilyResolved bool
+	// AmbiguousRetrySafe 为真表示当前请求正文可安全重放（无托管/外部副作用工具、
+	// 非压缩触发、普通 Responses 路径）。仅用于提交前未分类 gate_error 的一次补试。
+	AmbiguousRetrySafe bool
 	// ForceGate 为真时即使上游未声明 SSE 也走门控（对应 Node 的 codex-responses 强制流式路径）。
 	ForceGate bool
 	// GateMode 是流式内容门控模式：enforce 才门控；off 不门控。
@@ -265,7 +268,7 @@ func ForwardStream(
 		settleNonStream(pc, result, response.StatusCode)
 	}
 
-	base, err := forwardLoop(ctx, pc, initial, deps, execute, onSuccess)
+	base, err := forwardLoop(ctx, pc, initial, deps, options.AmbiguousRetrySafe, execute, onSuccess)
 	if base == nil {
 		// 尝试开始前就失败（无候选、计划构造失败）：没有上游参与，也就没有结果可言。
 		// 此处必须显式返回，不能解引用 base——那会让「请求正文非法」这类客户端错误
@@ -501,6 +504,7 @@ func (d Deps) gateFailure(err error, plan *Plan, outcome *AttemptOutcome) *Failu
 	status := gateStatusForPrecommit(precommit)
 	// 结构化临时错误帧的判定必须在下面清掉 FrameData 之前取：它同期门控那次解析。
 	transientUpstreamError := gate.IsTransientServerErrorFrame(precommit)
+	ambiguousPrecommitError := gate.IsAmbiguousPrecommitErrorFrame(precommit)
 	// 决策输入（错误规则匹配、被动整流、客户端错误体）已在上面取走；原始帧的引用在这里
 	// 释放，不让一次失败的完整上游帧随 Failure 驻留。尝试留痕只写白名单摘要。
 	chainMessage := gate.DiagnosticSummary(precommit)
@@ -531,6 +535,9 @@ func (d Deps) gateFailure(err error, plan *Plan, outcome *AttemptOutcome) *Failu
 		failure.Category = CategorySlowRate
 		failure.StatusCode = statusUpstreamTimeout
 	}
+	failure.AmbiguousPrecommitError = ambiguousPrecommitError &&
+		failure.Category == CategoryProviderError && failure.StatusCode == http.StatusBadGateway &&
+		!failure.RequestScoped && !failure.NoReplay
 	return failure
 }
 

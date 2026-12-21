@@ -100,6 +100,13 @@ func (h *Handler) forwardStream(
 	constraint checkpointConstraint,
 ) (*forward.StreamResult, error) {
 	hedge, enabled := h.hedgeDecision(ctx, spec, deps, candidate, state)
+	if enabled && options.AmbiguousRetrySafe && singleSelectedCandidate(state, candidate.Provider.ID) {
+		deps.TransientRetryOnly = true
+		enabled = false
+		h.logger.Debug("dataplane.hedge_skipped_single_candidate", map[string]any{
+			"providerId": candidate.Provider.ID,
+		})
+	}
 	if !enabled {
 		return forward.ForwardStream(ctx, pc, candidate, deps, options)
 	}
@@ -120,6 +127,13 @@ func (h *Handler) forwardStream(
 		"billLosers":  hedge.BillLosers,
 	})
 	return forward.ForwardStreamHedge(ctx, pc, candidate, deps, options, hedge)
+}
+
+// singleSelectedCandidate 报告本次选路是否只有唯一健康候选：仅此情况允许关掉竞速、
+// 走串行以提供一次受控的未分类预提交补试，避免竞速单候选完全没有同家重试。
+func singleSelectedCandidate(state *RequestState, providerID int64) bool {
+	captured, ok := state.selectionFor(providerID)
+	return ok && captured.Context.AfterHealthCheck == 1
 }
 
 // requestsHostedTool 报告正文里是否可能出现服务端执行或无法确认的工具：重放这类请求会让上游

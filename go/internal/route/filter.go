@@ -56,6 +56,8 @@ type filterInput struct {
 	// 成因必须带过来：同一个冷却键有两个写入者（故障回避 / 低速降权），两者记的理由不同，
 	// 而「渠道故障」不该在链上被写成「渠道慢」（见 cooldownRejection）。
 	cooldown map[int64]CooldownKind
+	// ambiguousProbe 原子领取一次「未分类预提交错误」的恢复探针；nil 时 fail-closed。
+	ambiguousProbe func(context.Context, int64) bool
 	// quarantined 是本次「因低速隔离而不该参与竞争」的候选集合（值为真即排除）。
 	//
 	// 判定（准入档位 + 按请求的准入闸门）在 resolve 里一次算好再传进来：applyFilters 是纯过滤，
@@ -197,6 +199,7 @@ func (s *Selector) applyFilters(
 	healthFiltered := make([]Filtered, 0, len(enabled))
 	softRejected := make([]Provider, 0, len(enabled))
 	quarantineRejected := make([]Provider, 0, len(enabled))
+	ambiguousRejected := make([]Provider, 0, len(enabled))
 	reject := func(p Provider, record Filtered) {
 		healthFiltered = append(healthFiltered, record)
 		if softSignalRejection(record.Reason) {
@@ -211,6 +214,9 @@ func (s *Selector) applyFilters(
 		// 会话级低速冷却在**熔断之后**判定（软回避不应改写硬故障的归因）。
 		// 它不改变 afterHealthCheck 的口径：那个计数是熔断步的产物，本判定属另一个维度。
 		if blocked, record := s.cooldownRejection(p, in); blocked {
+			if in.cooldown[p.ID] == CooldownAmbiguousPrecommit && !in.quarantined[p.ID] {
+				ambiguousRejected = append(ambiguousRejected, p)
+			}
 			reject(p, record)
 			continue
 		}
@@ -244,6 +250,22 @@ func (s *Selector) applyFilters(
 			}
 			healthFiltered[index].Reason = ReasonNoAlternativeFailOpen
 			healthFiltered[index].Details = string(ReasonNoAlternativeFailOpen)
+		}
+	}
+	if len(healthy) == 0 && len(softRejected) == 0 && len(ambiguousRejected) > 0 && in.ambiguousProbe != nil {
+		for _, provider := range ambiguousRejected {
+			if !in.ambiguousProbe(ctx, provider.ID) {
+				continue
+			}
+			healthy = append(healthy, provider)
+			for index := range healthFiltered {
+				if healthFiltered[index].ID == provider.ID &&
+					healthFiltered[index].Reason == ReasonAmbiguousPrecommitCooldown {
+					healthFiltered[index].Reason = ReasonNoAlternativeFailOpen
+					healthFiltered[index].Details = string(ReasonNoAlternativeFailOpen)
+				}
+			}
+			break
 		}
 	}
 	dc.FilteredProviders = append(dc.FilteredProviders, healthFiltered...)
@@ -304,6 +326,8 @@ func softSignalRejection(reason Reason) bool {
 // 两个取值同名（理由与详情逐字一致），是因为它们本就是一回事；分开取名只会多一处可漂移的映射。
 func cooldownReason(kind CooldownKind) (Reason, string) {
 	switch kind {
+	case CooldownAmbiguousPrecommit:
+		return ReasonAmbiguousPrecommitCooldown, string(ReasonAmbiguousPrecommitCooldown)
 	case CooldownSlowRate:
 		return ReasonSlowRateCooldown, string(ReasonSlowRateCooldown)
 	case CooldownUpstreamStreamCut:
