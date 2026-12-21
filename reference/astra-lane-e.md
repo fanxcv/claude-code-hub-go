@@ -56,4 +56,3 @@ node reference/astra-lane-e/preview-server.mjs --dist /path/to/baseline-out --po
 - 明暗：`?theme=dark` / `?theme=light` 注入 localStorage 与 `html.dark`；也可用页面右上角主题切换
 - 对照：before 用 4174、after 用 4173，两边都加载同一 fixture 的 24 行长值日志（含超长模型/供应商/会话、>300 字错误、协议转换损失、竞速输家计费、重放、非计费、拦截行），mock 路由见 `preview-server.mjs` 的 `listMockRoutes()`。
 - 该服务器只服务静态导出与内存 mock，不连 PG/Redis/上游；只用于 UI 布局与交互预览，不等价于后端 E2E。
-
