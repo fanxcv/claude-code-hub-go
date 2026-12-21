@@ -73,6 +73,8 @@ interface ErrorDetailsDialogProps {
   initialTab?: TabValue;
   /** Index into providerChain to expand by default in LogicTraceTab */
   initialExpandedChainIndex?: number;
+  /** 使用记录页紧凑模式：自适应该页的抽屉宽度、触控尺寸与完整错误展示；默认保持旧样式。 */
+  compact?: boolean;
 }
 
 type TabValue = "summary" | "logic-trace" | "performance";
@@ -131,6 +133,7 @@ export function ErrorDetailsDialog({
   scrollToRedirect,
   initialTab,
   initialExpandedChainIndex,
+  compact = false,
 }: ErrorDetailsDialogProps) {
   const t = useTranslations("dashboard.logs.details");
   const [internalOpen, setInternalOpen] = useState(false);
@@ -320,7 +323,10 @@ export function ErrorDetailsDialog({
       <SheetTrigger asChild>
         <Button
           variant="ghost"
-          className="min-h-11 p-0 font-normal hover:bg-transparent sm:min-h-0"
+          className={cn(
+            "p-0 font-normal hover:bg-transparent",
+            compact ? "min-h-11 sm:min-h-0" : "h-auto"
+          )}
         >
           <Badge variant="outline" className={getStatusBadgeClassName()}>
             {isInProgress ? t("inProgress") : statusCode}
@@ -329,10 +335,14 @@ export function ErrorDetailsDialog({
       </SheetTrigger>
       <SheetContent
         side="right"
-        className="w-[calc(100vw-0.5rem)] max-w-none overflow-y-auto px-3 pb-[env(safe-area-inset-bottom)] sm:w-[min(680px,calc(100vw-2rem))] sm:px-4 lg:px-5 xl:w-[680px] [&>button]:top-2 [&>button]:right-2 [&>button]:size-11 sm:[&>button]:top-3 sm:[&>button]:right-3 sm:[&>button]:size-8"
+        className={
+          compact
+            ? "w-[calc(100vw-0.5rem)] max-w-none overflow-y-auto px-3 pb-[env(safe-area-inset-bottom)] sm:w-[min(680px,calc(100vw-2rem))] sm:px-4 lg:px-5 xl:w-[680px] [&>button]:top-2 [&>button]:right-2 [&>button]:size-11 sm:[&>button]:top-3 sm:[&>button]:right-3 sm:[&>button]:size-8"
+            : "w-[95vw] sm:w-[480px] md:w-[540px] lg:w-[600px] xl:w-[640px] sm:max-w-none overflow-y-auto px-4 sm:px-6"
+        }
       >
-        <SheetHeader className="pb-1 pr-10">
-          <SheetTitle className="flex flex-wrap items-center gap-2 text-base">
+        <SheetHeader className={compact ? "pb-1 pr-10" : "pb-2"}>
+          <SheetTitle className={cn("flex items-center gap-2", compact && "flex-wrap text-base")}>
             {t("title")}
             {isReplay && (
               <Badge variant="outline" className="border-teal-600 text-teal-700 dark:text-teal-300">
@@ -342,7 +352,7 @@ export function ErrorDetailsDialog({
           </SheetTitle>
         </SheetHeader>
 
-        <div className="pb-6">
+        <div className={compact ? "pb-6" : "pb-8"}>
           <Tabs
             value={activeTab}
             onValueChange={(v) => setActiveTab(v as TabValue)}
@@ -352,52 +362,65 @@ export function ErrorDetailsDialog({
               <TabsTrigger
                 value="summary"
                 className={cn(
-                  "flex min-h-11 items-center justify-center gap-1.5 px-2 py-2 text-xs sm:min-h-9 sm:text-sm",
+                  compact
+                    ? "flex min-h-11 items-center justify-center gap-1.5 px-2 py-2 text-xs sm:min-h-9 sm:text-sm"
+                    : "flex items-center gap-1.5 px-2 py-1.5 text-xs sm:text-sm",
                   "data-[state=active]:bg-background"
                 )}
               >
                 <FileText className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
-                <span>{t("tabs.summary")}</span>
+                <span className={compact ? undefined : "hidden sm:inline"}>
+                  {t("tabs.summary")}
+                </span>
               </TabsTrigger>
               <TabsTrigger
                 value="logic-trace"
                 className={cn(
-                  "flex min-h-11 items-center justify-center gap-1.5 px-2 py-2 text-xs sm:min-h-9 sm:text-sm",
+                  compact
+                    ? "flex min-h-11 items-center justify-center gap-1.5 px-2 py-2 text-xs sm:min-h-9 sm:text-sm"
+                    : "flex items-center gap-1.5 px-2 py-1.5 text-xs sm:text-sm",
                   "data-[state=active]:bg-background"
                 )}
               >
                 <GitBranch className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
-                <span>{t("tabs.logicTrace")}</span>
+                <span className={compact ? undefined : "hidden sm:inline"}>
+                  {t("tabs.logicTrace")}
+                </span>
               </TabsTrigger>
               <TabsTrigger
                 value="performance"
                 className={cn(
-                  "flex min-h-11 items-center justify-center gap-1.5 px-2 py-2 text-xs sm:min-h-9 sm:text-sm",
+                  compact
+                    ? "flex min-h-11 items-center justify-center gap-1.5 px-2 py-2 text-xs sm:min-h-9 sm:text-sm"
+                    : "flex items-center gap-1.5 px-2 py-1.5 text-xs sm:text-sm",
                   "data-[state=active]:bg-background"
                 )}
               >
                 <Gauge className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
-                <span>{t("tabs.performance")}</span>
+                <span className={compact ? undefined : "hidden sm:inline"}>
+                  {t("tabs.performance")}
+                </span>
               </TabsTrigger>
             </TabsList>
 
-            <TabsContent value="summary" className="mt-3">
+            <TabsContent value="summary" className={compact ? "mt-3" : "mt-4"}>
               <SummaryTab
                 {...sharedProps}
                 hasMessages={hasMessages}
                 checkingMessages={checkingMessages}
                 onViewLogicTrace={() => setActiveTab("logic-trace")}
+                compact={compact}
               />
             </TabsContent>
 
-            <TabsContent value="logic-trace" className="mt-3">
+            <TabsContent value="logic-trace" className={compact ? "mt-3" : "mt-4"}>
               <LogicTraceTab
                 {...sharedProps}
                 initialExpandedChainIndex={initialExpandedChainIndex}
               />
             </TabsContent>
 
-            <TabsContent value="performance" className="mt-3">
+            <TabsContent value="performance" className={compact ? "mt-3" : "mt-4"}>
               <PerformanceTab {...sharedProps} />
             </TabsContent>
           </Tabs>

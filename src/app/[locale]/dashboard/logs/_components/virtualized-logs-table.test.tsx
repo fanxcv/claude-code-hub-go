@@ -15,6 +15,10 @@ let mockError: unknown = null;
 let mockHasNextPage = false;
 let mockIsFetchingNextPage = false;
 const useInfiniteQuerySpy = vi.hoisted(() => vi.fn());
+const virtualizerMock = vi.hoisted(() => ({
+  estimateSize: null as ((index: number) => number) | null,
+  measureElement: vi.fn(),
+}));
 
 vi.mock("next-intl", () => ({
   useTranslations: () => (key: string, values?: Record<string, string>) =>
@@ -46,25 +50,29 @@ vi.mock("@tanstack/react-query", () => ({
 }));
 
 vi.mock("@tanstack/react-virtual", () => ({
-  useVirtualizer: () => ({
-    getTotalSize: () => mockLogs.length * 52,
-    getVirtualItems: () => [
-      ...mockLogs.map((_, index) => ({
-        index,
-        start: index * 52,
-        size: 52,
-      })),
-      ...(mockHasNextPage
-        ? [
-            {
-              index: mockLogs.length,
-              start: mockLogs.length * 52,
-              size: 52,
-            },
-          ]
-        : []),
-    ],
-  }),
+  useVirtualizer: (options?: { estimateSize?: (index: number) => number }) => {
+    virtualizerMock.estimateSize = options?.estimateSize ?? null;
+    return {
+      measureElement: virtualizerMock.measureElement,
+      getTotalSize: () => mockLogs.length * 52,
+      getVirtualItems: () => [
+        ...mockLogs.map((_, index) => ({
+          index,
+          start: index * 52,
+          size: 52,
+        })),
+        ...(mockHasNextPage
+          ? [
+              {
+                index: mockLogs.length,
+                start: mockLogs.length * 52,
+                size: 52,
+              },
+            ]
+          : []),
+      ],
+    };
+  },
 }));
 
 let mockIsProviderFinalized = true;
@@ -796,7 +804,7 @@ describe("virtualized-logs-table multiplier badge", () => {
     // 一直送到滚动体；shrink-0 保证小屏下滚动体不被压到 600px 以下。
     for (const wrappers of [
       container.querySelector("div.overflow-x-auto"),
-      container.querySelector("div.min-w-\\[1120px\\]"),
+      container.querySelector("div.min-w-\\[900px\\]"),
     ]) {
       expect(wrappers).not.toBeNull();
       expect(wrappers?.className).toContain("flex-col");
@@ -817,6 +825,65 @@ describe("virtualized-logs-table multiplier badge", () => {
     container.remove();
   });
 
+  test("默认保持 52px 与原布局约束，compact 启用 44px 与动态行高", async () => {
+    mockIsLoading = false;
+    mockIsError = false;
+    mockError = null;
+    mockHasNextPage = false;
+    mockIsFetchingNextPage = false;
+    mockLogs = [makeLog({ id: 1, costMultiplier: null })];
+    virtualizerMock.measureElement.mockClear();
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const findHeader = () =>
+      Array.from(container.querySelectorAll("div")).find((element) =>
+        element.className.includes("tracking-wide")
+      ) as HTMLDivElement | undefined;
+    const findRow = () =>
+      Array.from(container.querySelectorAll("div")).find(
+        (element) =>
+          element.style.position === "absolute" && element.style.transform.includes("translateY")
+      ) as HTMLDivElement | undefined;
+
+    await act(async () => {
+      root.render(<VirtualizedLogsTable filters={{}} autoRefreshEnabled={false} />);
+    });
+
+    expect(virtualizerMock.estimateSize?.(0)).toBe(52);
+    expect(container.querySelector("div.min-w-\\[900px\\]")).not.toBeNull();
+    expect(container.querySelector("div.min-w-\\[1120px\\]")).toBeNull();
+    expect(findHeader()?.className).toContain("h-8");
+    expect(findHeader()?.className).toContain("text-[11px]");
+    expect(findRow()?.style.height).toBe("52px");
+    expect(findRow()?.style.minHeight).toBe("");
+    expect(findRow()?.hasAttribute("data-index")).toBe(false);
+    expect(findRow()?.className).not.toContain("py-1");
+    expect(virtualizerMock.measureElement).not.toHaveBeenCalled();
+    expect(dialogProps.latest?.compact).toBe(false);
+
+    await act(async () => {
+      root.render(<VirtualizedLogsTable filters={{}} autoRefreshEnabled={false} compact />);
+    });
+
+    expect(virtualizerMock.estimateSize?.(0)).toBe(44);
+    expect(container.querySelector("div.min-w-\\[1120px\\]")).not.toBeNull();
+    expect(findHeader()?.className).toContain("min-h-8");
+    expect(findHeader()?.className).toContain("text-xs");
+    expect(findRow()?.getAttribute("data-index")).toBe("0");
+    expect(findRow()?.style.height).toBe("");
+    expect(findRow()?.style.minHeight).toBe("52px");
+    expect(findRow()?.className).toContain("py-1");
+    expect(virtualizerMock.measureElement).toHaveBeenCalled();
+    expect(dialogProps.latest?.compact).toBe(true);
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
   test("fillViewport 用剩余视口设置表体高度而非固定 600px", async () => {
     mockIsLoading = false;
     mockIsError = false;
@@ -826,19 +893,17 @@ describe("virtualized-logs-table multiplier badge", () => {
     mockLogs = [makeLog({ id: 1, costMultiplier: null })];
 
     const originalInnerHeight = window.innerHeight;
-    const rectSpy = vi
-      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
-      .mockReturnValue({
-        top: 180,
-        bottom: 180,
-        left: 0,
-        right: 0,
-        width: 1000,
-        height: 0,
-        x: 0,
-        y: 180,
-        toJSON: () => ({}),
-      } as DOMRect);
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      top: 180,
+      bottom: 180,
+      left: 0,
+      right: 0,
+      width: 1000,
+      height: 0,
+      x: 0,
+      y: 180,
+      toJSON: () => ({}),
+    } as DOMRect);
     Object.defineProperty(window, "innerHeight", {
       configurable: true,
       value: 900,
@@ -848,9 +913,7 @@ describe("virtualized-logs-table multiplier badge", () => {
     document.body.appendChild(container);
     const root = createRoot(container);
     await act(async () => {
-      root.render(
-        <VirtualizedLogsTable filters={{}} autoRefreshEnabled={false} fillViewport />
-      );
+      root.render(<VirtualizedLogsTable filters={{}} autoRefreshEnabled={false} fillViewport />);
     });
 
     const scroller = container.querySelector(

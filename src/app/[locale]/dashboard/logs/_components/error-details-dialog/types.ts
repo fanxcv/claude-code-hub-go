@@ -111,6 +111,8 @@ export interface SummaryTabProps extends TabSharedProps {
   checkingMessages: boolean;
   /** Callback to switch to Logic Trace tab */
   onViewLogicTrace?: () => void;
+  /** 使用记录页紧凑模式：收紧间距并完整展示错误摘要；默认保持旧样式。 */
+  compact?: boolean;
 }
 
 /**

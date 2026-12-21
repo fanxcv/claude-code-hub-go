@@ -46,6 +46,8 @@ interface ProviderChainPopoverProps {
   hasCostBadge?: boolean;
   /** Callback when a chain item is clicked in the popover */
   onChainItemClick?: (chainIndex: number) => void;
+  /** 使用记录页紧凑模式：长供应商/路由标签自然换行；默认沿用截断。 */
+  compact?: boolean;
 }
 
 function parseGroupTags(groupTag?: string | null): string[] {
@@ -309,6 +311,7 @@ export function ProviderChainPopover({
   finalProvider,
   hasCostBadge = false,
   onChainItemClick,
+  compact = false,
 }: ProviderChainPopoverProps) {
   const t = useTranslations("dashboard");
   const tChain = useTranslations("provider-chain");
@@ -372,12 +375,22 @@ export function ProviderChainPopover({
             className="h-auto p-0 font-normal hover:bg-transparent w-full min-w-0"
             aria-label={`${triggerProviderName} - ${compactRouteDescription} - ${tRouting("discoveryCompact", { rounds, attempts })}`}
           >
-            <span className="flex w-full min-w-0 items-center gap-1">
+            <span
+              className={cn(
+                "flex w-full min-w-0 items-center gap-1",
+                !compact && "overflow-hidden"
+              )}
+            >
               <Zap className="h-3 w-3 shrink-0 text-blue-500" />
               <span
-                className="min-w-0 flex-1 break-words whitespace-normal text-left [overflow-wrap:anywhere]"
+                className={cn(
+                  "min-w-0 flex-1",
+                  compact
+                    ? "break-words whitespace-normal text-left [overflow-wrap:anywhere]"
+                    : "truncate"
+                )}
                 dir="auto"
-                title={triggerProviderName}
+                title={compact ? triggerProviderName : undefined}
               >
                 {triggerProviderName}
               </span>
@@ -392,7 +405,9 @@ export function ProviderChainPopover({
                 data-winner-origin={winnerOrigin}
                 title={compactRouteDescription}
               >
-                <span className="break-words whitespace-normal">{routeLabel}</span>
+                <span className={compact ? "break-words whitespace-normal" : "truncate"}>
+                  {routeLabel}
+                </span>
               </Badge>
             </span>
           </Button>
@@ -990,8 +1005,11 @@ export function ProviderChainPopover({
                 <div className={cn("flex-1 pb-3", isLast && "pb-0")}>
                   <div className="flex items-center gap-2">
                     <span
-                      className="text-xs font-medium break-words whitespace-normal [overflow-wrap:anywhere]"
-                      title={item.name}
+                      className={cn(
+                        "text-xs font-medium",
+                        compact && "break-words whitespace-normal [overflow-wrap:anywhere]"
+                      )}
+                      title={compact ? item.name : undefined}
                     >
                       {item.name}
                     </span>

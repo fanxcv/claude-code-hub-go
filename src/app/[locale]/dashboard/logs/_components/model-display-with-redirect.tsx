@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { ModelVendorIcon } from "@/components/customs/model-vendor-icon";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
 import { copyTextToClipboard } from "@/lib/utils/clipboard";
 import { resolveModelAuditDisplay } from "@/lib/utils/model-audit-display";
 import type { BillingModelSource } from "@/types/system-config";
@@ -17,6 +18,7 @@ interface ModelDisplayWithRedirectProps {
   actualResponseModel?: string | null;
   billingModelSource: BillingModelSource;
   onRedirectClick?: () => void;
+  compact?: boolean;
 }
 
 export function ModelDisplayWithRedirect({
@@ -25,6 +27,7 @@ export function ModelDisplayWithRedirect({
   actualResponseModel = null,
   billingModelSource,
   onRedirectClick,
+  compact = false,
 }: ModelDisplayWithRedirectProps) {
   const tCommon = useTranslations("common");
   const tAudit = useTranslations("dashboard.logs.details.modelAudit");
@@ -57,13 +60,20 @@ export function ModelDisplayWithRedirect({
         <Tooltip>
           <TooltipTrigger asChild>
             <div
-              className="flex items-start gap-1 text-xs text-muted-foreground cursor-help"
+              className={cn(
+                "flex gap-1 text-xs text-muted-foreground cursor-help",
+                compact ? "items-start" : "items-center truncate"
+              )}
               aria-label={tAudit("secondaryLineAriaLabel", {
                 model: audit.secondaryActualModel,
               })}
             >
               <span aria-hidden>{tAudit("arrowPrefix")}</span>
-              <span className="break-words whitespace-normal [overflow-wrap:anywhere]">
+              <span
+                className={
+                  compact ? "break-words whitespace-normal [overflow-wrap:anywhere]" : "truncate"
+                }
+              >
                 {audit.secondaryActualModel}
               </span>
             </div>
@@ -81,8 +91,13 @@ export function ModelDisplayWithRedirect({
         <div className="flex items-center gap-1.5 min-w-0">
           {billingModel ? <ModelVendorIcon modelId={billingModel} /> : null}
           <span
-            className="break-words whitespace-normal cursor-pointer hover:underline [overflow-wrap:anywhere]"
-            title={billingModel || undefined}
+            className={cn(
+              "cursor-pointer hover:underline",
+              compact
+                ? "break-words whitespace-normal [overflow-wrap:anywhere]"
+                : "truncate max-w-full"
+            )}
+            title={compact ? billingModel || undefined : undefined}
             onClick={handleCopyModel}
           >
             {billingModel || "-"}
@@ -96,11 +111,14 @@ export function ModelDisplayWithRedirect({
   // 计费模型 + 重定向标记（只显示图标）
   return (
     <div className="flex flex-col min-w-0 gap-0.5">
-      <div className="flex items-start gap-1.5 min-w-0">
+      <div className={cn("flex gap-1.5 min-w-0", compact ? "items-start" : "items-center")}>
         {billingModel ? <ModelVendorIcon modelId={billingModel} /> : null}
         <span
-          className="break-words whitespace-normal cursor-pointer hover:underline [overflow-wrap:anywhere]"
-          title={billingModel || undefined}
+          className={cn(
+            "cursor-pointer hover:underline",
+            compact ? "break-words whitespace-normal [overflow-wrap:anywhere]" : "truncate"
+          )}
+          title={compact ? billingModel || undefined : undefined}
           onClick={handleCopyModel}
         >
           {billingModel}

@@ -84,6 +84,7 @@ export function SummaryTab({
   hasMessages,
   checkingMessages,
   onViewLogicTrace,
+  compact = false,
 }: SummaryTabProps) {
   const t = useTranslations("dashboard.logs.details");
   const [ipDialogOpen, setIpDialogOpen] = useState(false);
@@ -226,7 +227,7 @@ export function SummaryTab({
   const cacheSplit = resolveCacheCreationSplit();
 
   return (
-    <div className="space-y-4">
+    <div className={compact ? "space-y-4" : "space-y-6"}>
       {/* Status Hero */}
       <div
         className={cn(
@@ -356,7 +357,7 @@ export function SummaryTab({
           <h4 className="text-sm font-semibold">{t("metadata.sessionInfo")}</h4>
           <div className="rounded-lg border bg-card divide-y">
             {identityRows.map((identity) => (
-              <div className="p-3" key={`${identity.label}-${identity.value}`}>
+              <div className={compact ? "p-3" : "p-4"} key={`${identity.label}-${identity.value}`}>
                 <div className="flex items-center gap-3">
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2">
@@ -1021,8 +1022,19 @@ export function SummaryTab({
             {t("errorMessage")}
           </h4>
           <div className="rounded-lg border bg-rose-50 dark:bg-rose-950/20 p-3">
-            <p className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words text-xs text-rose-800 dark:text-rose-200 font-mono">
-              {errorMessage}
+            <p
+              className={cn(
+                "text-xs text-rose-800 dark:text-rose-200 font-mono",
+                compact
+                  ? "max-h-64 overflow-y-auto whitespace-pre-wrap break-words"
+                  : "line-clamp-3"
+              )}
+            >
+              {compact
+                ? errorMessage
+                : errorMessage.length > 200
+                  ? `${errorMessage.slice(0, 200)}...`
+                  : errorMessage}
             </p>
             {isFake200PostStreamFailure && fake200Reason && (
               <p className="mt-2 text-[11px] text-rose-800 dark:text-rose-200">

@@ -508,6 +508,7 @@ function UsageLogsViewContent({
             autoRefreshEnabled={false}
             hiddenColumns={hiddenColumns}
             serverTimeZone={serverTimeZone}
+            compact
             fillViewport
             viewportFillKey={`${isFilterOpen}-${hasStatsFilters}-${activeFilterCount}`}
             onHistoryBrowsingChange={handleInlineHistoryBrowsingChange}
@@ -603,6 +604,7 @@ function UsageLogsViewContent({
               hiddenColumns={hideProviderColumn ? ["provider"] : undefined}
               bodyClassName="h-[calc(var(--cch-viewport-height,100vh)_-_56px_-_32px_-_40px)]"
               serverTimeZone={serverTimeZone}
+              compact
               onHistoryBrowsingChange={handleFullscreenHistoryBrowsingChange}
               onDetailsOpenChange={handleDetailsOpenChange}
               onApplyFilters={handleFilterChange}
