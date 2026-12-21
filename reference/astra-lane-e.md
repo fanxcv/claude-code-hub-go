@@ -1,6 +1,6 @@
 # Lane E：使用记录页紧凑样板设计（修订 0）
 
-基线：`217e1cbd06b3bf000ad78a2172258b859083f8fe`（工作树 `manager/v6/worker/9c1d7dae5e841530/8abfd09a6c1f061a`）。上游设计见 `docs/astra-audit-design.md` 的 E 节与 `/tmp/cch-ui-compact-astra.md`。只改本 worktree 的使用记录页及其直接专用组件/样式、相关单测、`messages/{en,zh-CN}` 日志词条、本文件与离线预览 fixture/bootstrap；不动导航、其他页面、Go 后端或全站默认。
+基线：`217e1cbd06b3bf000ad78a2172258b859083f8fe`（工作树 `manager/v6/worker/9c1d7dae5e841530/8abfd09a6c1f061a`）。上游设计见 `docs/astra-audit-design.md` 的 E 节与 `/tmp/cch-ui-compact-astra.md`。只改本 worktree 的使用记录页及其直接专用组件/样式、相关单测、`messages/en`、`messages/zh-CN` 日志词条、本文件与离线预览 fixture/bootstrap；不动导航、其他页面、Go 后端或全站默认。
 
 ## 根因
 
@@ -21,7 +21,7 @@
 
 ## 边界
 
-- 只写 `src/app/[locale]/dashboard/logs/**`、本页专用组件/样式、相关 `tests/unit/**`、`messages/en|zh-CN/dashboard.json` 的 `logs` 词条、`reference/astra-lane-e.md` 与 `reference/astra-lane-e/` 离线预览 fixture/bootstrap。
+- 只写 `src/app/[locale]/dashboard/logs/**`、本页专用组件/样式、相关 `tests/unit/**`、`messages/en/dashboard.json`、`messages/zh-CN/dashboard.json` 的 `logs` 词条、`reference/astra-lane-e.md` 与 `reference/astra-lane-e/` 离线预览 fixture/bootstrap。
 - 不改 `DashboardMain`/`DashboardHeader`/全局样式/UI 基础组件/其他页面/导航/Go/迁移；不改权限、查询、刷新、筛选语义、导出、分页/游标加载、审计损失/重试/错误字段与详情字段集合。
 - 不缩字号伪装紧凑；长值用换行/加宽/表内横向滚动与完整详情兜底；中英同步、无 emoji；明暗样式使用既有语义 token。
 - 不运行全仓 test/lint、不做真实 PG/Redis/上游 E2E、不做最终视觉验收；预览为离线静态导出 + 本地 mock，不冒充后端 E2E。
