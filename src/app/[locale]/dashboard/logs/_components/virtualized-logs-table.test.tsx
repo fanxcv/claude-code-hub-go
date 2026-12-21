@@ -796,7 +796,7 @@ describe("virtualized-logs-table multiplier badge", () => {
     // 一直送到滚动体；shrink-0 保证小屏下滚动体不被压到 600px 以下。
     for (const wrappers of [
       container.querySelector("div.overflow-x-auto"),
-      container.querySelector("div.min-w-\\[900px\\]"),
+      container.querySelector("div.min-w-\\[1120px\\]"),
     ]) {
       expect(wrappers).not.toBeNull();
       expect(wrappers?.className).toContain("flex-col");
@@ -815,6 +815,60 @@ describe("virtualized-logs-table multiplier badge", () => {
       root.unmount();
     });
     container.remove();
+  });
+
+  test("fillViewport 用剩余视口设置表体高度而非固定 600px", async () => {
+    mockIsLoading = false;
+    mockIsError = false;
+    mockError = null;
+    mockHasNextPage = false;
+    mockIsFetchingNextPage = false;
+    mockLogs = [makeLog({ id: 1, costMultiplier: null })];
+
+    const originalInnerHeight = window.innerHeight;
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue({
+        top: 180,
+        bottom: 180,
+        left: 0,
+        right: 0,
+        width: 1000,
+        height: 0,
+        x: 0,
+        y: 180,
+        toJSON: () => ({}),
+      } as DOMRect);
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      value: 900,
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <VirtualizedLogsTable filters={{}} autoRefreshEnabled={false} fillViewport />
+      );
+    });
+
+    const scroller = container.querySelector(
+      "div.h-\\[600px\\].overflow-auto"
+    ) as HTMLDivElement | null;
+    expect(scroller).not.toBeNull();
+    expect(scroller?.getAttribute("data-layout-fill")).toBe("viewport");
+    expect(scroller?.style.height).toBe("708px");
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    rectSpy.mockRestore();
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      value: originalInnerHeight,
+    });
   });
 
   test("renders blocked badge and loader row when applicable", () => {

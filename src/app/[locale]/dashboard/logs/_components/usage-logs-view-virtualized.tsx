@@ -365,7 +365,7 @@ function UsageLogsViewContent({
 
   return (
     <>
-      <div className="flex grow shrink-0 flex-col gap-3">
+      <div className="flex min-h-0 grow shrink-0 flex-col gap-2">
         {/* Stats Summary */}
         {hasStatsFilters && (
           <UsageLogsStatsPanel
@@ -378,16 +378,16 @@ function UsageLogsViewContent({
 
         {/* Toolbar + Filter */}
         <Collapsible open={isFilterOpen} onOpenChange={setIsFilterOpen}>
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             {/* Left: Filter trigger + collapsed-state quick user filter */}
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
               <CollapsibleTrigger asChild>
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-card px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground hover:border-border cursor-pointer select-none transition-colors"
+                  className="inline-flex min-h-11 max-w-full items-center gap-1.5 rounded-lg border border-border/60 bg-card px-3 py-1.5 text-left text-sm text-muted-foreground hover:text-foreground hover:border-border cursor-pointer select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 sm:min-h-8"
                 >
-                  <Filter className="h-3.5 w-3.5" />
-                  <span>{t("title.filterCriteria")}</span>
+                  <Filter className="h-3.5 w-3.5 shrink-0" />
+                  <span className="break-words whitespace-normal">{t("title.filterCriteria")}</span>
                   {activeFilterCount > 0 && (
                     <Badge
                       variant="secondary"
@@ -414,7 +414,7 @@ function UsageLogsViewContent({
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  className="min-h-11 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground sm:min-h-8"
                   onClick={() => router.push("/dashboard/logs")}
                 >
                   <X className="h-3.5 w-3.5" />
@@ -424,7 +424,7 @@ function UsageLogsViewContent({
             </div>
 
             {/* Right: Table controls */}
-            <div className="flex items-center gap-1">
+            <div className="flex min-w-0 flex-wrap items-center justify-end gap-1 sm:gap-1.5">
               <ColumnVisibilityDropdown
                 userId={userId}
                 tableId="usage-logs"
@@ -435,7 +435,7 @@ function UsageLogsViewContent({
                 variant="ghost"
                 size="icon"
                 onClick={() => void handleEnterFullscreen()}
-                className="h-8 w-8"
+                className="h-11 w-11 sm:h-8 sm:w-8"
                 aria-label={t("logs.actions.fullscreen")}
               >
                 <Expand className="h-3.5 w-3.5" />
@@ -445,7 +445,7 @@ function UsageLogsViewContent({
                 variant="ghost"
                 size="icon"
                 onClick={handleManualRefresh}
-                className="h-8 w-8"
+                className="h-11 w-11 sm:h-8 sm:w-8"
                 disabled={isFullscreenOpen}
                 aria-label={t("logs.actions.refresh")}
               >
@@ -483,7 +483,7 @@ function UsageLogsViewContent({
           </div>
 
           <CollapsibleContent forceMount className={cn(!isFilterOpen && "hidden")}>
-            <div className="mt-3 rounded-lg border border-border/60 bg-card p-4">
+            <div className="mt-2 rounded-lg border border-border/60 bg-card/40 p-3">
               <UsageLogsFilters
                 isAdmin={isAdmin}
                 providers={resolvedProviders}
@@ -500,7 +500,7 @@ function UsageLogsViewContent({
         </Collapsible>
 
         {/* Table */}
-        <div className="flex grow shrink-0 flex-col overflow-hidden rounded-lg border border-border/60">
+        <div className="flex min-h-0 grow shrink-0 flex-col overflow-hidden rounded-lg border border-border/60">
           <VirtualizedLogsTable
             filters={filters}
             currencyCode={resolvedCurrencyCode}
@@ -508,6 +508,8 @@ function UsageLogsViewContent({
             autoRefreshEnabled={false}
             hiddenColumns={hiddenColumns}
             serverTimeZone={serverTimeZone}
+            fillViewport
+            viewportFillKey={`${isFilterOpen}-${hasStatsFilters}-${activeFilterCount}`}
             onHistoryBrowsingChange={handleInlineHistoryBrowsingChange}
             onDetailsOpenChange={handleDetailsOpenChange}
             onApplyFilters={handleFilterChange}

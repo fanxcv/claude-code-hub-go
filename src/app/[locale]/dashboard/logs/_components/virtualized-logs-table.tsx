@@ -45,6 +45,7 @@ import {
 import { hasPriorityServiceTierSpecialSetting } from "@/lib/utils/special-settings";
 import type { BillingModelSource } from "@/types/system-config";
 import type { UsageLogRow, UsageLogsBatchResult } from "@/types/usage-logs";
+import { useViewportTableHeight } from "../_hooks/use-viewport-table-height";
 import { nextPageCursor } from "../_utils/logs-refresh";
 import { ErrorDetailsDialog } from "./error-details-dialog";
 import { ModelDisplayWithRedirect } from "./model-display-with-redirect";
@@ -53,7 +54,7 @@ import { ProviderChainPopover } from "./provider-chain-popover";
 import { ThinkingEffortDisplay } from "./thinking-effort-display";
 
 const BATCH_SIZE = 50;
-const ROW_HEIGHT = 52; // Estimated row height in pixels
+const ROW_HEIGHT = 44; // 单行基线；长模型/供应商换行时由虚拟列表动态测量
 
 export type LogsFetchFn = (
   params: VirtualizedLogsTableFilters & {
@@ -174,6 +175,10 @@ interface VirtualizedLogsTableProps {
   onDetailsOpenChange?: (open: boolean) => void;
   /** 行内「只看该会话/该供应商」：只带一个维度，其余筛选保持不变。 */
   onApplyFilters?: (patch: VirtualizedLogsTableFilters) => void;
+  /** 使用记录页启用：表体高度随剩余视口计算，非日志宿主保持原回退高度。 */
+  fillViewport?: boolean;
+  /** 筛选展开/摘要出现等布局变化时触发重新测量。 */
+  viewportFillKey?: string;
 }
 
 export function VirtualizedLogsTable({
@@ -194,6 +199,8 @@ export function VirtualizedLogsTable({
   onHistoryBrowsingChange,
   onDetailsOpenChange,
   onApplyFilters,
+  fillViewport = false,
+  viewportFillKey,
 }: VirtualizedLogsTableProps) {
   const t = useTranslations("dashboard");
   const tChain = useTranslations("provider-chain");
@@ -316,6 +323,8 @@ export function VirtualizedLogsTable({
     overscan: 10,
     getItemKey,
   });
+
+  const viewportTableHeight = useViewportTableHeight(fillViewport, parentRef, viewportFillKey);
 
   useEffect(() => {
     setIsHistoryBrowsing(showScrollToTop);
@@ -731,16 +740,16 @@ export function VirtualizedLogsTable({
 
       {/* Table with virtual scrolling */}
       <div className="flex grow shrink-0 flex-col overflow-x-auto">
-        <div className="flex grow shrink-0 flex-col min-w-[900px]">
+        <div className="flex grow shrink-0 flex-col min-w-[1120px]">
           {/* Fixed header */}
           <div className="bg-muted/30 border-b sticky top-0 z-10">
-            <div className="flex items-center h-8 text-[11px] font-medium text-muted-foreground/80 tracking-wide">
-              <div className="flex-[0.6] min-w-[56px] pl-3 truncate" title={t("logs.columns.time")}>
+            <div className="flex items-center min-h-8 text-xs font-medium text-muted-foreground/80 tracking-wide">
+              <div className="flex-[0.55] min-w-[64px] pl-3 truncate" title={t("logs.columns.time")}>
                 {t("logs.columns.time")}
               </div>
               {hideUserColumn ? null : (
                 <div
-                  className="flex-[0.8] min-w-[50px] px-1.5 truncate"
+                  className="flex-[0.8] min-w-[72px] px-1.5 truncate"
                   title={t("logs.columns.user")}
                 >
                   {t("logs.columns.user")}
@@ -748,7 +757,7 @@ export function VirtualizedLogsTable({
               )}
               {hideKeyColumn ? null : (
                 <div
-                  className="flex-[0.6] min-w-[50px] px-1.5 truncate"
+                  className="flex-[0.7] min-w-[64px] px-1.5 truncate"
                   title={t("logs.columns.key")}
                 >
                   {t("logs.columns.key")}
@@ -756,7 +765,7 @@ export function VirtualizedLogsTable({
               )}
               {hideSessionIdColumn ? null : (
                 <div
-                  className="flex-[0.8] min-w-[80px] px-1.5 truncate"
+                  className="flex-[0.9] min-w-[100px] px-1.5 truncate"
                   title={t("logs.columns.sessionId")}
                 >
                   {t("logs.columns.sessionId")}
@@ -764,7 +773,7 @@ export function VirtualizedLogsTable({
               )}
               {hideIpColumn ? null : (
                 <div
-                  className="flex-[0.8] min-w-[90px] px-1.5 truncate"
+                  className="flex-[0.8] min-w-[96px] px-1.5 truncate"
                   title={t("logs.columns.ip")}
                 >
                   {t("logs.columns.ip")}
@@ -772,21 +781,21 @@ export function VirtualizedLogsTable({
               )}
               {hideProviderColumn ? null : (
                 <div
-                  className="flex-[1.5] min-w-[100px] px-1.5 truncate"
+                  className="flex-[1.8] min-w-[140px] px-1.5 truncate"
                   title={t("logs.columns.provider")}
                 >
                   {t("logs.columns.provider")}
                 </div>
               )}
               <div
-                className="flex-[1.3] min-w-[100px] px-1.5 truncate"
+                className="flex-[1.7] min-w-[150px] px-1.5 truncate"
                 title={t("logs.columns.model")}
               >
                 {t("logs.columns.model")}
               </div>
               {hideReasoningEffortColumn ? null : (
                 <div
-                  className="flex-[0.6] min-w-[64px] px-1.5 truncate"
+                  className="flex-[0.55] min-w-[64px] px-1.5 truncate"
                   title={t("logs.columns.reasoningEffortTooltip")}
                 >
                   {t("logs.columns.reasoningEffort")}
@@ -795,7 +804,7 @@ export function VirtualizedLogsTable({
               {hideProtocolConversionColumn ? null : (
                 <div
                   data-slot="protocol-conversion-header"
-                  className={cn("flex-[0.6] px-1.5 truncate", protocolConversionColumnMinWidth)}
+                  className={cn("flex-[0.7] px-1.5 truncate", protocolConversionColumnMinWidth)}
                   title={t("logs.columns.protocolConversionTooltip")}
                 >
                   {t("logs.columns.protocolConversion")}
@@ -803,7 +812,7 @@ export function VirtualizedLogsTable({
               )}
               {hideTokensColumn ? null : (
                 <div
-                  className="flex-[0.7] min-w-[70px] text-right px-1.5 truncate"
+                  className="flex-[0.6] min-w-[72px] text-right px-1.5 truncate"
                   title={t("logs.columns.tokens")}
                 >
                   {t("logs.columns.tokens")}
@@ -811,7 +820,7 @@ export function VirtualizedLogsTable({
               )}
               {hideCacheColumn ? null : (
                 <div
-                  className="flex-[0.8] min-w-[70px] text-right px-1.5 truncate"
+                  className="flex-[0.7] min-w-[78px] text-right px-1.5 truncate"
                   title={t("logs.columns.cache")}
                 >
                   {t("logs.columns.cache")}
@@ -819,7 +828,7 @@ export function VirtualizedLogsTable({
               )}
               {hideCostColumn ? null : (
                 <div
-                  className="flex-[0.6] min-w-[50px] text-right px-1.5 truncate"
+                  className="flex-[0.6] min-w-[64px] text-right px-1.5 truncate"
                   title={t("logs.columns.cost")}
                 >
                   {t("logs.columns.cost")}
@@ -827,14 +836,14 @@ export function VirtualizedLogsTable({
               )}
               {hidePerformanceColumn ? null : (
                 <div
-                  className="flex-[0.8] min-w-[80px] text-right px-1.5 truncate"
+                  className="flex-[0.7] min-w-[84px] text-right px-1.5 truncate"
                   title={t("logs.columns.performance")}
                 >
                   {t("logs.columns.performance")}
                 </div>
               )}
               <div
-                className="flex-[0.7] min-w-[70px] pr-3 truncate"
+                className="flex-[0.7] min-w-[80px] pr-3 truncate"
                 title={t("logs.columns.status")}
               >
                 {t("logs.columns.status")}
@@ -849,6 +858,12 @@ export function VirtualizedLogsTable({
           <div
             ref={parentRef}
             className={cn("h-[600px] grow shrink-0 overflow-auto", bodyClassName)}
+            style={
+              fillViewport && viewportTableHeight !== null
+                ? { height: `${viewportTableHeight}px` }
+                : undefined
+            }
+            data-layout-fill={fillViewport ? "viewport" : "fallback"}
             onScroll={handleScroll}
           >
             <div
@@ -893,24 +908,31 @@ export function VirtualizedLogsTable({
                       : [log.sourceSessionId]
                 ).filter((id): id is string => Boolean(id));
                 const _isWarmupSkipped = log.blockedBy === "warmup";
+                const measureRow = rowVirtualizer.measureElement;
                 return (
                   <div
                     key={log.id}
+                    data-index={virtualRow.index}
+                    ref={
+                      typeof measureRow === "function"
+                        ? (node) => measureRow(node)
+                        : undefined
+                    }
                     style={{
                       position: "absolute",
                       top: 0,
                       left: 0,
                       width: "100%",
-                      height: `${virtualRow.size}px`,
+                      minHeight: `${virtualRow.size}px`,
                       transform: `translateY(${virtualRow.start}px)`,
                     }}
                     className={cn(
-                      "flex items-center text-sm border-b border-border/40 transition-colors hover:bg-accent/50",
+                      "flex items-center py-1 text-sm border-b border-border/40 transition-colors hover:bg-accent/50",
                       isNonBilling ? "bg-muted/30 text-muted-foreground dark:bg-muted/15" : ""
                     )}
                   >
                     {/* Time */}
-                    <div className="flex-[0.6] min-w-[56px] font-mono text-xs truncate pl-3">
+                    <div className="flex-[0.55] min-w-[64px] font-mono text-xs truncate pl-3">
                       <RelativeTime
                         date={log.createdAt}
                         fallback="-"
@@ -922,7 +944,7 @@ export function VirtualizedLogsTable({
                     {/* User */}
                     {hideUserColumn ? null : (
                       <div
-                        className="flex-[0.8] min-w-[50px] text-sm truncate px-1.5"
+                        className="flex-[0.8] min-w-[72px] text-sm break-words px-1.5"
                         title={log.userName}
                       >
                         {log.userName}
@@ -932,7 +954,7 @@ export function VirtualizedLogsTable({
                     {/* Key */}
                     {hideKeyColumn ? null : (
                       <div
-                        className="flex-[0.6] min-w-[50px] font-mono text-xs truncate px-1.5"
+                        className="flex-[0.7] min-w-[64px] font-mono text-xs break-all px-1.5"
                         title={log.keyName}
                       >
                         {log.keyName}
@@ -941,7 +963,7 @@ export function VirtualizedLogsTable({
 
                     {/* Session ID */}
                     {hideSessionIdColumn ? null : (
-                      <div className="flex-[0.8] min-w-[80px] px-1.5">
+                      <div className="flex-[0.9] min-w-[100px] px-1.5">
                         {log.sessionId ? (
                           <div className="group/session flex min-w-0 items-center gap-1">
                             <TooltipProvider>
@@ -1018,7 +1040,7 @@ export function VirtualizedLogsTable({
 
                     {/* Provider */}
                     {hideProviderColumn ? null : (
-                      <div className="flex-[1.5] min-w-[100px] px-1.5">
+                      <div className="flex-[1.8] min-w-[140px] px-1.5">
                         {log.isReplay ? (
                           <span className="inline-flex items-center gap-1 rounded-md bg-teal-100 dark:bg-teal-950 px-2 py-1 text-xs font-medium text-teal-700 dark:text-teal-300">
                             <span className="h-1.5 w-1.5 rounded-full bg-teal-600 dark:bg-teal-400" />
@@ -1164,7 +1186,7 @@ export function VirtualizedLogsTable({
                       <TooltipProvider>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <div className="flex items-center gap-1 min-w-0 cursor-help truncate">
+                            <div className="flex items-center gap-1 min-w-0 cursor-help">
                               <ModelDisplayWithRedirect
                                 originalModel={log.originalModel}
                                 currentModel={log.model}
@@ -1188,7 +1210,7 @@ export function VirtualizedLogsTable({
 
                     {/* Thinking Effort */}
                     {hideReasoningEffortColumn ? null : (
-                      <div className="relative z-20 flex-[0.6] min-w-[64px] overflow-visible px-1.5 font-mono text-xs">
+                      <div className="relative z-20 flex-[0.55] min-w-[64px] overflow-visible px-1.5 font-mono text-xs">
                         <ThinkingEffortDisplay specialSettings={log.specialSettings} />
                       </div>
                     )}
@@ -1198,7 +1220,7 @@ export function VirtualizedLogsTable({
                       <div
                         data-slot="protocol-conversion-cell"
                         className={cn(
-                          "relative z-20 flex-[0.6] overflow-visible px-1.5 font-mono text-xs",
+                          "relative z-20 flex-[0.7] overflow-visible px-1.5 font-mono text-xs",
                           protocolConversionColumnMinWidth
                         )}
                       >
@@ -1211,7 +1233,7 @@ export function VirtualizedLogsTable({
 
                     {/* Tokens */}
                     {hideTokensColumn ? null : (
-                      <div className="flex-[0.7] min-w-[70px] text-right font-mono text-xs px-1.5">
+                      <div className="flex-[0.6] min-w-[72px] text-right font-mono text-xs px-1.5">
                         <TooltipProvider>
                           <Tooltip delayDuration={250}>
                             <TooltipTrigger asChild>
@@ -1239,7 +1261,7 @@ export function VirtualizedLogsTable({
 
                     {/* Cache */}
                     {hideCacheColumn ? null : (
-                      <div className="flex-[0.8] min-w-[70px] text-right font-mono text-xs px-1.5">
+                      <div className="flex-[0.7] min-w-[78px] text-right font-mono text-xs px-1.5">
                         <TooltipProvider>
                           <Tooltip delayDuration={250}>
                             <TooltipTrigger asChild>
@@ -1307,7 +1329,7 @@ export function VirtualizedLogsTable({
 
                     {/* Cost */}
                     {hideCostColumn ? null : (
-                      <div className="flex-[0.6] min-w-[50px] text-right font-mono text-xs px-1.5">
+                      <div className="flex-[0.6] min-w-[64px] text-right font-mono text-xs px-1.5">
                         {isNonBilling ? (
                           "-"
                         ) : log.costUsd != null ? (
@@ -1376,7 +1398,7 @@ export function VirtualizedLogsTable({
 
                     {/* Performance */}
                     {hidePerformanceColumn ? null : (
-                      <div className="flex-[0.8] min-w-[80px] text-right font-mono text-xs px-1.5">
+                      <div className="flex-[0.7] min-w-[84px] text-right font-mono text-xs px-1.5">
                         {(() => {
                           const rate = calculateOutputRate(
                             log.outputTokens,

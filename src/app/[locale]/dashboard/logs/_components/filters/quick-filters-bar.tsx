@@ -35,7 +35,7 @@ export function QuickFiltersBar({
       className={cn(
         "flex flex-wrap items-center gap-2",
         // Mobile: horizontal scroll
-        "overflow-x-auto scrollbar-hide pb-1 mb-3",
+        "overflow-x-auto scrollbar-hide pb-1 mb-2",
         className
       )}
     >
@@ -47,7 +47,7 @@ export function QuickFiltersBar({
           variant={activePresets.has(id) ? "default" : "outline"}
           size="sm"
           onClick={() => onPresetToggle(id)}
-          className="shrink-0"
+          className="min-h-11 shrink-0 sm:min-h-8"
           aria-pressed={activePresets.has(id)}
         >
           <Icon className="h-4 w-4 mr-1.5" />
@@ -66,7 +66,7 @@ export function QuickFiltersBar({
           variant={activePresets.has(id) ? "default" : "outline"}
           size="sm"
           onClick={() => onPresetToggle(id)}
-          className="shrink-0"
+          className="min-h-11 shrink-0 sm:min-h-8"
           aria-pressed={activePresets.has(id)}
         >
           <Icon className="h-4 w-4 mr-1.5" />

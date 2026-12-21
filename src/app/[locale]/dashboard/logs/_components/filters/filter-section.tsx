@@ -33,38 +33,36 @@ export function FilterSection({
     <Collapsible open={isOpen} onOpenChange={setIsOpen}>
       <div
         className={cn(
-          // Glass morphism base
-          "relative overflow-hidden rounded-xl border bg-card/30 backdrop-blur-sm",
+          "relative overflow-hidden rounded-lg border bg-card/40",
           "transition-all duration-200",
           "border-border/50 hover:border-border",
           className
         )}
       >
-        {/* Glassmorphism gradient overlay */}
-        <div className="absolute inset-0 bg-gradient-to-br from-white/[0.02] to-transparent pointer-events-none" />
-
         <div className="relative z-10">
           {/* Header - always visible */}
           <CollapsibleTrigger asChild>
             <button
               type="button"
               className={cn(
-                "flex w-full items-center justify-between gap-3 px-4 py-3",
+                "flex w-full items-center justify-between gap-2 px-3 py-2.5",
                 "text-left transition-colors cursor-pointer",
-                "active:bg-muted/30"
+                "active:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
               )}
             >
-              <div className="flex items-center gap-3">
+              <div className="flex min-w-0 items-center gap-2">
                 <span
                   className={cn(
-                    "flex items-center justify-center w-8 h-8 rounded-lg shrink-0",
+                    "flex items-center justify-center w-7 h-7 rounded-md shrink-0",
                     "bg-muted text-muted-foreground"
                   )}
                 >
                   <Icon className="h-4 w-4" />
                 </span>
-                <div className="space-y-0.5">
-                  <h3 className="text-sm font-semibold text-foreground leading-none">{title}</h3>
+                <div className="min-w-0 space-y-0.5">
+                  <h3 className="text-sm font-semibold text-foreground leading-none break-words whitespace-normal">
+                    {title}
+                  </h3>
                   {description && (
                     <p className="text-xs text-muted-foreground leading-relaxed hidden sm:block">
                       {description}
@@ -91,7 +89,7 @@ export function FilterSection({
           </CollapsibleTrigger>
 
           {/* Content - collapsible on all screen sizes */}
-          <CollapsibleContent className="px-4 pb-4">
+          <CollapsibleContent className="px-3 pb-3">
             <div className="pt-1">{children}</div>
           </CollapsibleContent>
         </div>

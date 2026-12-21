@@ -372,9 +372,13 @@ export function ProviderChainPopover({
             className="h-auto p-0 font-normal hover:bg-transparent w-full min-w-0"
             aria-label={`${triggerProviderName} - ${compactRouteDescription} - ${tRouting("discoveryCompact", { rounds, attempts })}`}
           >
-            <span className="flex w-full min-w-0 items-center gap-1 overflow-hidden">
+            <span className="flex w-full min-w-0 items-center gap-1">
               <Zap className="h-3 w-3 shrink-0 text-blue-500" />
-              <span className="min-w-0 flex-1 truncate" dir="auto">
+              <span
+                className="min-w-0 flex-1 break-words whitespace-normal text-left [overflow-wrap:anywhere]"
+                dir="auto"
+                title={triggerProviderName}
+              >
                 {triggerProviderName}
               </span>
               <Badge
@@ -388,7 +392,7 @@ export function ProviderChainPopover({
                 data-winner-origin={winnerOrigin}
                 title={compactRouteDescription}
               >
-                <span className="truncate">{routeLabel}</span>
+                <span className="break-words whitespace-normal">{routeLabel}</span>
               </Badge>
             </span>
           </Button>
@@ -985,7 +989,12 @@ export function ProviderChainPopover({
                 {/* Content */}
                 <div className={cn("flex-1 pb-3", isLast && "pb-0")}>
                   <div className="flex items-center gap-2">
-                    <span className="text-xs font-medium">{item.name}</span>
+                    <span
+                      className="text-xs font-medium break-words whitespace-normal [overflow-wrap:anywhere]"
+                      title={item.name}
+                    >
+                      {item.name}
+                    </span>
                     {item.statusCode && (
                       <Badge
                         variant="outline"

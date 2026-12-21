@@ -108,9 +108,9 @@ export function QuickUserFilter({ userId, onUserChange }: QuickUserFilterProps) 
           role="combobox"
           aria-expanded={open}
           aria-label={t("logs.filters.quickUser")}
-          className="max-w-[180px] justify-between text-muted-foreground"
+          className="min-h-11 max-w-[200px] justify-between text-muted-foreground sm:min-h-8 sm:max-w-[180px]"
         >
-          <span className="truncate">
+          <span className="break-words whitespace-normal text-left">
             {userId === undefined
               ? t("logs.filters.allUsers")
               : (selectedUserName ?? String(userId))}

@@ -318,7 +318,10 @@ export function ErrorDetailsDialog({
   return (
     <Sheet open={open} onOpenChange={setOpen}>
       <SheetTrigger asChild>
-        <Button variant="ghost" className="h-auto p-0 font-normal hover:bg-transparent">
+        <Button
+          variant="ghost"
+          className="min-h-11 p-0 font-normal hover:bg-transparent sm:min-h-0"
+        >
           <Badge variant="outline" className={getStatusBadgeClassName()}>
             {isInProgress ? t("inProgress") : statusCode}
           </Badge>
@@ -326,10 +329,10 @@ export function ErrorDetailsDialog({
       </SheetTrigger>
       <SheetContent
         side="right"
-        className="w-[95vw] sm:w-[480px] md:w-[540px] lg:w-[600px] xl:w-[640px] sm:max-w-none overflow-y-auto px-4 sm:px-6"
+        className="w-[calc(100vw-0.5rem)] max-w-none overflow-y-auto px-3 pb-[env(safe-area-inset-bottom)] sm:w-[min(680px,calc(100vw-2rem))] sm:px-4 lg:px-5 xl:w-[680px] [&>button]:top-2 [&>button]:right-2 [&>button]:size-11 sm:[&>button]:top-3 sm:[&>button]:right-3 sm:[&>button]:size-8"
       >
-        <SheetHeader className="pb-2">
-          <SheetTitle className="flex items-center gap-2">
+        <SheetHeader className="pb-1 pr-10">
+          <SheetTitle className="flex flex-wrap items-center gap-2 text-base">
             {t("title")}
             {isReplay && (
               <Badge variant="outline" className="border-teal-600 text-teal-700 dark:text-teal-300">
@@ -339,7 +342,7 @@ export function ErrorDetailsDialog({
           </SheetTitle>
         </SheetHeader>
 
-        <div className="pb-8">
+        <div className="pb-6">
           <Tabs
             value={activeTab}
             onValueChange={(v) => setActiveTab(v as TabValue)}
@@ -349,36 +352,36 @@ export function ErrorDetailsDialog({
               <TabsTrigger
                 value="summary"
                 className={cn(
-                  "flex items-center gap-1.5 px-2 py-1.5 text-xs sm:text-sm",
+                  "flex min-h-11 items-center justify-center gap-1.5 px-2 py-2 text-xs sm:min-h-9 sm:text-sm",
                   "data-[state=active]:bg-background"
                 )}
               >
                 <FileText className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
-                <span className="hidden sm:inline">{t("tabs.summary")}</span>
+                <span>{t("tabs.summary")}</span>
               </TabsTrigger>
               <TabsTrigger
                 value="logic-trace"
                 className={cn(
-                  "flex items-center gap-1.5 px-2 py-1.5 text-xs sm:text-sm",
+                  "flex min-h-11 items-center justify-center gap-1.5 px-2 py-2 text-xs sm:min-h-9 sm:text-sm",
                   "data-[state=active]:bg-background"
                 )}
               >
                 <GitBranch className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
-                <span className="hidden sm:inline">{t("tabs.logicTrace")}</span>
+                <span>{t("tabs.logicTrace")}</span>
               </TabsTrigger>
               <TabsTrigger
                 value="performance"
                 className={cn(
-                  "flex items-center gap-1.5 px-2 py-1.5 text-xs sm:text-sm",
+                  "flex min-h-11 items-center justify-center gap-1.5 px-2 py-2 text-xs sm:min-h-9 sm:text-sm",
                   "data-[state=active]:bg-background"
                 )}
               >
                 <Gauge className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
-                <span className="hidden sm:inline">{t("tabs.performance")}</span>
+                <span>{t("tabs.performance")}</span>
               </TabsTrigger>
             </TabsList>
 
-            <TabsContent value="summary" className="mt-4">
+            <TabsContent value="summary" className="mt-3">
               <SummaryTab
                 {...sharedProps}
                 hasMessages={hasMessages}
@@ -387,14 +390,14 @@ export function ErrorDetailsDialog({
               />
             </TabsContent>
 
-            <TabsContent value="logic-trace" className="mt-4">
+            <TabsContent value="logic-trace" className="mt-3">
               <LogicTraceTab
                 {...sharedProps}
                 initialExpandedChainIndex={initialExpandedChainIndex}
               />
             </TabsContent>
 
-            <TabsContent value="performance" className="mt-4">
+            <TabsContent value="performance" className="mt-3">
               <PerformanceTab {...sharedProps} />
             </TabsContent>
           </Tabs>

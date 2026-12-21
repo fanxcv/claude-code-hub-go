@@ -381,7 +381,7 @@ export function UsageLogsFilters({
   }, []);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       {/* Quick Filters Bar */}
       <QuickFiltersBar activePresets={activePresets} onPresetToggle={handlePresetToggle} />
 
@@ -396,7 +396,7 @@ export function UsageLogsFilters({
       />
 
       {/* Filter Sections */}
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid gap-3 lg:grid-cols-2">
         {/* Time Range Section */}
         <FilterSection
           title={t("logs.filters.groups.time")}
@@ -461,14 +461,16 @@ export function UsageLogsFilters({
       </div>
 
       {/* Action Buttons */}
-      <div className="flex flex-wrap items-center gap-2 pt-2">
-        <Button onClick={handleApply}>{t("logs.filters.apply")}</Button>
-        <Button variant="outline" onClick={handleReset}>
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <Button className="min-h-11 sm:min-h-8" onClick={handleApply}>
+          {t("logs.filters.apply")}
+        </Button>
+        <Button variant="outline" className="min-h-11 sm:min-h-8" onClick={handleReset}>
           {t("logs.filters.reset")}
         </Button>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="outline" disabled={isExporting}>
+            <Button variant="outline" className="min-h-11 sm:min-h-8" disabled={isExporting}>
               <Download className="mr-2 h-4 w-4" aria-hidden="true" />
               {isExporting ? t("logs.filters.exporting") : t("logs.filters.export")}
               <ChevronDown className="ml-2 h-4 w-4" aria-hidden="true" />

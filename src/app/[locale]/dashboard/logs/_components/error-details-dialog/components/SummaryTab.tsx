@@ -226,7 +226,7 @@ export function SummaryTab({
   const cacheSplit = resolveCacheCreationSplit();
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Status Hero */}
       <div
         className={cn(
@@ -356,7 +356,7 @@ export function SummaryTab({
           <h4 className="text-sm font-semibold">{t("metadata.sessionInfo")}</h4>
           <div className="rounded-lg border bg-card divide-y">
             {identityRows.map((identity) => (
-              <div className="p-4" key={`${identity.label}-${identity.value}`}>
+              <div className="p-3" key={`${identity.label}-${identity.value}`}>
                 <div className="flex items-center gap-3">
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2">
@@ -1021,8 +1021,8 @@ export function SummaryTab({
             {t("errorMessage")}
           </h4>
           <div className="rounded-lg border bg-rose-50 dark:bg-rose-950/20 p-3">
-            <p className="text-xs text-rose-800 dark:text-rose-200 line-clamp-3 font-mono">
-              {errorMessage.length > 200 ? `${errorMessage.slice(0, 200)}...` : errorMessage}
+            <p className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words text-xs text-rose-800 dark:text-rose-200 font-mono">
+              {errorMessage}
             </p>
             {isFake200PostStreamFailure && fake200Reason && (
               <p className="mt-2 text-[11px] text-rose-800 dark:text-rose-200">

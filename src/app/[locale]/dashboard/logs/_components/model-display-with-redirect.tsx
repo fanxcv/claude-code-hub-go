@@ -57,13 +57,15 @@ export function ModelDisplayWithRedirect({
         <Tooltip>
           <TooltipTrigger asChild>
             <div
-              className="flex items-center gap-1 text-xs text-muted-foreground truncate cursor-help"
+              className="flex items-start gap-1 text-xs text-muted-foreground cursor-help"
               aria-label={tAudit("secondaryLineAriaLabel", {
                 model: audit.secondaryActualModel,
               })}
             >
               <span aria-hidden>{tAudit("arrowPrefix")}</span>
-              <span className="truncate">{audit.secondaryActualModel}</span>
+              <span className="break-words whitespace-normal [overflow-wrap:anywhere]">
+                {audit.secondaryActualModel}
+              </span>
             </div>
           </TooltipTrigger>
           <TooltipContent>
@@ -79,7 +81,8 @@ export function ModelDisplayWithRedirect({
         <div className="flex items-center gap-1.5 min-w-0">
           {billingModel ? <ModelVendorIcon modelId={billingModel} /> : null}
           <span
-            className="truncate max-w-full cursor-pointer hover:underline"
+            className="break-words whitespace-normal cursor-pointer hover:underline [overflow-wrap:anywhere]"
+            title={billingModel || undefined}
             onClick={handleCopyModel}
           >
             {billingModel || "-"}
@@ -93,9 +96,13 @@ export function ModelDisplayWithRedirect({
   // 计费模型 + 重定向标记（只显示图标）
   return (
     <div className="flex flex-col min-w-0 gap-0.5">
-      <div className="flex items-center gap-1.5 min-w-0">
+      <div className="flex items-start gap-1.5 min-w-0">
         {billingModel ? <ModelVendorIcon modelId={billingModel} /> : null}
-        <span className="truncate cursor-pointer hover:underline" onClick={handleCopyModel}>
+        <span
+          className="break-words whitespace-normal cursor-pointer hover:underline [overflow-wrap:anywhere]"
+          title={billingModel || undefined}
+          onClick={handleCopyModel}
+        >
           {billingModel}
         </span>
         <Badge

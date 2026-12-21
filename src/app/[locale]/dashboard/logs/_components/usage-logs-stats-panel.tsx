@@ -100,27 +100,23 @@ export function UsageLogsStatsPanel({
   return (
     <div
       className={cn(
-        // Glass morphism base
-        "relative overflow-hidden rounded-xl border bg-card/30 backdrop-blur-sm",
-        "transition-all duration-200",
+        "relative overflow-hidden rounded-lg border bg-card/40",
+        "transition-colors duration-200",
         "border-border/50 hover:border-border"
       )}
     >
-      {/* Glassmorphism gradient overlay */}
-      <div className="absolute inset-0 bg-gradient-to-br from-white/[0.02] to-transparent pointer-events-none" />
-
       <div className="relative z-10">
         {/* Header */}
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-border/30">
+        <div className="flex items-center gap-2 px-3 py-2 border-b border-border/30">
           <span
             className={cn(
-              "flex items-center justify-center w-8 h-8 rounded-lg shrink-0",
+              "flex items-center justify-center w-7 h-7 rounded-md shrink-0",
               "bg-muted text-muted-foreground"
             )}
           >
             <BarChart3 className="h-4 w-4" />
           </span>
-          <div className="space-y-0.5">
+          <div className="min-w-0 space-y-0.5">
             <h3 className="text-sm font-semibold text-foreground leading-none">
               {t("logs.stats.title")}
             </h3>
@@ -131,7 +127,7 @@ export function UsageLogsStatsPanel({
         </div>
 
         {/* Content */}
-        <div className="px-4 py-4">
+        <div className="px-3 py-2.5">
           {isLoading ? (
             <StatsSkeletons />
           ) : error ? (
@@ -150,9 +146,9 @@ export function UsageLogsStatsPanel({
  */
 function StatsSkeletons() {
   return (
-    <div className="grid gap-4 md:grid-cols-4">
+    <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
       {[1, 2, 3, 4].map((i) => (
-        <div key={i} className="space-y-2 p-4 border border-border/50 rounded-lg bg-card/20">
+        <div key={i} className="space-y-2 rounded-md bg-muted/20 px-2.5 py-2">
           <Skeleton className="h-4 w-24" />
           <Skeleton className="h-8 w-32" />
         </div>
@@ -174,9 +170,9 @@ function StatsContent({
   const t = useTranslations("dashboard");
 
   return (
-    <div className="grid gap-4 md:grid-cols-4">
+    <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
       {/* Total Requests */}
-      <div className="p-4 border border-border/50 rounded-lg bg-card/20">
+      <div className="rounded-md bg-muted/20 px-2.5 py-2">
         <div className="text-sm text-muted-foreground mb-1">{t("logs.stats.totalRequests")}</div>
         <div className="text-2xl font-mono font-semibold">
           {stats.totalRequests.toLocaleString()}
@@ -184,7 +180,7 @@ function StatsContent({
       </div>
 
       {/* Total Amount */}
-      <div className="p-4 border border-border/50 rounded-lg bg-card/20">
+      <div className="rounded-md bg-muted/20 px-2.5 py-2">
         <div className="text-sm text-muted-foreground mb-1">{t("logs.stats.totalAmount")}</div>
         <div className="text-2xl font-mono font-semibold">
           {formatCurrency(stats.totalCost, currencyCode)}
@@ -192,17 +188,17 @@ function StatsContent({
       </div>
 
       {/* Total Tokens */}
-      <div className="p-4 border border-border/50 rounded-lg bg-card/20">
+      <div className="rounded-md bg-muted/20 px-2.5 py-2">
         <div className="text-sm text-muted-foreground mb-1">{t("logs.stats.totalTokens")}</div>
         <div className="text-2xl font-mono font-semibold">
           {formatTokenAmount(stats.totalTokens)}
         </div>
-        <div className="mt-2 text-xs text-muted-foreground space-y-1">
-          <div className="flex justify-between">
+        <div className="mt-1.5 text-xs text-muted-foreground space-y-1">
+          <div className="flex justify-between gap-2">
             <span>{t("logs.stats.input")}:</span>
             <span className="font-mono">{formatTokenAmount(stats.totalInputTokens)}</span>
           </div>
-          <div className="flex justify-between">
+          <div className="flex justify-between gap-2">
             <span>{t("logs.stats.output")}:</span>
             <span className="font-mono">{formatTokenAmount(stats.totalOutputTokens)}</span>
           </div>
@@ -210,17 +206,17 @@ function StatsContent({
       </div>
 
       {/* Cache Tokens */}
-      <div className="p-4 border border-border/50 rounded-lg bg-card/20">
+      <div className="rounded-md bg-muted/20 px-2.5 py-2">
         <div className="text-sm text-muted-foreground mb-1">{t("logs.stats.cacheTokens")}</div>
         <div className="text-2xl font-mono font-semibold">
           {formatTokenAmount(stats.totalCacheCreationTokens + stats.totalCacheReadTokens)}
         </div>
-        <div className="mt-2 text-xs text-muted-foreground space-y-1">
-          <div className="flex justify-between">
+        <div className="mt-1.5 text-xs text-muted-foreground space-y-1">
+          <div className="flex justify-between gap-2">
             <span>{t("logs.stats.write")}:</span>
             <span className="font-mono">{formatTokenAmount(stats.totalCacheCreationTokens)}</span>
           </div>
-          <div className="flex justify-between">
+          <div className="flex justify-between gap-2">
             <span>{t("logs.stats.read")}:</span>
             <span className="font-mono">{formatTokenAmount(stats.totalCacheReadTokens)}</span>
           </div>

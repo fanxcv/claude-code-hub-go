@@ -51,7 +51,7 @@ export function LogsRefreshControl({
   const isStale = streamStatus === "unauthorized" || streamStatus === "reconnecting";
 
   return (
-    <div className="flex items-center gap-1.5">
+    <div className="flex flex-wrap items-center gap-1.5">
       {mode === "push" && (
         <span
           className={cn(
@@ -71,7 +71,7 @@ export function LogsRefreshControl({
         disabled={disabled}
       >
         <SelectTrigger
-          className="h-8 w-auto gap-1.5 text-xs"
+          className="h-11 w-auto gap-1.5 text-xs sm:h-8"
           aria-label={t("logs.refresh.modeLabel")}
         >
           <Radio className="h-3.5 w-3.5" />
@@ -89,7 +89,7 @@ export function LogsRefreshControl({
         disabled={disabled}
       >
         <SelectTrigger
-          className="h-8 w-auto gap-1.5 text-xs"
+          className="h-11 w-auto gap-1.5 text-xs sm:h-8"
           aria-label={t("logs.refresh.intervalLabel")}
         >
           <SelectValue />
