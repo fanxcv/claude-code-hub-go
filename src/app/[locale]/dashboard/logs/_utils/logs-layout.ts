@@ -13,11 +13,11 @@ export const COMPACT_DEFAULT_HIDDEN_COLUMNS: LogsTableColumn[] = [
 
 const COMPACT_FIXED_COLUMN_WIDTHS = { time: 48, model: 430, status: 60 } as const;
 const COMPACT_TOGGLEABLE_COLUMN_WIDTHS: Record<LogsTableColumn, number> = {
-  user: 112,
+  user: 128,
   key: 96,
   sessionId: 84,
   ip: 96,
-  provider: 300,
+  provider: 320,
   reasoningEffort: 60,
   protocolConversion: 64,
   tokens: 64,

@@ -59,11 +59,11 @@ const DEFAULT_ROW_HEIGHT = 52; // 共享宿主沿用的单行估计高度
 const COMPACT_ROW_HEIGHT = 44; // 使用记录页紧凑基线；长模型/供应商换行时由虚拟列表动态测量
 const COMPACT_COLUMN_CLASS = {
   time: "flex-[0.48] min-w-[48px]",
-  user: "flex-[1.12] min-w-[112px]",
+  user: "flex-[1.28] min-w-[128px]",
   key: "flex-[0.96] min-w-[96px]",
   sessionId: "flex-[0.84] min-w-[84px]",
   ip: "flex-[0.96] min-w-[96px]",
-  provider: "flex-[3] min-w-[300px]",
+  provider: "flex-[3.2] min-w-[320px]",
   model: "flex-[4.3] min-w-[430px]",
   reasoningEffort: "flex-[0.6] min-w-[60px]",
   protocolConversion: "flex-[0.64]",
@@ -1012,7 +1012,7 @@ export function VirtualizedLogsTable({
                       left: 0,
                       width: "100%",
                       ...(compact
-                        ? { minHeight: `${virtualRow.size}px` }
+                        ? { minHeight: `${COMPACT_ROW_HEIGHT}px` }
                         : { height: `${virtualRow.size}px` }),
                       transform: `translateY(${virtualRow.start}px)`,
                     }}
@@ -1042,7 +1042,7 @@ export function VirtualizedLogsTable({
                       <div
                         className={cn(
                           "flex-[0.8] text-sm px-1.5",
-                          compact ? `${COMPACT_COLUMN_CLASS.user} break-words` : "min-w-[50px] truncate"
+                          compact ? `${COMPACT_COLUMN_CLASS.user} break-words leading-tight` : "min-w-[50px] truncate"
                         )}
                         title={log.userName}
                       >

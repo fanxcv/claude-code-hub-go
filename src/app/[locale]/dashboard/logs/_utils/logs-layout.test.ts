@@ -36,9 +36,9 @@ describe("computeLogsTableHeight", () => {
 describe("computeCompactLogsTableMinWidth", () => {
   test("默认紧凑可见列落在 1440 内容宽度内，恢复次要列后仅局部横向增长", () => {
     const defaultWidth = computeCompactLogsTableMinWidth(COMPACT_DEFAULT_HIDDEN_COLUMNS);
-    expect(defaultWidth).toBe(1340);
+    expect(defaultWidth).toBe(1376);
     expect(defaultWidth).toBeLessThanOrEqual(1377);
-    expect(computeCompactLogsTableMinWidth([])).toBe(1644);
-    expect(computeCompactLogsTableMinWidth([], 96)).toBe(1676);
+    expect(computeCompactLogsTableMinWidth([])).toBe(1680);
+    expect(computeCompactLogsTableMinWidth([], 96)).toBe(1712);
   });
 });
