@@ -29,11 +29,13 @@ func newAttemptThreshold(d time.Duration, after func(time.Duration, func()) hedg
 		remaining: d,
 		deadline:  time.Now().Add(d),
 	}
-	threshold.arm(d)
+	threshold.mu.Lock()
+	threshold.armLocked(d)
+	threshold.mu.Unlock()
 	return threshold
 }
 
-func (t *attemptThreshold) arm(d time.Duration) {
+func (t *attemptThreshold) armLocked(d time.Duration) {
 	t.generation++
 	generation := t.generation
 	t.timer = t.after(d, func() { t.onTimer(generation) })
@@ -85,7 +87,7 @@ func (t *attemptThreshold) resume() {
 	}
 	t.paused = false
 	t.deadline = time.Now().Add(t.remaining)
-	t.arm(t.remaining)
+	t.armLocked(t.remaining)
 	t.mu.Unlock()
 }
 

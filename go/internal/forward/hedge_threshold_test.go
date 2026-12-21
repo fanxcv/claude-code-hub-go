@@ -5,6 +5,32 @@ import (
 	"time"
 )
 
+func TestAttemptThresholdImmediateCallbackDuringArm(t *testing.T) {
+	started := make(chan struct{})
+	fired := make(chan struct{})
+	threshold := newAttemptThreshold(time.Minute, func(_ time.Duration, callback func()) hedgeTimer {
+		timer := time.AfterFunc(0, func() {
+			close(started)
+			callback()
+		})
+		<-started
+		return timer
+	}, func() { close(fired) })
+	defer threshold.stop()
+
+	select {
+	case <-fired:
+	case <-time.After(time.Second):
+		t.Fatal("immediate timer callback did not fire")
+	}
+	threshold.mu.Lock()
+	retained := threshold.timer != nil
+	threshold.mu.Unlock()
+	if retained {
+		t.Fatal("expired timer was retained after its callback fired")
+	}
+}
+
 func TestAttemptThresholdIgnoresQueuedCallbackAfterResume(t *testing.T) {
 	var callbacks []func()
 	fired := 0
