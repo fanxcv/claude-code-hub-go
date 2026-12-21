@@ -57,6 +57,24 @@ func (f *slowRateRedis) Pipelined(
 	return pending.cmds, pending.firstErr
 }
 
+// SetNX 实现探针租约的取用；与歧义错误的 Lua 探测共用替身存储。
+func (f *slowRateRedis) SetNX(_ context.Context, key string, value any, _ time.Duration) *redis.BoolCmd {
+	cmd := redis.NewBoolCmd(context.Background())
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.values == nil {
+		f.values = map[string]string{}
+	}
+	if _, ok := f.values[key]; ok {
+		cmd.SetVal(false)
+		return cmd
+	}
+	text, _ := value.(string)
+	f.values[key] = text
+	cmd.SetVal(true)
+	return cmd
+}
+
 // Eval 实现探针租约的续租与释放两条 Lua（compare-and-*）。
 //
 // 替身按脚本**内容**分派，不是按调用点硬编码：脚本里出现 GET 才做持有者比对，出现 DEL 才删，
