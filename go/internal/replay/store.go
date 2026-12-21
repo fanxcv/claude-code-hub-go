@@ -271,6 +271,9 @@ type Store struct {
 	settingsAt      time.Time
 	settingsLoaded  bool
 
+	// persistCompleted 仅测试注入；nil 时写真实持久层。
+	persistCompleted func(context.Context, PersistedRow) (PersistResult, error)
+
 	scripts struct {
 		compareDelete  *redis.Script
 		compareExpire  *redis.Script
@@ -638,6 +641,9 @@ const persistSelect = `replay_id, verifier, scope_tag, key_id, user_id, format, 
 // 时绝不能把 meta 翻成 completed。同 id 存在未过期的内容一致行时返回 PersistExisting；
 // 内容不一致时返回 *DurableConflictError。
 func (s *Store) PersistCompleted(ctx context.Context, row PersistedRow) (PersistResult, error) {
+	if s.persistCompleted != nil {
+		return s.persistCompleted(ctx, row)
+	}
 	if s.pools == nil {
 		return "", errors.New("replay: PG 完成持久层未接线")
 	}

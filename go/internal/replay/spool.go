@@ -319,13 +319,16 @@ func (s *Spool) CompleteAndPersist(ctx context.Context, messageRequestID int64) 
 	select {
 	case s.ops <- spoolOp{
 		fn: func() {
-			completeErr = s.finalize(ctx, batch, batchBytes, messageRequestID)
+			// 已受理的终态以 spool 生命周期执行：调用方取消/超时只停止等待，不撤销持久化。
+			completeErr = s.finalize(s.ctx, batch, batchBytes, messageRequestID)
 		},
 		done: done,
 	}:
 	case <-ctx.Done():
+		s.abortUnqueued(batchBytes, "complete_not_enqueued")
 		return ctx.Err()
 	case <-s.done:
+		s.abortUnqueued(batchBytes, "complete_not_enqueued")
 		return errors.New("replay: spool 写入链已退出")
 	}
 	select {
@@ -336,6 +339,23 @@ func (s *Spool) CompleteAndPersist(ctx context.Context, messageRequestID int64) 
 	case <-s.done:
 		return errors.New("replay: spool 写入链已退出")
 	}
+}
+
+// abortUnqueued 清理尚未投递终态的 spool：复用既有 abort/cleanup/release 通路，
+// 释放尾批预算并登记删除热层条目，由写入链恢复后执行。
+func (s *Spool) abortUnqueued(batchBytes int64, reason string) {
+	s.unreserve(batchBytes)
+	s.mu.Lock()
+	if s.released {
+		s.mu.Unlock()
+		return
+	}
+	s.aborting = true
+	s.notifyInactiveLocked()
+	s.pending = nil
+	s.pendingBytes = 0
+	s.mu.Unlock()
+	s.requestCleanup(reason, true)
 }
 
 // finalize 在写入链内执行终态序列。
