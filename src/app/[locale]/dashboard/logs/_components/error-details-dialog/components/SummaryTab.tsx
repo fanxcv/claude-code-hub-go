@@ -358,15 +358,18 @@ export function SummaryTab({
           <div className="rounded-lg border bg-card divide-y">
             {identityRows.map((identity) => (
               <div className={compact ? "p-3" : "p-4"} key={`${identity.label}-${identity.value}`}>
-                <div className="flex items-center gap-3">
+                <div className={cn("flex gap-3", compact ? "items-start" : "items-center")}>
                   <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className={cn("flex gap-2", compact ? "flex-wrap items-start" : "items-center")}>
                       <span className="text-xs text-muted-foreground shrink-0">
                         {identity.label}:{" "}
                       </span>
                       <Link
                         href={buildLogsFilterHref(identity.value)}
-                        className="text-xs font-mono truncate min-w-0 underline-offset-2 hover:underline"
+                        className={cn(
+                          "text-xs font-mono min-w-0 underline-offset-2 hover:underline",
+                          compact ? "break-all whitespace-normal" : "truncate"
+                        )}
                       >
                         {identity.value}
                       </Link>
@@ -809,7 +812,7 @@ export function SummaryTab({
                                   )}
                                   <span
                                     className={cn(
-                                      "truncate",
+                                      compact ? "break-all whitespace-normal" : "truncate",
                                       isWinner
                                         ? "text-foreground"
                                         : "text-rose-600 dark:text-rose-400"
@@ -946,26 +949,41 @@ export function SummaryTab({
           <div className="rounded-lg border bg-card p-3">
             {modelAudit.dialogShowsSplitFields ? (
               <div className="space-y-1.5 text-sm">
-                <div className="flex items-baseline gap-2">
+                <div className={cn("flex items-baseline gap-2", compact && "flex-wrap")}>
                   <span className="text-xs text-muted-foreground min-w-[6rem]">
                     {t("modelAudit.requestModelLabel")}
                   </span>
-                  <code className="px-1.5 py-0.5 rounded text-xs bg-slate-100 dark:bg-slate-800">
+                  <code
+                    className={cn(
+                      "px-1.5 py-0.5 rounded text-xs bg-slate-100 dark:bg-slate-800",
+                      compact && "max-w-full break-all"
+                    )}
+                  >
                     {modelAudit.effectiveRequestModel}
                   </code>
                 </div>
-                <div className="flex items-baseline gap-2">
+                <div className={cn("flex items-baseline gap-2", compact && "flex-wrap")}>
                   <span className="text-xs text-muted-foreground min-w-[6rem]">
                     {t("modelAudit.responseModelLabel")}
                   </span>
-                  <code className="px-1.5 py-0.5 rounded text-xs bg-slate-100 dark:bg-slate-800">
+                  <code
+                    className={cn(
+                      "px-1.5 py-0.5 rounded text-xs bg-slate-100 dark:bg-slate-800",
+                      compact && "max-w-full break-all"
+                    )}
+                  >
                     {modelAudit.secondaryActualModel}
                   </code>
                 </div>
               </div>
             ) : (
               <div className="flex items-baseline gap-2 text-sm">
-                <code className="px-1.5 py-0.5 rounded text-xs bg-slate-100 dark:bg-slate-800">
+                <code
+                  className={cn(
+                    "px-1.5 py-0.5 rounded text-xs bg-slate-100 dark:bg-slate-800",
+                    compact && "max-w-full break-all"
+                  )}
+                >
                   {modelAudit.effectiveRequestModel ?? "-"}
                 </code>
               </div>
@@ -986,6 +1004,7 @@ export function SummaryTab({
               <code
                 className={cn(
                   "px-1.5 py-0.5 rounded text-xs",
+                  compact && "max-w-full break-all",
                   billingModelSource === "original"
                     ? "bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 ring-1 ring-emerald-300 dark:ring-emerald-700"
                     : "bg-blue-100 dark:bg-blue-900/50 text-blue-800 dark:text-blue-200"
@@ -997,6 +1016,7 @@ export function SummaryTab({
               <code
                 className={cn(
                   "px-1.5 py-0.5 rounded text-xs",
+                  compact && "max-w-full break-all",
                   billingModelSource === "redirected"
                     ? "bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 ring-1 ring-emerald-300 dark:ring-emerald-700"
                     : "bg-blue-100 dark:bg-blue-900/50 text-blue-800 dark:text-blue-200"

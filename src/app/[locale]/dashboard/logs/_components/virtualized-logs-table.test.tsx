@@ -868,13 +868,19 @@ describe("virtualized-logs-table multiplier badge", () => {
     });
 
     expect(virtualizerMock.estimateSize?.(0)).toBe(44);
-    expect(container.querySelector("div.min-w-\\[1120px\\]")).not.toBeNull();
+    const compactGrid = container.querySelector(
+      "div[data-layout-compact='true']"
+    ) as HTMLDivElement | null;
+    expect(compactGrid).not.toBeNull();
+    expect(compactGrid?.style.minWidth).toBe("1644px");
+    expect(container.querySelector("div.min-w-\\[1120px\\]")).toBeNull();
     expect(findHeader()?.className).toContain("min-h-8");
     expect(findHeader()?.className).toContain("text-xs");
     expect(findRow()?.getAttribute("data-index")).toBe("0");
     expect(findRow()?.style.height).toBe("");
     expect(findRow()?.style.minHeight).toBe("52px");
     expect(findRow()?.className).toContain("py-1");
+    expect(findRow()?.className).toContain("leading-tight");
     expect(virtualizerMock.measureElement).toHaveBeenCalled();
     expect(dialogProps.latest?.compact).toBe(true);
 

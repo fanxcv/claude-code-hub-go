@@ -747,6 +747,23 @@ describe("UsageLogsViewVirtualized height chain", () => {
 
     unmount();
   });
+
+  it("手机宽度下页根禁止横向溢出，工具栏组可自然换行", () => {
+    const { container, unmount } = renderUsageLogsView();
+    const viewRoot = container.firstElementChild as HTMLElement | null;
+    expect(viewRoot?.className).toContain("overflow-x-clip");
+    expect(viewRoot?.className).toContain("min-w-0");
+    const toolbarGroup = Array.from(container.querySelectorAll("div")).find(
+      (element) =>
+        element.className.includes("justify-between") && element.className.includes("flex-wrap")
+    );
+    expect(toolbarGroup).not.toBeUndefined();
+    expect(toolbarGroup?.className).toContain("min-w-0");
+    expect(
+      container.querySelector('[data-testid="virtualized-logs-table"]')?.parentElement?.className
+    ).toContain("min-w-0");
+    unmount();
+  });
 });
 
 describe("UsageLogsViewVirtualized collapsed-state quick user filter", () => {

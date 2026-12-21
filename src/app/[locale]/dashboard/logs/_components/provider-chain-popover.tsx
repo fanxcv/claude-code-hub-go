@@ -394,21 +394,33 @@ export function ProviderChainPopover({
               >
                 {triggerProviderName}
               </span>
-              <Badge
-                variant="secondary"
-                className={cn(
-                  "min-w-0 max-w-[45%] shrink px-1.5 py-0 text-[10px]",
-                  getCompactDiscoveryRouteBadgeClass(routeMode, winnerOrigin)
-                )}
-                data-testid="discovery-route-badge"
-                data-route-mode={routeMode}
-                data-winner-origin={winnerOrigin}
-                title={compactRouteDescription}
-              >
-                <span className={compact ? "break-words whitespace-normal" : "truncate"}>
-                  {routeLabel}
-                </span>
-              </Badge>
+              {compact ? (
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-2 shrink-0 rounded-full border",
+                    getCompactDiscoveryRouteBadgeClass(routeMode, winnerOrigin)
+                  )}
+                  data-testid="discovery-route-badge"
+                  data-route-mode={routeMode}
+                  data-winner-origin={winnerOrigin}
+                  title={compactRouteDescription}
+                />
+              ) : (
+                <Badge
+                  variant="secondary"
+                  className={cn(
+                    "min-w-0 max-w-[45%] shrink px-1.5 py-0 text-[10px]",
+                    getCompactDiscoveryRouteBadgeClass(routeMode, winnerOrigin)
+                  )}
+                  data-testid="discovery-route-badge"
+                  data-route-mode={routeMode}
+                  data-winner-origin={winnerOrigin}
+                  title={compactRouteDescription}
+                >
+                  <span className="truncate">{routeLabel}</span>
+                </Badge>
+              )}
             </span>
           </Button>
         </PopoverTrigger>

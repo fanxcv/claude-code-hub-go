@@ -55,7 +55,7 @@ function UsageLogsContent() {
   const timeZone = timeZoneQuery.data?.ok ? timeZoneQuery.data.data.timeZone : undefined;
 
   return (
-    <div className="flex grow shrink-0 flex-col gap-2">
+    <div className="flex min-w-0 w-full max-w-full grow shrink-0 flex-col gap-2 overflow-x-clip">
       {!settings?.enableHighConcurrencyMode && (
         <UsageLogsActiveSessionsSection currencyCode={settings?.currencyDisplay ?? "USD"} />
       )}

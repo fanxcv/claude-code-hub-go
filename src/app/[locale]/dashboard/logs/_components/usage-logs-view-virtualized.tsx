@@ -25,6 +25,7 @@ import type { Key } from "@/types/key";
 import type { ProviderDisplay } from "@/types/provider";
 import type { BillingModelSource, SystemSettings } from "@/types/system-config";
 import { buildLogsUrlQuery, parseLogsUrlFilters } from "../_utils/logs-query";
+import { COMPACT_DEFAULT_HIDDEN_COLUMNS } from "../_utils/logs-layout";
 import {
   DEFAULT_LOGS_REFRESH_INTERVAL_MS,
   resetUsageLogsPages,
@@ -129,7 +130,7 @@ function UsageLogsViewContent({
 
   // Load initial hidden columns from localStorage
   useEffect(() => {
-    const stored = getHiddenColumns(userId, "usage-logs");
+    const stored = getHiddenColumns(userId, "usage-logs", COMPACT_DEFAULT_HIDDEN_COLUMNS);
     setHiddenColumns(stored);
   }, [userId]);
 
@@ -365,7 +366,7 @@ function UsageLogsViewContent({
 
   return (
     <>
-      <div className="flex min-h-0 grow shrink-0 flex-col gap-2">
+      <div className="flex min-h-0 min-w-0 w-full max-w-full grow shrink-0 flex-col gap-2 overflow-x-clip">
         {/* Stats Summary */}
         {hasStatsFilters && (
           <UsageLogsStatsPanel
@@ -378,9 +379,9 @@ function UsageLogsViewContent({
 
         {/* Toolbar + Filter */}
         <Collapsible open={isFilterOpen} onOpenChange={setIsFilterOpen}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-2">
             {/* Left: Filter trigger + collapsed-state quick user filter */}
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2">
               <CollapsibleTrigger asChild>
                 <button
                   type="button"
@@ -424,7 +425,7 @@ function UsageLogsViewContent({
             </div>
 
             {/* Right: Table controls */}
-            <div className="flex min-w-0 flex-wrap items-center justify-end gap-1 sm:gap-1.5">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1 sm:gap-1.5">
               <ColumnVisibilityDropdown
                 userId={userId}
                 tableId="usage-logs"
@@ -500,7 +501,7 @@ function UsageLogsViewContent({
         </Collapsible>
 
         {/* Table */}
-        <div className="flex min-h-0 grow shrink-0 flex-col overflow-hidden rounded-lg border border-border/60">
+        <div className="flex min-h-0 min-w-0 w-full max-w-full grow shrink-0 flex-col overflow-hidden rounded-lg border border-border/60">
           <VirtualizedLogsTable
             filters={filters}
             currencyCode={resolvedCurrencyCode}
@@ -593,7 +594,7 @@ function UsageLogsViewContent({
             </div>
           </div>
 
-          <div className="flex-1 p-4">
+          <div className="flex-1 min-w-0 p-4">
             <VirtualizedLogsTable
               filters={filters}
               currencyCode={resolvedCurrencyCode}

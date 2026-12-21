@@ -152,6 +152,7 @@ export function LogicTraceTab({
   requestCacheCoefficientBp,
   requestCacheMetricAvailability,
   initialExpandedChainIndex,
+  compact = false,
 }: LogicTraceTabProps) {
   const t = useTranslations("dashboard.logs.details");
   const tChain = useTranslations("provider-chain");
@@ -289,6 +290,7 @@ export function LogicTraceTab({
           providerChain={providerChain ?? []}
           hedgeLosers={hedgeLosers}
           costUsd={costUsd}
+          compact={compact}
           winnerUsage={{
             inputTokens,
             outputTokens,

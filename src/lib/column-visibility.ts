@@ -64,7 +64,11 @@ function getStorageKey(userId: number, tableId: string): string {
  * @param tableId - Table identifier (e.g., "usage-logs")
  * @returns Array of hidden column names
  */
-export function getHiddenColumns(userId: number, tableId: string): LogsTableColumn[] {
+export function getHiddenColumns(
+  userId: number,
+  tableId: string,
+  fallbackHiddenColumns: readonly LogsTableColumn[] = DEFAULT_HIDDEN_COLUMNS
+): LogsTableColumn[] {
   if (typeof window === "undefined") {
     return [];
   }
@@ -72,13 +76,13 @@ export function getHiddenColumns(userId: number, tableId: string): LogsTableColu
   try {
     const stored = localStorage.getItem(getStorageKey(userId, tableId));
     if (!stored) {
-      return [...DEFAULT_HIDDEN_COLUMNS];
+      return [...fallbackHiddenColumns];
     }
     const parsed = JSON.parse(stored) as LogsTableColumn[];
     // Validate that all items are valid column names
     return parsed.filter((col) => DEFAULT_VISIBLE_COLUMNS.includes(col));
   } catch {
-    return [...DEFAULT_HIDDEN_COLUMNS];
+    return [...fallbackHiddenColumns];
   }
 }
 

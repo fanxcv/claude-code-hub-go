@@ -54,28 +54,24 @@ export function ModelDisplayWithRedirect({
     [billingModel, tCommon]
   );
 
+  const compactTitle =
+    compact && audit.hasActualMismatch && audit.secondaryActualModel
+      ? `${billingModel || "-"} / ${audit.secondaryActualModel}`
+      : billingModel || undefined;
+
   const secondaryLine =
-    audit.hasActualMismatch && audit.secondaryActualModel ? (
+    !compact && audit.hasActualMismatch && audit.secondaryActualModel ? (
       <TooltipProvider>
         <Tooltip>
           <TooltipTrigger asChild>
             <div
-              className={cn(
-                "flex gap-1 text-xs text-muted-foreground cursor-help",
-                compact ? "items-start" : "items-center truncate"
-              )}
+              className="flex items-center gap-1 text-xs text-muted-foreground cursor-help truncate"
               aria-label={tAudit("secondaryLineAriaLabel", {
                 model: audit.secondaryActualModel,
               })}
             >
               <span aria-hidden>{tAudit("arrowPrefix")}</span>
-              <span
-                className={
-                  compact ? "break-words whitespace-normal [overflow-wrap:anywhere]" : "truncate"
-                }
-              >
-                {audit.secondaryActualModel}
-              </span>
+              <span className="truncate">{audit.secondaryActualModel}</span>
             </div>
           </TooltipTrigger>
           <TooltipContent>
@@ -97,7 +93,7 @@ export function ModelDisplayWithRedirect({
                 ? "break-words whitespace-normal [overflow-wrap:anywhere]"
                 : "truncate max-w-full"
             )}
-            title={compact ? billingModel || undefined : undefined}
+            title={compact ? compactTitle : undefined}
             onClick={handleCopyModel}
           >
             {billingModel || "-"}
@@ -118,7 +114,7 @@ export function ModelDisplayWithRedirect({
             "cursor-pointer hover:underline",
             compact ? "break-words whitespace-normal [overflow-wrap:anywhere]" : "truncate"
           )}
-          title={compact ? billingModel || undefined : undefined}
+          title={compact ? compactTitle : undefined}
           onClick={handleCopyModel}
         >
           {billingModel}

@@ -19,6 +19,7 @@ import {
   type LogsTableColumn,
   setHiddenColumns,
 } from "@/lib/column-visibility";
+import { COMPACT_DEFAULT_HIDDEN_COLUMNS } from "../_utils/logs-layout";
 
 interface ColumnVisibilityDropdownProps {
   userId: number;
@@ -52,7 +53,7 @@ export function ColumnVisibilityDropdown({
 
   // Load initial state from localStorage
   useEffect(() => {
-    const stored = getHiddenColumns(userId, tableId);
+    const stored = getHiddenColumns(userId, tableId, COMPACT_DEFAULT_HIDDEN_COLUMNS);
     setHiddenColumnsState(stored);
   }, [userId, tableId]);
 

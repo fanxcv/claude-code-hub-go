@@ -43,6 +43,8 @@ export interface TabSharedProps {
   actualResponseModel?: string | null;
   /** User-Agent header */
   userAgent?: string | null;
+  /** 使用记录页紧凑模式：完整展示长字段；默认保持旧样式。 */
+  compact?: boolean;
   /** Client IP (IPv4/IPv6) */
   clientIp?: string | null;
   /** Number of messages in request */
@@ -111,8 +113,6 @@ export interface SummaryTabProps extends TabSharedProps {
   checkingMessages: boolean;
   /** Callback to switch to Logic Trace tab */
   onViewLogicTrace?: () => void;
-  /** 使用记录页紧凑模式：收紧间距并完整展示错误摘要；默认保持旧样式。 */
-  compact?: boolean;
 }
 
 /**

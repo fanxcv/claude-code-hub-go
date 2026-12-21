@@ -1,5 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
+  COMPACT_DEFAULT_HIDDEN_COLUMNS,
+  computeCompactLogsTableMinWidth,
   computeLogsTableHeight,
   LOGS_TABLE_MIN_HEIGHT,
 } from "./logs-layout";
@@ -28,5 +30,15 @@ describe("computeLogsTableHeight", () => {
     expect(computeLogsTableHeight({ viewportHeight: 0, tableTop: 100 })).toBe(
       LOGS_TABLE_MIN_HEIGHT
     );
+  });
+});
+
+describe("computeCompactLogsTableMinWidth", () => {
+  test("默认紧凑可见列落在 1440 内容宽度内，恢复次要列后仅局部横向增长", () => {
+    const defaultWidth = computeCompactLogsTableMinWidth(COMPACT_DEFAULT_HIDDEN_COLUMNS);
+    expect(defaultWidth).toBe(1340);
+    expect(defaultWidth).toBeLessThanOrEqual(1377);
+    expect(computeCompactLogsTableMinWidth([])).toBe(1644);
+    expect(computeCompactLogsTableMinWidth([], 96)).toBe(1676);
   });
 });

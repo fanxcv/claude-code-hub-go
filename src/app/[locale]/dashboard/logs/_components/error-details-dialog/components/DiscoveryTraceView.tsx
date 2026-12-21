@@ -583,11 +583,13 @@ export function DiscoveryTraceView({
   hedgeLosers,
   costUsd,
   winnerUsage,
+  compact = false,
 }: {
   trace: RoutingTraceV1;
   providerChain?: ProviderChainItem[];
   hedgeLosers?: HedgeLoserBilling[] | null;
   costUsd?: string | null;
+  compact?: boolean;
   winnerUsage?: {
     inputTokens?: number | null;
     outputTokens?: number | null;
@@ -800,7 +802,12 @@ export function DiscoveryTraceView({
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {roundAttempts.map((attempt) => (
-                  <AttemptCard key={attempt.id} attempt={attempt} winnerUsage={winnerUsage} />
+                  <AttemptCard
+                    key={attempt.id}
+                    attempt={attempt}
+                    winnerUsage={winnerUsage}
+                    compact={compact}
+                  />
                 ))}
               </div>
             </section>
@@ -823,8 +830,10 @@ function TraceValue({ label, value }: { label: string; value: string | number | 
 function AttemptCard({
   attempt,
   winnerUsage,
+  compact = false,
 }: {
   attempt: AttemptView;
+  compact?: boolean;
   winnerUsage?: {
     inputTokens?: number | null;
     outputTokens?: number | null;
@@ -937,7 +946,13 @@ function AttemptCard({
           <Icon className="h-4 w-4 mt-0.5 shrink-0" />
           <div className="min-w-0 flex-1">
             <div className="flex items-start justify-between gap-2 min-w-0">
-              <span className="text-sm font-medium truncate" title={providerName}>
+              <span
+                className={cn(
+                  "text-sm font-medium",
+                  compact ? "break-words whitespace-normal [overflow-wrap:anywhere]" : "truncate"
+                )}
+                title={providerName}
+              >
                 {providerName}
               </span>
               <div className="flex items-center gap-1.5 shrink-0">

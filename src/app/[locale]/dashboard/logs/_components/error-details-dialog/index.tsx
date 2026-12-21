@@ -298,6 +298,7 @@ export function ErrorDetailsDialog({
     cacheCreation1hInputTokens,
     cacheReadInputTokens,
     cacheTtlApplied,
+    compact,
     theoreticalCacheTokens,
     cacheScoreEligible,
     cacheScoreExcludedReason,
