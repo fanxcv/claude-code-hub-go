@@ -42,7 +42,7 @@ func TestHedgeRunGateKeepsInFlightReadBytes(t *testing.T) {
 	outcome := &AttemptOutcome{ProviderID: 1, ProviderName: "供应商甲"}
 
 	var firstByteAt time.Time
-	content, err := race.runGate(context.Background(), response, &Plan{}, outcome, gate.FamilyAnthropic, &firstByteAt)
+	content, err := race.runGate(nil, context.Background(), response, &Plan{}, outcome, gate.FamilyAnthropic, &firstByteAt)
 	if err != nil {
 		t.Fatalf("检查点到期应提交，得错误 %v", err)
 	}

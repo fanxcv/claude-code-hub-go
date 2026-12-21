@@ -143,8 +143,8 @@ type hedgeAttempt struct {
 	ctx context.Context
 	// cancel 取消本次 attempt 的传输上下文；非计费输家用它打断拨号/门控。
 	cancel context.CancelFunc
-	// timer 是首字节阈值计时器。
-	timer hedgeTimer
+	// threshold 是首字节阈值计时器；本地门控预算等待期间可暂停。
+	threshold *attemptThreshold
 	// startedAt 是本 attempt 的**真实启动时刻**（runAttempt 入口），供 routing_trace 用。
 	// 不用 race 起点顶替：后启动的备选会被记成「与首发同时开始」，那是编造时间线。
 	startedAt time.Time
@@ -475,10 +475,12 @@ func (r *hedgeRace) runAttempt(c *Candidate, seq int, maxInFlight int) {
 
 	// 首字节阈值：进入传输调用前装配（对齐 Node armAttemptThreshold）。
 	if c.Provider.FirstByteTimeoutStreamingMS > 0 {
-		attempt.timer = r.cfg.After(time.Duration(c.Provider.FirstByteTimeoutStreamingMS)*time.Millisecond, func() {
-			r.triggerThreshold(c.Provider.ID, c.Provider.Name, maxInFlight)
-		})
-		defer attempt.timer.Stop()
+		attempt.threshold = newAttemptThreshold(
+			time.Duration(c.Provider.FirstByteTimeoutStreamingMS)*time.Millisecond,
+			r.cfg.After,
+			func() { r.triggerThreshold(c.Provider.ID, c.Provider.Name, maxInFlight) },
+		)
+		defer attempt.threshold.stop()
 	}
 
 	outcome := AttemptOutcome{
@@ -684,7 +686,7 @@ func (r *hedgeRace) runGateOrFirstChunk(
 	family, gated := r.options.gateFamilyFor(attempt.provider, plan)
 	if gated && r.options.shouldGate(response.Header, plan) {
 		var firstByteAt time.Time
-		result, err := r.runGate(attemptCtx, response, plan, outcome, family, &firstByteAt)
+		result, err := r.runGate(attempt, attemptCtx, response, plan, outcome, family, &firstByteAt)
 		if err != nil {
 			_ = response.Body.Close()
 			failure := r.deps.gateFailure(err, plan, outcome)
@@ -769,6 +771,7 @@ func (r *hedgeRace) runGateOrFirstChunk(
 // firstByteAt 是出参：首字节到达时刻（未到达则为零值）。中途探测判废要靠它算
 // 「自首字节起等了多久」——而失败路径拿不到 streamAttempt，故必须单独回传。
 func (r *hedgeRace) runGate(
+	attempt *hedgeAttempt,
 	ctx context.Context,
 	response *dial.Response,
 	plan *Plan,
@@ -780,9 +783,15 @@ func (r *hedgeRace) runGate(
 	// 与 stream.go 同口径：first_byte_ms 取**上游**首个非空 chunk 的到达时刻，
 	// 而不是前缀交给我们（提交）的时刻。
 	var upstreamFirstByteAt time.Time
-	result, err := gate.Run(ctx, response.Body, r.options.gateOptions(family, outcome, func() {
+	gateOptions := r.options.gateOptions(family, outcome, func() {
 		upstreamFirstByteAt = r.options.now()
-	}))
+	})
+	// 本地门控预算排队不是上游慢：等待期间暂停本 attempt 的首字节阈值。
+	if attempt != nil && attempt.threshold != nil {
+		gateOptions.OnBudgetWaitStart = attempt.threshold.pause
+		gateOptions.OnBudgetWaitEnd = attempt.threshold.resume
+	}
+	result, err := gate.Run(ctx, response.Body, gateOptions)
 	*firstByteAt = upstreamFirstByteAt
 	if err != nil {
 		return nil, err

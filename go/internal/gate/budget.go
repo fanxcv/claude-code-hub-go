@@ -57,9 +57,13 @@ func NewBudget(resolveLimit func() int) *Budget {
 }
 
 // DefaultBudget 返回进程级共享预算（TS 的 getStreamGatePrebufferBudget）。
+//
+// 全局限额在构造时解析一次：进程启动后 env 不变，避免每次 Reserve/Snapshot/唤醒
+// 在预算锁内重复执行 config.LoadEnv。测试注入仍走 NewBudget。
 func DefaultBudget() *Budget {
 	defaultBudgetOnce.Do(func() {
-		defaultBudget = NewBudget(ResolveGlobalPrebufferByteCap)
+		limit := ResolveGlobalPrebufferByteCap()
+		defaultBudget = NewBudget(func() int { return limit })
 	})
 	return defaultBudget
 }

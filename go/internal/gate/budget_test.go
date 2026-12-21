@@ -231,6 +231,19 @@ func TestResolveGlobalPrebufferByteCap(t *testing.T) {
 	}
 }
 
+func TestDefaultBudgetLimitStaysFixedAfterInit(t *testing.T) {
+	budget := DefaultBudget()
+	before := budget.Snapshot().Limit
+	replacement := "41943040"
+	if before == 41943040 {
+		replacement = "83886080"
+	}
+	t.Setenv("STREAM_GATE_GLOBAL_PREBUFFER_BYTE_CAP", replacement)
+	if after := budget.Snapshot().Limit; after != before {
+		t.Fatalf("默认预算限额应在构造期固定为 %d，env 变化后不得重解析，得到 %d", before, after)
+	}
+}
+
 func TestDefaultBudgetIsSingleton(t *testing.T) {
 	// 两次调用分开取值再比较：直接写 `DefaultBudget() != DefaultBudget()` 会被 staticcheck
 	// 判为 SA4000（左右两侧是同一表达式），而这里想验证的恰恰是「两次调用指向同一实例」——
