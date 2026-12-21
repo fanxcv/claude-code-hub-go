@@ -326,7 +326,7 @@ export function ErrorDetailsDialog({
           variant="ghost"
           className={cn(
             "p-0 font-normal hover:bg-transparent",
-            compact ? "min-h-11 sm:min-h-0" : "h-auto"
+            compact ? "min-h-11 min-w-11 sm:min-h-0 sm:min-w-0" : "h-auto"
           )}
         >
           <Badge variant="outline" className={getStatusBadgeClassName()}>

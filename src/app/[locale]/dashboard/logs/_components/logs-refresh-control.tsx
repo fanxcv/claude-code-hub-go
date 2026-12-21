@@ -71,7 +71,7 @@ export function LogsRefreshControl({
         disabled={disabled}
       >
         <SelectTrigger
-          className="h-11 w-auto max-w-full gap-1.5 text-xs sm:h-8"
+          className="h-11 min-h-11 w-auto max-w-full gap-1.5 text-xs sm:h-8 sm:min-h-0"
           aria-label={t("logs.refresh.modeLabel")}
         >
           <Radio className="h-3.5 w-3.5" />
@@ -89,7 +89,7 @@ export function LogsRefreshControl({
         disabled={disabled}
       >
         <SelectTrigger
-          className="h-11 w-auto max-w-full gap-1.5 text-xs sm:h-8"
+          className="h-11 min-h-11 w-auto max-w-full gap-1.5 text-xs sm:h-8 sm:min-h-0"
           aria-label={t("logs.refresh.intervalLabel")}
         >
           <SelectValue />

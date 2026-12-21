@@ -1080,7 +1080,7 @@ export function VirtualizedLogsTable({
                                 <TooltipTrigger asChild>
                                   <button
                                     type="button"
-                                    className={cn("min-w-0 flex-1 truncate text-left font-mono text-xs cursor-pointer hover:underline", compact && "min-h-11 sm:min-h-0")}
+                                    className={cn("min-w-0 flex-1 truncate text-left font-mono text-xs cursor-pointer hover:underline", compact && "min-h-11 min-w-11 sm:min-h-0 sm:min-w-0")}
                                     data-session-id={log.sourceSessionId ?? log.sessionId}
                                     onClick={handleCopySessionIdClick}
                                   >

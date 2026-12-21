@@ -453,7 +453,7 @@ function UsageLogsViewContent({
                 <RefreshCw className={cn("h-3.5 w-3.5", isManualRefreshing && "animate-spin")} />
               </Button>
 
-              <div className="flex items-center gap-1.5 ml-1 pl-2 border-l border-border/40">
+              <label className="flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1.5 ml-1 pl-2 border-l border-border/40 sm:min-h-0 sm:min-w-0">
                 {refresh.intervalMs > 0 && (
                   <span className="relative flex h-1.5 w-1.5">
                     <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
@@ -470,7 +470,7 @@ function UsageLogsViewContent({
                       : t("logs.actions.startAutoRefresh")
                   }
                 />
-              </div>
+              </label>
 
               <LogsRefreshControl
                 mode={refresh.mode}
@@ -484,7 +484,7 @@ function UsageLogsViewContent({
           </div>
 
           <CollapsibleContent forceMount className={cn(!isFilterOpen && "hidden")}>
-            <div className="mt-2 rounded-lg border border-border/60 bg-card/40 p-3">
+            <div className="mt-2 rounded-lg border border-border/60 bg-card/40 p-3 [&_input:not([type=checkbox])]:min-h-11 [&_button:not([role=checkbox]):not([role=switch])]:min-h-11 sm:[&_input:not([type=checkbox])]:min-h-0 sm:[&_button:not([role=checkbox]):not([role=switch])]:min-h-0">
               <UsageLogsFilters
                 isAdmin={isAdmin}
                 providers={resolvedProviders}

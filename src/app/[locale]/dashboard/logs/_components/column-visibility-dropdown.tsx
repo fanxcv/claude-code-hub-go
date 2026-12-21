@@ -86,7 +86,8 @@ export function ColumnVisibilityDropdown({
         <Button
           variant="outline"
           size="sm"
-          className="h-11 gap-1.5 sm:h-8"
+          className="h-11 min-w-11 gap-1.5 sm:h-8 sm:min-w-0"
+          aria-label={t("logs.table.columnVisibility")}
         >
           <Columns3 className="h-3.5 w-3.5" />
           <span className="hidden sm:inline">
@@ -104,7 +105,7 @@ export function ColumnVisibilityDropdown({
           return (
             <DropdownMenuItem
               key={column}
-              className="flex items-center gap-2 cursor-pointer"
+              className="flex min-h-11 items-center gap-2 cursor-pointer sm:min-h-0"
               onSelect={(e) => {
                 e.preventDefault();
                 handleToggle(column);
@@ -117,7 +118,7 @@ export function ColumnVisibilityDropdown({
         })}
         <DropdownMenuSeparator />
         <DropdownMenuItem
-          className="flex items-center gap-2 cursor-pointer text-muted-foreground"
+          className="flex min-h-11 items-center gap-2 cursor-pointer text-muted-foreground sm:min-h-0"
           onSelect={(e) => {
             e.preventDefault();
             handleReset();
