@@ -24,8 +24,8 @@ import { formatCurrency } from "@/lib/utils/currency";
 import type { Key } from "@/types/key";
 import type { ProviderDisplay } from "@/types/provider";
 import type { BillingModelSource, SystemSettings } from "@/types/system-config";
-import { buildLogsUrlQuery, parseLogsUrlFilters } from "../_utils/logs-query";
 import { COMPACT_DEFAULT_HIDDEN_COLUMNS } from "../_utils/logs-layout";
+import { buildLogsUrlQuery, parseLogsUrlFilters } from "../_utils/logs-query";
 import {
   DEFAULT_LOGS_REFRESH_INTERVAL_MS,
   resetUsageLogsPages,

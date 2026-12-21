@@ -360,7 +360,12 @@ export function SummaryTab({
               <div className={compact ? "p-3" : "p-4"} key={`${identity.label}-${identity.value}`}>
                 <div className={cn("flex gap-3", compact ? "items-start" : "items-center")}>
                   <div className="flex-1 min-w-0">
-                    <div className={cn("flex gap-2", compact ? "flex-wrap items-start" : "items-center")}>
+                    <div
+                      className={cn(
+                        "flex gap-2",
+                        compact ? "flex-wrap items-start" : "items-center"
+                      )}
+                    >
                       <span className="text-xs text-muted-foreground shrink-0">
                         {identity.label}:{" "}
                       </span>

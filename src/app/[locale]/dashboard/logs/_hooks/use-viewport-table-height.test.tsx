@@ -25,8 +25,9 @@ describe("useViewportTableHeight", () => {
   let rectSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
-    (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
-      true;
+    (
+      globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }
+    ).IS_REACT_ACT_ENVIRONMENT = true;
     rectTop = 306;
     Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
     rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(

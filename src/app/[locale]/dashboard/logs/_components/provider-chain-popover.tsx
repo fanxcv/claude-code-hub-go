@@ -372,7 +372,10 @@ export function ProviderChainPopover({
           <Button
             type="button"
             variant="ghost"
-            className={cn("h-auto p-0 font-normal hover:bg-transparent w-full min-w-0", compact && "leading-tight min-h-11 sm:min-h-0")}
+            className={cn(
+              "h-auto p-0 font-normal hover:bg-transparent w-full min-w-0",
+              compact && "leading-tight min-h-11 sm:min-h-0"
+            )}
             aria-label={`${triggerProviderName} - ${compactRouteDescription} - ${tRouting("discoveryCompact", { rounds, attempts })}`}
           >
             <span
@@ -882,7 +885,10 @@ export function ProviderChainPopover({
         <Button
           type="button"
           variant="ghost"
-          className={cn("h-auto p-0 font-normal hover:bg-transparent w-full min-w-0", compact && "leading-tight min-h-11 sm:min-h-0")}
+          className={cn(
+            "h-auto p-0 font-normal hover:bg-transparent w-full min-w-0",
+            compact && "leading-tight min-h-11 sm:min-h-0"
+          )}
           aria-label={`${displayName} - ${isHedge ? tChain("timeline.hedgeRace") : `${requestCount}${t("logs.table.times")}`}`}
         >
           <span className="flex w-full items-center gap-1 min-w-0">

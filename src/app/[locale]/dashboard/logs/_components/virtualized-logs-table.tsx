@@ -779,7 +779,9 @@ export function VirtualizedLogsTable({
       <div className="flex w-full min-w-0 max-w-full grow shrink-0 flex-col overflow-x-auto">
         <div
           className={cn("flex grow shrink-0 flex-col", !compact && "min-w-[900px]")}
-          style={compactTableMinWidth !== null ? { minWidth: `${compactTableMinWidth}px` } : undefined}
+          style={
+            compactTableMinWidth !== null ? { minWidth: `${compactTableMinWidth}px` } : undefined
+          }
           data-layout-compact={compact ? "true" : undefined}
         >
           {/* Fixed header */}
@@ -1042,7 +1044,9 @@ export function VirtualizedLogsTable({
                       <div
                         className={cn(
                           "flex-[0.8] text-sm px-1.5",
-                          compact ? `${COMPACT_COLUMN_CLASS.user} break-words leading-tight` : "min-w-[50px] truncate"
+                          compact
+                            ? `${COMPACT_COLUMN_CLASS.user} break-words leading-tight`
+                            : "min-w-[50px] truncate"
                         )}
                         title={log.userName}
                       >
@@ -1080,7 +1084,10 @@ export function VirtualizedLogsTable({
                                 <TooltipTrigger asChild>
                                   <button
                                     type="button"
-                                    className={cn("min-w-0 flex-1 truncate text-left font-mono text-xs cursor-pointer hover:underline", compact && "min-h-11 min-w-11 sm:min-h-0 sm:min-w-0")}
+                                    className={cn(
+                                      "min-w-0 flex-1 truncate text-left font-mono text-xs cursor-pointer hover:underline",
+                                      compact && "min-h-11 min-w-11 sm:min-h-0 sm:min-w-0"
+                                    )}
                                     data-session-id={log.sourceSessionId ?? log.sessionId}
                                     onClick={handleCopySessionIdClick}
                                   >
@@ -1117,7 +1124,11 @@ export function VirtualizedLogsTable({
                             {onApplyFilters ? (
                               <button
                                 type="button"
-                                className={cn("shrink-0 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/session:opacity-100", compact && "min-h-11 min-w-11 opacity-100 sm:min-h-0 sm:min-w-0 sm:opacity-0")}
+                                className={cn(
+                                  "shrink-0 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/session:opacity-100",
+                                  compact &&
+                                    "min-h-11 min-w-11 opacity-100 sm:min-h-0 sm:min-w-0 sm:opacity-0"
+                                )}
                                 aria-label={t("logs.actions.filterBySession")}
                                 title={t("logs.actions.filterBySession")}
                                 onClick={() =>
@@ -1157,7 +1168,9 @@ export function VirtualizedLogsTable({
                       <div
                         className={cn(
                           "px-1.5",
-                          compact ? `${COMPACT_COLUMN_CLASS.provider} relative` : "flex-[1.5] min-w-[100px]"
+                          compact
+                            ? `${COMPACT_COLUMN_CLASS.provider} relative`
+                            : "flex-[1.5] min-w-[100px]"
                         )}
                       >
                         {log.isReplay ? (
