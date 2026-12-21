@@ -12,6 +12,6 @@
 
 ## UI 浏览器测量补强
 
-第一轮返工后真实 1440 预览仍测到 69px 行、8 行，不能验收：供应商按钮自带 20px 行距，主值三行；长用户名亦三行。另 compact 行把已测 virtualRow.size 当 minHeight，放宽列后仍不能缩回，形成测量反馈锁定。最窄修正为 compact 用户列 128px、供应商列 320px，主值沿原字号采用 leading-tight；compact minHeight 固定为 44px 基线而不是上次测量值，内容仍自然撑高而不裁切。默认宿主仍固定原测量高度，不受影响。可见列总最小宽 1376px，由表内承担必要横滚，不制造页面溢出。组件回归特意在虚拟项给出旧 52px 时断言 compact 仍以 44px 为最小值，防止反馈锁定重现。
+第一轮返工后真实 1440 预览仍测到 69px 行、8 行，不能验收：供应商按钮自带 20px 行距，主值三行；长用户名亦三行。另 compact 行把已测 virtualRow.size 当 minHeight，放宽列后仍不能缩回，形成测量反馈锁定。最窄修正为 compact 用户列 128px、供应商列 320px，主值沿原字号采用 leading-tight；compact minHeight 固定为 44px 基线而不是上次测量值，内容仍自然撑高而不裁切。默认宿主仍固定原测量高度，不受影响。手机行取消垂直 padding，供应商披露/会话复制/行内筛选显式提供 44px 触控区域并显示筛选入口，桌面保持原基线。可见列总最小宽 1376px，由表内承担必要横滚，不制造页面溢出。组件回归特意在虚拟项给出旧 52px 时断言 compact 仍以 44px 为最小值，防止反馈锁定重现。
 
 定向布局、表组件、供应商 popover 三文件 85 用例通过（退出 0）。另加载后 ref hook 用例通过；视图 20 用例通过。第一次视图检查因 Node 26 实验性 WebStorage 覆盖 happy-dom 导致 localStorage undefined（退出 1）；仅复验失败文件时禁用该实验特性（NODE_OPTIONS=--no-experimental-webstorage），不改业务或测试断言以掩盖故障。整合接缝中的可选列偏好 fallback 参数保留共享默认值，Planner 核对后接纳该最小 opt-in 接缝。

@@ -1018,7 +1018,7 @@ export function VirtualizedLogsTable({
                     }}
                     className={cn(
                       "flex items-center text-sm border-b border-border/40 transition-colors hover:bg-accent/50",
-                      compact && "py-1 leading-tight",
+                      compact && "py-0 sm:py-1 leading-tight",
                       isNonBilling ? "bg-muted/30 text-muted-foreground dark:bg-muted/15" : ""
                     )}
                   >
@@ -1080,7 +1080,7 @@ export function VirtualizedLogsTable({
                                 <TooltipTrigger asChild>
                                   <button
                                     type="button"
-                                    className="min-w-0 flex-1 truncate text-left font-mono text-xs cursor-pointer hover:underline"
+                                    className={cn("min-w-0 flex-1 truncate text-left font-mono text-xs cursor-pointer hover:underline", compact && "min-h-11 sm:min-h-0")}
                                     data-session-id={log.sourceSessionId ?? log.sessionId}
                                     onClick={handleCopySessionIdClick}
                                   >
@@ -1117,7 +1117,7 @@ export function VirtualizedLogsTable({
                             {onApplyFilters ? (
                               <button
                                 type="button"
-                                className="shrink-0 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/session:opacity-100"
+                                className={cn("shrink-0 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/session:opacity-100", compact && "min-h-11 min-w-11 opacity-100 sm:min-h-0 sm:min-w-0 sm:opacity-0")}
                                 aria-label={t("logs.actions.filterBySession")}
                                 title={t("logs.actions.filterBySession")}
                                 onClick={() =>
@@ -1271,7 +1271,7 @@ export function VirtualizedLogsTable({
                                         className={cn(
                                           "text-muted-foreground transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100",
                                           compact
-                                            ? "absolute right-1 top-1/2 -translate-y-1/2 opacity-0"
+                                            ? "absolute right-1 top-1/2 -translate-y-1/2 min-h-11 min-w-11 opacity-100 sm:min-h-0 sm:min-w-0 sm:opacity-0"
                                             : "shrink-0 opacity-0"
                                         )}
                                         aria-label={t("logs.actions.filterByProvider")}
