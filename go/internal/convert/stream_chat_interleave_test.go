@@ -589,6 +589,7 @@ func TestChatStreamInterleavedTextOverflowRejectsFalseSuccess(t *testing.T) {
 			out, loss := runChatToolTextPipe(t, client, input)
 			frames := parseOutFrames(t, out)
 			assertNoSuccessTerminal(t, client, frames)
+			assertProtocolFailureFrames(t, client, out, 1)
 			assertStreamLoss(t, loss, LossUnknownFieldContent)
 		})
 	}

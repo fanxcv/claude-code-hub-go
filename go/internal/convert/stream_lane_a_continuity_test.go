@@ -196,6 +196,7 @@ func TestLaneAInterleavedResponsesToolsToMessagesBounded(t *testing.T) {
 		out = append(out, pipe.Flush()...)
 		text := string(out)
 		assertNoSuccessTail(t, ProtocolAnthropicMessages, text)
+		assertProtocolFailureFrames(t, ProtocolAnthropicMessages, text, 1)
 		report := pipe.Loss()
 		if report == nil {
 			t.Fatal("超限失败应记录既有工具参数损失")
@@ -217,6 +218,7 @@ func TestLaneAInterleavedResponsesToolsToMessagesBounded(t *testing.T) {
 		out := pipe.Push([]byte(builder.String()))
 		out = append(out, pipe.Flush()...)
 		assertNoSuccessTail(t, ProtocolAnthropicMessages, string(out))
+		assertProtocolFailureFrames(t, ProtocolAnthropicMessages, string(out), 1)
 		if report := pipe.Loss(); report == nil {
 			t.Fatal("延迟工具数量超限应记录既有工具参数损失")
 		} else {

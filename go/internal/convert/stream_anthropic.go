@@ -440,8 +440,22 @@ func (e *anthropicStreamEncoder) removeDeferred(hub int) *anthropicDeferredTool 
 	return entry
 }
 
-// failDeferredTool 在延迟工具暂存越界时进入不可恢复失败：关掉当前块，不再补成功终止帧。
+// failureFrame 生成 Anthropic 线的协议错误事件：通用类别与固定可理解文案，不含上游原文。
+func (e *anthropicStreamEncoder) failureFrame() []byte {
+	payload := NewObject().
+		Set("type", NewString("error")).
+		Set("error", NewObject().
+			Set("type", NewString("api_error")).
+			Set("message", NewString(streamFailureMessage)))
+	return e.emit("error", payload)
+}
+
+// failDeferredTool 在延迟工具暂存越界时进入不可恢复失败：关掉当前块并发一次协议错误事件，
+// 不再补成功终止帧，Flush 也不再补。
 func (e *anthropicStreamEncoder) failDeferredTool() [][]byte {
+	if e.failed {
+		return nil
+	}
 	e.failed = true
 	e.deferred = map[int]*anthropicDeferredTool{}
 	e.deferredOrder = nil
@@ -449,6 +463,7 @@ func (e *anthropicStreamEncoder) failDeferredTool() [][]byte {
 	e.ctx.reportStreamLoss(LossUnknownFieldTool, "tool_call.deferred_buffer_overflow")
 	var out [][]byte
 	out = append(out, e.closeOpenBlock(true)...)
+	out = append(out, e.failureFrame())
 	e.deltaSent = true
 	e.ended = true
 	return out
@@ -664,8 +679,10 @@ func (e *anthropicStreamEncoder) Push(chunk Chunk) [][]byte {
 		out = append(out, e.closeOpenBlock(true)...)
 		out = append(out, e.flushAllDeferred()...)
 		if chunk.Failed {
-			// 上游已失败：不发 message_delta 的 stop_reason，也不发 message_stop。
+			// 上游已失败：发一次 error 事件，不发 message_delta 的 stop_reason，也不发 message_stop。
 			// deltaSent 同时置位，免得 Flush 补上这两个正常终止帧。
+			out = append(out, e.failureFrame())
+			e.failed = true
 			e.deltaSent = true
 			e.ended = true
 			return out

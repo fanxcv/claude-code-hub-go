@@ -1096,6 +1096,27 @@ func (e *responsesStreamEncoder) applyDelta(out *[][]byte, chunk Chunk) {
 	}
 }
 
+// finishFailed 生成本线的有据失败终态：关闭已开块后发一次 response.failed，状态为 failed 且带
+// 通用错误对象；不发 response.completed / response.incomplete。
+func (e *responsesStreamEncoder) finishFailed(out *[][]byte) {
+	if e.finished {
+		return
+	}
+	e.ensureCreated(out)
+	e.closeAll(out)
+	response := NewObject().
+		Set("id", NewString(e.responseID)).
+		Set("object", NewString("response")).
+		Set("model", NewString(e.ctx.Model)).
+		Set("status", NewString("failed")).
+		Set("output", NewArray(e.outputItems...)).
+		Set("error", NewObject().
+			Set("code", NewString("server_error")).
+			Set("message", NewString(streamFailureMessage)))
+	*out = append(*out, e.frame("response.failed", NewObject().Set("response", response)))
+	e.finished = true
+}
+
 func (e *responsesStreamEncoder) finish(out *[][]byte) {
 	if e.finished {
 		return
@@ -1166,10 +1187,8 @@ func (e *responsesStreamEncoder) Push(chunk Chunk) [][]byte {
 		}
 	case ChunkEnd:
 		if chunk.Failed {
-			// 上游已失败：只关块，不发 response.completed / response.incomplete。
-			e.ensureCreated(&out)
-			e.closeAll(&out)
-			e.finished = true
+			// 上游已失败：关闭已开块后发 response.failed，不发 response.completed / response.incomplete。
+			e.finishFailed(&out)
 			return out
 		}
 		e.finish(&out)

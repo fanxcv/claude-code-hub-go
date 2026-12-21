@@ -870,7 +870,8 @@ func (e *chatStreamEncoder) Push(chunk Chunk) [][]byte {
 	case ChunkEnd:
 		out = append(out, e.ensureStart()...)
 		if chunk.Failed {
-			// 上游已失败：不发 finish_reason 与 [DONE]，只标记收尾让 Flush 也不再补。
+			// 上游已失败：发一次协议错误对象，不发 finish_reason 与 [DONE]，Flush 也不再补。
+			out = append(out, e.failureFrame())
 			e.doneSent = true
 			return out
 		}
@@ -947,6 +948,14 @@ func (e *chatStreamEncoder) allocateToolIndex(blockIndex int) int {
 	e.nextToolIndex++
 	e.toolIndexes[blockIndex] = index
 	return index
+}
+
+// failureFrame 生成 Chat 线的协议错误对象帧：通用类别与固定可理解文案，不含上游原文。
+func (e *chatStreamEncoder) failureFrame() []byte {
+	body := NewObject().Set("error", NewObject().
+		Set("type", NewString("server_error")).
+		Set("message", NewString(streamFailureMessage)))
+	return AppendJSONSSEFrame(nil, "", body)
 }
 
 func (e *chatStreamEncoder) frame(delta *Value) []byte {
