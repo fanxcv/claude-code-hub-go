@@ -74,16 +74,32 @@ func frameEventType(frame []byte) string {
 
 // terminalEventType 返回终态事件类型（非终态或解析失败返回空串）。
 func terminalEventType(frame []byte) string {
-	switch eventType := frameEventType(frame); eventType {
-	case "response.completed", "response.failed", "response.incomplete":
+	return terminalEventTypeFromName(frameEventType(frame))
+}
+
+// terminalEventTypeFromName 识别终态事件名；response.done 是兼容结束别名，
+// 但只有 response.completed 能进入干净连接复用。
+func terminalEventTypeFromName(eventType string) string {
+	switch eventType {
+	case "response.completed", "response.failed", "response.incomplete", "response.done":
 		return eventType
 	default:
 		return ""
 	}
 }
 
-// isTerminalEvent 判定一帧事件是否收口。终态集合与客户端侧 ws/turn.go 的 terminalEventTypes
-// 同集：`response.completed` / `response.failed` / `response.incomplete`。
+// isErrorEventType 识别出错事件别名；这些事件即使后随 completed 也不能视为干净会话。
+func isErrorEventType(eventType string) bool {
+	switch eventType {
+	case "error", "response.error", "response.failed":
+		return true
+	default:
+		return false
+	}
+}
+
+// isTerminalEvent 判定一帧事件是否收口。终态集合与客户端侧 ws/turn.go 的分类同集：
+// `response.completed` / `response.done` / `response.failed` / `response.incomplete`。
 //
 // 解析失败返回 false：非 JSON 的帧照旧透传（管线自行处理），不在这里猜它的语义。
 func isTerminalEvent(frame []byte) bool {
@@ -274,10 +290,11 @@ func (r *frameReader) returnLeaseIfCleanLocked() {
 // appendFrameLocked 追加一帧 SSE 并更新终态与完成响应事实；调用方须持有 r.mu。
 func (r *frameReader) appendFrameLocked(frame []byte) {
 	r.pending = appendSSEFrame(r.pending[:0], frame)
-	if frameEventType(frame) == "error" {
+	eventType := frameEventType(frame)
+	if isErrorEventType(eventType) {
 		r.errorSeen = true
 	}
-	kind := terminalEventType(frame)
+	kind := terminalEventTypeFromName(eventType)
 	if kind == "" {
 		return
 	}
@@ -438,10 +455,7 @@ func (r *frameReader) Close() error {
 		return nil
 	}
 	r.closed = true
-	clean := r.terminal == "response.completed" && r.eofRead && !r.readFailed
-	if r.lease != nil && r.errorSeen {
-		clean = false
-	}
+	clean := r.terminal == "response.completed" && r.eofRead && !r.readFailed && !r.errorSeen
 	slot := r.slot
 	key := r.key
 	sock := r.sock

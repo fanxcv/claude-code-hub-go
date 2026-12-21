@@ -28,8 +28,8 @@ HTTP 处理器（`cmd/cchd/ws.go` 传入的 `api.Handler()`）。因此归属判
 | 帧内容校验 | `invalid_json` / `invalid_frame`（非对象）/ `unsupported_event_type`（type 不是 `response.create`，含数组与缺 type）三类，**都不关闭连接** |
 | 正文改写 | 去掉 `type`；`?model=` 仅在帧里缺 model 时补位；强制 `stream: true`；丢弃 `background`；其余字段逐字节保留（`json.RawMessage`，不经 float64 往返） |
 | 队列与背压 | 排队上限 64 帧 / 64 MiB，超限回 `too_many_requests` 并按 1008 关闭；同一连接串行一轮（`drain` 同构） |
-| SSE 翻译 | 事件分隔符认 `\n\n`、`\r\n\r\n`、`\n\r\n`、`\r\n\n`；`data:` 的 JSON 原样成帧；非 JSON 的 data 翻成 `response.output_text.delta`；`[DONE]` 且无终态时补 `response.completed` |
-| 终态 | `response.completed` / `failed` / `incomplete` / `error` 为终态；**终态后不关闭连接**，同一连接可继续下一轮 |
+| SSE 翻译 | 事件分隔符认 `\n\n`、`\r\n\r\n`、`\n\r\n`、`\r\n\n`；`data:` 的 JSON 原样成帧；非 JSON 的 data 翻成 `response.output_text.delta`；`[DONE]` 且无终态时补无 response 对象的 `response.done` |
+| 终态 | `response.completed` / `response.done` / `failed` / `incomplete` / `error` / `response.error` 为终态；失败/不完整粘滞且不提交续接历史，迟到成功不覆盖失败归因；**终态后不关闭连接**，同一连接可继续下一轮 |
 | 缺终态 | SSE 结束但没发过终态 → `stream_ended_without_terminal` 并按 1011 关闭 |
 | 非 SSE 响应 | 整体缓冲（上限 1 MiB）：`>= 400` 翻成带 `status` 的 `error` 帧，其余翻成 `response.completed`；HTTP 错误**不关闭**连接 |
 | 单帧上限 | 出站 1 MiB（超限 `internal_sse_event_too_large` / `internal_response_too_large`）；入站 32 MiB（Node 的 `WS_MAX_PAYLOAD_BYTES`） |

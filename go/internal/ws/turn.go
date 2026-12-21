@@ -11,12 +11,29 @@ import (
 	"github.com/coder/websocket"
 )
 
-// terminalEventTypes 是「本轮结束」的事件类型（与 Node 的 TERMINAL_EVENT_TYPES 同集合）。
-var terminalEventTypes = map[string]bool{
-	"response.completed":  true,
-	"response.failed":     true,
-	"response.incomplete": true,
-	"error":               true,
+// wsEventKind 是 SSE 事件对「本轮终态」的语义分类。
+type wsEventKind int
+
+const (
+	wsEventOther wsEventKind = iota
+	wsEventCompleted
+	wsEventIncomplete
+	wsEventFailed
+)
+
+// classifyWSEventType 精确匹配终态事件类型：未知业务帧（如 *.done 的单项事件）
+// 必须保持中性，不能提前结束本轮；response.done/response.error 是对齐 HTTP 的兼容别名。
+func classifyWSEventType(eventType string) wsEventKind {
+	switch eventType {
+	case "response.completed", "response.done":
+		return wsEventCompleted
+	case "response.incomplete":
+		return wsEventIncomplete
+	case "response.failed", "error", "response.error":
+		return wsEventFailed
+	default:
+		return wsEventOther
+	}
 }
 
 // processFrame 处理一帧客户端文本消息：除 `response.create` 外的帧只回错误事件、不断连
@@ -238,6 +255,8 @@ type turnWriter struct {
 	// terminal 表示已发出终态事件；连接保持打开，等待下一轮。
 	terminal     bool
 	terminalType string
+	// failureLocked 表示本轮已锁定不可恢复的失败/不完整终态：迟到的成功帧不得覆盖归因，也不得提交续接历史。
+	failureLocked bool
 	// framesSent 是本轮成功写出的帧数：写失败与取消的日志用它区分「断在开头」与「断在中途」。
 	framesSent int
 	// failed 表示本轮已因致命原因收口（错误帧已发），后续写入一律忽略。
@@ -356,13 +375,13 @@ func (t *turnWriter) sendEvent(event []byte) bool {
 	}
 	if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 		if !t.terminal {
-			// 有的上游以 [DONE] 收尾而没有 response.completed：补一个终态事件，
-			// 否则客户端会以为本轮永远没有结束。
-			if !t.sendFrame([]byte(`{"type":"response.completed","response":null}`)) {
+			// 有的上游以 [DONE] 收尾而没有 response.completed：补一个无 response 对象的
+			// 兼容结束事件，既不虚构成功对象，也让客户端知道本轮已经结束。
+			if !t.sendFrame([]byte(`{"type":"response.done"}`)) {
 				return false
 			}
 			t.candidate = nil
-			t.markTerminal("response.completed")
+			t.markTerminal("response.done")
 		}
 		return true
 	}
@@ -381,26 +400,54 @@ func (t *turnWriter) sendEvent(event []byte) bool {
 	}
 	_ = json.Unmarshal(data, &probe)
 
-	// data 本身已是合法 JSON 文本，直接作为帧发出（客户端同样会 JSON.parse）：
-	// 这样上游的字段值逐字节保留，不经过一次解析-再编码的改写。
-	if !t.sendFrame(data) {
-		return false
-	}
-	if terminalEventTypes[probe.Type] {
-		if probe.Type == "response.completed" {
-			t.captureSSECompleted(data)
-		} else {
-			t.candidate = nil
+	switch classifyWSEventType(probe.Type) {
+	case wsEventCompleted:
+		if t.failureLocked {
+			return true
 		}
+		if !t.sendFrame(data) {
+			return false
+		}
+		t.captureSSECompleted(data)
 		t.markTerminal(probe.Type)
+	case wsEventIncomplete, wsEventFailed:
+		if t.failureLocked {
+			return true
+		}
+		// data 本身已是合法 JSON 文本，直接作为帧发出（客户端同样会 JSON.parse）：
+		// 这样上游的字段值逐字节保留，不经过一次解析-再编码的改写。
+		if !t.sendFrame(data) {
+			return false
+		}
+		t.lockFailure(probe.Type)
+	default:
+		if !t.sendFrame(data) {
+			return false
+		}
 	}
 	return true
 }
 
-// markTerminal 记录终态事件。
+// markTerminal 记录成功/兼容完成终态事件；失败锁定后不得覆盖归因。
 func (t *turnWriter) markTerminal(eventType string) {
+	if t.failureLocked {
+		return
+	}
 	t.terminal = true
 	t.terminalType = eventType
+	t.conn.log.Info("ws_terminal_event_sent", map[string]any{
+		"sessionId": t.sessionID,
+		"type":      eventType,
+		"source":    "sse",
+	})
+}
+
+// lockFailure 锁定不可恢复的失败/不完整终态：迟到的完成事件不能覆盖归因，也不能提交续接历史。
+func (t *turnWriter) lockFailure(eventType string) {
+	t.terminal = true
+	t.failureLocked = true
+	t.terminalType = eventType
+	t.candidate = nil
 	t.conn.log.Info("ws_terminal_event_sent", map[string]any{
 		"sessionId": t.sessionID,
 		"type":      eventType,

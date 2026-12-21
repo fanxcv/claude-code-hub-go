@@ -30,6 +30,8 @@ type wsReuseTestUpstream struct {
 	release      chan struct{}
 
 	terminal string
+	// preTerminal 是终态前额外发送的上游事件（用于错误别名后随 completed 的复用校验）。
+	preTerminal []string
 }
 
 func newWSReuseTestUpstream(t *testing.T) *wsReuseTestUpstream {
@@ -71,11 +73,15 @@ func newWSReuseTestUpstream(t *testing.T) *wsReuseTestUpstream {
 				return
 			}
 			upstream.turns.Add(1)
-			for _, frame := range []string{
+			frames := []string{
 				`{"type":"response.created","response":{"id":"resp_ws","model":"gpt-5-codex"}}`,
+			}
+			frames = append(frames, upstream.preTerminal...)
+			frames = append(frames,
 				`{"type":"response.output_text.delta","delta":"ok"}`,
-				`{"type":"` + upstream.terminal + `","response":{"usage":{"input_tokens":3,"output_tokens":1}}}`,
-			} {
+				`{"type":"`+upstream.terminal+`","response":{"usage":{"input_tokens":3,"output_tokens":1}}}`,
+			)
+			for _, frame := range frames {
 				if err := conn.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
 					return
 				}
@@ -405,6 +411,52 @@ func TestWSReuseConcurrentDialsDoNotShareSocket(t *testing.T) {
 }
 
 func TestWSReuseRequiresCleanCompletedConsumption(t *testing.T) {
+	t.Run("error_then_completed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			frame string
+		}{
+			{"error", `{"type":"error","error":{"code":"server_error","message":"boom"}}`},
+			{"response_error", `{"type":"response.error","error":{"code":"server_error","message":"boom"}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				upstream := newWSReuseTestUpstream(t)
+				upstream.preTerminal = []string{tc.frame}
+				dialer := newWSReuseTestDialer()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				session := WithSession(ctx)
+				req := wsReuseTestRequest(upstream.server.URL + "/v1/responses")
+				wsReuseTestCleanDial(t, dialer, session, req)
+				second := wsReuseTestCleanDial(t, dialer, session, req)
+				if second.Reused {
+					t.Fatalf("错误事件后随 completed 的连接不得干净复用: %+v", second)
+				}
+				if got := upstream.upgrades.Load(); got != 2 {
+					t.Fatalf("错误事件后应重新握手，握手数=%d", got)
+				}
+			})
+		}
+	})
+
+	t.Run("done_alias_not_reused", func(t *testing.T) {
+		upstream := newWSReuseTestUpstream(t)
+		upstream.terminal = "response.done"
+		dialer := newWSReuseTestDialer()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		session := WithSession(ctx)
+		req := wsReuseTestRequest(upstream.server.URL + "/v1/responses")
+		wsReuseTestCleanDial(t, dialer, session, req)
+		second := wsReuseTestCleanDial(t, dialer, session, req)
+		if second.Reused {
+			t.Fatalf("response.done 收尾的连接不得按干净 completed 复用: %+v", second)
+		}
+		if got := upstream.upgrades.Load(); got != 2 {
+			t.Fatalf("response.done 收尾后应重新握手，握手数=%d", got)
+		}
+	})
+
 	t.Run("failed_terminal", func(t *testing.T) {
 		upstream := newWSReuseTestUpstream(t)
 		upstream.terminal = "response.failed"
@@ -443,6 +495,57 @@ func TestWSReuseRequiresCleanCompletedConsumption(t *testing.T) {
 		}
 		if got := upstream.upgrades.Load(); got != 2 {
 			t.Fatalf("提前关闭后应重新握手，握手数=%d", got)
+		}
+	})
+
+	t.Run("http_lease_error_not_reused", func(t *testing.T) {
+		upstream := newWSReuseTestUpstream(t)
+		upstream.preTerminal = []string{`{"type":"response.error","error":{"code":"server_error","message":"boom"}}`}
+		dialer := newWSReuseTestDialer()
+		pool := NewHTTPSessionPool(HTTPSessionPoolOptions{MaxSessions: 2, IdleTTL: time.Minute})
+		key := "http-session-error"
+		req := wsReuseTestRequest(upstream.server.URL + "/v1/responses")
+
+		lease1, ok := pool.Acquire(key)
+		if !ok {
+			t.Fatal("首轮应能借用会话槽")
+		}
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		first := dialer.DialWS(lease1.Context(ctx1), req)
+		if first.Response == nil {
+			t.Fatalf("首轮建连应成功: %+v", first)
+		}
+		body1 := lease1.WrapBody(first.Response.Body)
+		if _, err := io.ReadAll(body1); err != nil {
+			t.Fatalf("首轮应能读尽响应: %v", err)
+		}
+		if extra, ok := pool.Acquire(key); ok {
+			extra.Release()
+			t.Fatal("错误别名后不得在读尽 completed 时提前归还租约")
+		}
+		if err := body1.Close(); err != nil {
+			t.Fatalf("关闭首轮响应失败: %v", err)
+		}
+
+		lease2, ok := pool.Acquire(key)
+		if !ok {
+			t.Fatal("关闭首轮响应后应释放租约")
+		}
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		second := dialer.DialWS(lease2.Context(ctx2), req)
+		if second.Response == nil {
+			t.Fatalf("第二轮建连应成功: %+v", second)
+		}
+		if err := lease2.WrapBody(second.Response.Body).Close(); err != nil {
+			t.Fatalf("关闭第二轮响应失败: %v", err)
+		}
+		if second.Reused {
+			t.Fatalf("错误别名连接不得作为干净会话复用: %+v", second)
+		}
+		if got := upstream.upgrades.Load(); got != 2 {
+			t.Fatalf("错误别名后应重新握手，握手数=%d", got)
 		}
 	})
 

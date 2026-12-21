@@ -66,6 +66,7 @@ func TestIsTerminalEventCoversResponsesTerminals(t *testing.T) {
 		`{"type":"response.completed"}`,
 		`{"type":"response.failed"}`,
 		`{"type":"response.incomplete"}`,
+		`{"type":"response.done"}`,
 	}
 	for _, frame := range terminals {
 		if !isTerminalEvent([]byte(frame)) {
@@ -74,7 +75,9 @@ func TestIsTerminalEventCoversResponsesTerminals(t *testing.T) {
 	}
 	nonTerminals := []string{
 		`{"type":"response.output_text.delta","delta":"嗨"}`,
+		`{"type":"response.output_text.done","text":"嗨"}`,
 		`{"type":"codex.rate_limits","x":1}`,
+		`{"type":"response.error","error":{"message":"x"}}`,
 		`不是 JSON`,
 	}
 	for _, frame := range nonTerminals {

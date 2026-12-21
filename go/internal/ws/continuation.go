@@ -213,7 +213,7 @@ func (t *turnWriter) captureResponseObject(raw json.RawMessage) {
 }
 
 func (t *turnWriter) commitContinuation() {
-	if t.failed || t.continuation == nil || t.terminalType != "response.completed" || t.candidate == nil {
+	if t.failed || t.failureLocked || t.continuation == nil || classifyWSEventType(t.terminalType) != wsEventCompleted || t.candidate == nil {
 		t.conn.history.clear()
 		return
 	}
