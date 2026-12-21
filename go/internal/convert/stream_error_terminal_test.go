@@ -164,22 +164,28 @@ func TestCrossLineStreamChatEventErrorTerminatesWithoutSuccess(t *testing.T) {
 	}
 }
 
-// TestCrossLineStreamNormalAndMissingTailStillTerminate 反向对照：正常收尾与无 error 的缺尾兼容不变。
-func TestCrossLineStreamNormalAndMissingTailStillTerminate(t *testing.T) {
+// TestCrossLineStreamNormalTerminatesAndMissingTailFails 钉住正常收尾与缺尾 EOF 的分界：
+// 正常收尾仍发目标协议终止帧；无 error 的缺尾只保留正文并按失败收尾，不补成功尾。
+func TestCrossLineStreamNormalTerminatesAndMissingTailFails(t *testing.T) {
 	scenarios := []struct {
-		name      string
-		streamFor func(WireProtocol) string
+		name         string
+		streamFor    func(WireProtocol) string
+		wantTerminal bool
 	}{
-		{name: "complete", streamFor: func(upstream WireProtocol) string {
+		{name: "complete", wantTerminal: true, streamFor: func(upstream WireProtocol) string {
 			return upstreamSceneStream(upstream, streamScene{name: "text", text: true})
 		}},
-		{name: "missing-tail", streamFor: missingTailStream},
+		{name: "missing-tail", wantTerminal: false, streamFor: missingTailStream},
 	}
 	for _, pair := range crossLinePairs() {
 		for _, scenario := range scenarios {
 			t.Run(string(pair.upstream)+"->"+string(pair.client)+"/"+scenario.name, func(t *testing.T) {
 				out := runCrossScene(t, pair.upstream, pair.client, scenario.streamFor(pair.upstream), 7, false)
-				assertClientTerminator(t, pair.client, out)
+				if scenario.wantTerminal {
+					assertClientTerminator(t, pair.client, out)
+				} else {
+					assertNoSuccessTail(t, pair.client, out)
+				}
 				if got := clientDialectText(t, pair.client, out); got != streamSceneText {
 					t.Fatalf("正文 = %q\n原文：%q", got, out)
 				}

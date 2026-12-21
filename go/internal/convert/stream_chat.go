@@ -83,6 +83,8 @@ type chatStreamDecoder struct {
 	stopReason *StopReason
 	// hasFinishReason 记录是否收到过非空 finish_reason：显式终态即使没有正文也算有效流。
 	hasFinishReason bool
+	// sawDone 记录是否收到 Chat 线终止哨兵 [DONE]；它也是协议结束证据。
+	sawDone bool
 }
 
 type chatOpenBlock struct {
@@ -143,6 +145,12 @@ func (d *chatStreamDecoder) Flush() []Chunk {
 		d.failStream(&out, LossUnknownFieldTool, "tool_call.arguments")
 		return out
 	}
+	if !d.hasFinishReason && !d.sawDone {
+		// 无 finish_reason 也无 [DONE]：传输 EOF 不等同协议完成，保留已交付内容但按失败收尾。
+		d.finished = true
+		out = append(out, Chunk{Kind: ChunkEnd, Failed: true})
+		return out
+	}
 	reason := StopUnknown
 	if d.stopReason != nil {
 		reason = *d.stopReason
@@ -165,6 +173,7 @@ func (d *chatStreamDecoder) consumeFrame(frame SSEFrame, out *[]Chunk) {
 		return
 	}
 	if IsDoneFrame(frame) {
+		d.sawDone = true
 		return
 	}
 	payload := parseFrameJSON(frame)

@@ -198,6 +198,72 @@ func parseFrameJSON(frame SSEFrame) *Value {
 	return parsed
 }
 
+// effectiveFrameEvent 归一单帧事件名：仅无事件名或通用 message 包装时回退到载荷顶层 type；
+// 与 gate/classify 的 effectiveEventType 同一口径，未知事件名保持原样，避免把未知事件当合法载荷放行。
+func effectiveFrameEvent(frame SSEFrame, payload *Value) string {
+	event := ""
+	if frame.HasEvent {
+		event = strings.TrimSpace(frame.Event)
+	}
+	if event != "" && event != "message" {
+		return event
+	}
+	if payloadType, ok := stringField(payload, "type"); ok {
+		return payloadType
+	}
+	return event
+}
+
+// payloadHasErrorObject 按门控错误规则的同口径判断载荷顶层 error 字段是否非空。
+func payloadHasErrorObject(payload *Value) bool {
+	if payload == nil {
+		return false
+	}
+	errorValue, ok := payload.Get("error")
+	return ok && isNonEmptyJSONValue(errorValue)
+}
+
+// responsesPayloadHasError 覆盖 Responses 门控的 error 与 response.error 两条路径。
+func responsesPayloadHasError(payload *Value) bool {
+	if payloadHasErrorObject(payload) {
+		return true
+	}
+	response := payload.ObjectField("response")
+	if response == nil {
+		return false
+	}
+	errorValue, ok := response.Get("error")
+	return ok && isNonEmptyJSONValue(errorValue)
+}
+
+// isNonEmptyJSONValue 对齐门控 IsNonEmptyValue 的非空语义。
+func isNonEmptyJSONValue(value *Value) bool {
+	if value == nil || value.IsNull() {
+		return false
+	}
+	switch value.Kind() {
+	case "string":
+		text, _ := value.String()
+		return text != ""
+	case "bool":
+		boolean, _ := value.Bool()
+		return boolean
+	case "number":
+		return true
+	case "array":
+		for _, item := range value.Items() {
+			if isNonEmptyJSONValue(item) {
+				return true
+			}
+		}
+		return false
+	case "object":
+		return len(value.Members()) > 0
+	default:
+		return false
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 枢纽块：流式中间态
 // ---------------------------------------------------------------------------

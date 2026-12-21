@@ -771,11 +771,9 @@ func TestCrossLineStreamSplitFeedingIsStable(t *testing.T) {
 	}
 }
 
-// TestCrossLineStreamTerminationWhenUpstreamTruncates 钉住上游半途断流时的收尾。
+// TestCrossLineStreamTerminationWhenUpstreamTruncates 钉住上游半途断流（缺协议终止事件）时的收尾。
 //
-// 生产上上游断流很常见（超时、上游主动关闭）。客户端必须拿到自己方言的终止事件，
-// 否则客户端会一直挂着等下一帧。这里去掉上游的终止事件（message_stop / [DONE] /
-// response.completed），只喂到工具调用为止。
+// 传输 EOF 不等同协议完成：客户端必须保留已交付内容，但不得收到目标协议的成功终止帧。
 func TestCrossLineStreamTerminationWhenUpstreamTruncates(t *testing.T) {
 	for _, pair := range crossLinePairs() {
 		name := fmt.Sprintf("%s_to_%s", pair.upstream, pair.client)
@@ -783,7 +781,7 @@ func TestCrossLineStreamTerminationWhenUpstreamTruncates(t *testing.T) {
 			input := truncateUpstreamTerminal(pair.upstream, upstreamSceneStream(pair.upstream, streamScene{name: "truncated", tool: true}))
 			out := runCrossScene(t, pair.upstream, pair.client, input, 0, true)
 			frames := parseOutFrames(t, out)
-			assertTerminalEvent(t, pair.client, frames)
+			assertNoSuccessTail(t, pair.client, out)
 			for _, entry := range spineOfClientStream(t, pair.client, frames) {
 				if entry.kind == "tool" && entry.name != streamSceneToolName {
 					t.Fatalf("断流场景下工具名丢失：%q", entry.name)

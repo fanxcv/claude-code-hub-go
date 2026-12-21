@@ -118,14 +118,14 @@ func TestResponsesCustomToolCallStreamsToolCall(t *testing.T) {
 		if id, _ := call.StringField("id"); id != "call_abc" {
 			t.Fatalf("调用 id = %q", id)
 		}
-		// 参数分片必须能拼回上游的那个 JSON：分片被拆成非法 JSON 就永远拼不回来。
+		// 参数分片必须能拼回上游的那个 JSON：完整值与流式增量统一包装为 {"input":<原文本>}。
 		args := chatToolCallArguments(t, out)
 		parsed, err := ParseJSON([]byte(args))
 		if err != nil || !parsed.IsObject() {
 			t.Fatalf("tool_calls 参数分片拼不回 JSON：%q（原文 %q）", args, out)
 		}
-		if command, _ := parsed.StringField("cmd"); command != "ls" {
-			t.Fatalf("拼回的参数 = %q，期望 cmd=ls", args)
+		if input, _ := parsed.StringField("input"); input != `{"cmd":"ls"}` {
+			t.Fatalf("拼回的参数 = %q，期望 input={\"cmd\":\"ls\"}", args)
 		}
 	})
 
@@ -142,8 +142,8 @@ func TestResponsesCustomToolCallStreamsToolCall(t *testing.T) {
 		if err != nil || !parsed.IsObject() {
 			t.Fatalf("input_json_delta 分片拼不回 JSON：%q（原文 %q）", args, out)
 		}
-		if command, _ := parsed.StringField("cmd"); command != "ls" {
-			t.Fatalf("拼回的参数 = %q，期望 cmd=ls", args)
+		if input, _ := parsed.StringField("input"); input != `{"cmd":"ls"}` {
+			t.Fatalf("拼回的参数 = %q，期望 input={\"cmd\":\"ls\"}", args)
 		}
 	})
 }

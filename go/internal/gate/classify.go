@@ -339,11 +339,11 @@ func IsRequestEchoFrame(family Family, event string, data string) bool {
 		return false
 	}
 	effective := strings.TrimSpace(event)
-	if effective != "" {
+	if effective != "" && effective != "message" {
 		_, hit := events[effective]
 		return hit
 	}
-	// 无 event 行时嗅探 data 头部的 type 字段（上游实践中 type 总在最前）
+	// 无 event 行或通用 message 包装时嗅探 data 头部的 type 字段（上游实践中 type 总在最前）
 	head := data
 	if len(head) > dataHeadBytes {
 		head = head[:dataHeadBytes]
@@ -422,24 +422,13 @@ func classifyStructuredInner(family Family, signal streamSignal, event string, p
 	return classifyParsedFrame(family, signal, event, inner)
 }
 
-// effectiveEventName 归一事件名：SSE 无 event 行时回退到载荷顶层 type 字段。
+// effectiveEventName 归一事件名：无 event 行或通用 message 包装时回退到载荷顶层 type 字段。
 //
 // 内容规则按事件名匹配（如 Anthropic 的 content_block_delta），而部分上游只在 JSON 里写 type。
 // 判定与计量必须用同一份归一结果，否则会出现「判为内容却量不到字节」的错位。
+// 与 effectiveEventType 共用同一口径：仅明确的通用事件名 message 回退，未知事件名保持原样。
 func effectiveEventName(event string, parsed any) string {
-	effective := strings.TrimSpace(event)
-	if effective != "" {
-		return effective
-	}
-	record, ok := parsed.(map[string]any)
-	if !ok {
-		return ""
-	}
-	typeField, ok := record["type"].(string)
-	if !ok {
-		return ""
-	}
-	return typeField
+	return effectiveEventType(event, parsed)
 }
 
 func classifyParsedFrame(family Family, signal streamSignal, event string, parsed any) Verdict {
@@ -560,6 +549,7 @@ func responsesTerminalKindFromEvent(effective string) TerminalKind {
 }
 
 // effectiveEventType 复刻 TS 的「event 为空或 message 时取结构化 type 字段」口径。
+// 这是内容、错误、终态、计量与诊断共用的唯一归一入口。
 func effectiveEventType(event string, parsed any) string {
 	effective := strings.TrimSpace(event)
 	if effective != "" && effective != "message" {
@@ -585,7 +575,7 @@ func effectiveEventType(event string, parsed any) string {
 // 非成功终止（response.incomplete、status=failed 等）与携带非空 error 的帧不在此列。
 func IsCleanResponsesCompletion(event string, data string) bool {
 	effective := strings.TrimSpace(event)
-	if effective != "" && effective != "response.completed" {
+	if effective != "" && effective != "message" && effective != "response.completed" {
 		return false
 	}
 	record, ok := parseJSONRecord(data)
@@ -606,7 +596,7 @@ func IsCleanResponsesCompletion(event string, data string) bool {
 // 它不是成功完成，但也不是供应商故障。
 func IsResponsesIncompleteCompletion(event string, data string) bool {
 	effective := strings.TrimSpace(event)
-	if effective != "" && effective != "response.incomplete" {
+	if effective != "" && effective != "message" && effective != "response.incomplete" {
 		return false
 	}
 	record, ok := parseJSONRecord(data)

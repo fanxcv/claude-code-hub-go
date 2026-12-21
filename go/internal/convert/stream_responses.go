@@ -39,6 +39,10 @@ type responsesDecodedBlock struct {
 	// 只准攒到 responsesPendingMaxBytes，越界即按兜底口径放行（见 releaseSuspended）。
 	pending string
 	closed  bool
+	// customTool 表示该工具块来自 custom_tool_call：自由文本 input 统一按 {"input":...} 包装。
+	customTool   bool
+	customOpened bool
+	customClosed bool
 }
 
 // responsesPendingMaxBytes 是「首片歧义」悬置的硬上限。
@@ -135,6 +139,9 @@ func (d *responsesStreamDecoder) closeBlock(out *[]Chunk, decoded *responsesDeco
 		d.emitDeltaChunk(out, decoded, decoded.pending)
 		decoded.pending = ""
 	}
+	if decoded.kind == responsesKindToolCall && decoded.customTool {
+		d.closeCustomToolInput(out, decoded)
+	}
 	decoded.closed = true
 	for i, open := range d.openBlocks {
 		if open == decoded {
@@ -208,32 +215,6 @@ func (d *responsesStreamDecoder) flushSeed(out *[]Chunk, decoded *responsesDecod
 	d.emitDeltaChunk(out, decoded, seed)
 }
 
-// emitDeltaChunk 是本线交付载荷的**唯一出口**（正文 / 工具参数 / 推理三条都经此）。
-//
-// 消息级回放对账就落在这个出口，而不是各条入口：入口不止一条，而「整段回放」可以从任何
-// 一条进来——正文增量、声明式对账（reconcile）之外，还有 handleDone 的「跳过 added/delta
-// 直接给 done」兜底、以及 closeBlock / flushSeed / releaseSuspended 的 seed 与 pending 兜底。
-// 这些兜底建出的块 `emitted` 必然为空（块级记账在新块上无从比对），出口不兜就整段二次下发。
-// 判据本身见 messageReplay（stream.go）：与消息级已发全文逐字相等且该全文由多帧拼成。
-func (d *responsesStreamDecoder) emitDeltaChunk(out *[]Chunk, decoded *responsesDecodedBlock, delta string) {
-	if decoded.kind == responsesKindText && messageReplay(d.messageText.String(), d.messageTextParts, delta) {
-		return
-	}
-	decoded.emitted.WriteString(delta)
-	chunk := Chunk{Kind: ChunkBlockDelta, BlockIndex: intPtr(decoded.blockIndex)}
-	switch decoded.kind {
-	case responsesKindText:
-		chunk.TextDelta = stringPtr(delta)
-		d.messageText.WriteString(delta)
-		d.messageTextParts++
-	case responsesKindToolCall:
-		chunk.ArgsDelta = stringPtr(delta)
-	default:
-		chunk.ReasoningDelta = stringPtr(delta)
-	}
-	*out = append(*out, chunk)
-}
-
 func (d *responsesStreamDecoder) captureUsage(raw *Value) {
 	if raw == nil || !raw.IsObject() {
 		return
@@ -301,16 +282,16 @@ func (d *responsesStreamDecoder) handleOutputItemAdded(out *[]Chunk, payload *Va
 	case "function_call":
 		// 上游可能在 added 帧就带全量参数（如本地伪造流），一并转成分片
 		args, _ := stringField(item, "arguments")
-		decoded := d.openToolCallBlock(out, item, itemID, outputIndex)
+		decoded := d.openToolCallBlock(out, item, itemID, outputIndex, false)
 		if len(args) > 0 {
 			d.emitDeltaChunk(out, decoded, args)
 		}
 	case "custom_tool_call":
-		// 与 function_call 同构，参数藏在 `input` 里（见 customToolCallArgs）
+		// 与 function_call 同构，参数藏在 `input` 里；按自由文本统一包装编码（见 customToolCallArgs）
 		input, _ := stringField(item, "input")
-		decoded := d.openToolCallBlock(out, item, itemID, outputIndex)
+		decoded := d.openToolCallBlock(out, item, itemID, outputIndex, true)
 		if len(input) > 0 {
-			d.emitDeltaChunk(out, decoded, customToolCallArgs(input))
+			d.emitDeltaChunk(out, decoded, input)
 		}
 	case "message":
 		// 文本由 content_part.added / output_text.delta 承载；此处不取 item.content，否则重复
@@ -330,7 +311,7 @@ func (d *responsesStreamDecoder) handleOutputItemAdded(out *[]Chunk, payload *Va
 // openToolCallBlock 建（或复用）一个工具调用块。function_call 与 custom_tool_call 同形，
 // 只有参数来源不同，故块骨架在此一处。
 func (d *responsesStreamDecoder) openToolCallBlock(
-	out *[]Chunk, item *Value, itemID string, outputIndex int,
+	out *[]Chunk, item *Value, itemID string, outputIndex int, custom bool,
 ) *responsesDecodedBlock {
 	callID, _ := stringField(item, "call_id")
 	if callID == "" {
@@ -338,14 +319,12 @@ func (d *responsesStreamDecoder) openToolCallBlock(
 	}
 	name, _ := stringField(item, "name")
 	// 带 id/name 的块起始帧：名字须还原成客户端原名，否则客户端路由不到自己的工具
-	return d.startBlock(out, "item:"+itemID, responsesKindToolCall,
+	decoded := d.startBlock(out, "item:"+itemID, responsesKindToolCall,
 		&Block{Kind: BlockToolCall, ID: callID, Name: d.ctx.fromWireName(name)}, outputIndex)
-}
-
-// customToolCallArgs 把 custom_tool_call 的 `input` 字符串包成 {"input":...}，与请求侧
-// appendResponsesCustomToolCall 同口径：目标线的工具参数是 JSON，裸文本会被客户端当成畸形参数。
-func customToolCallArgs(input string) string {
-	return NewObject().Set("input", NewString(input)).MarshalCompact()
+	if custom {
+		decoded.customTool = true
+	}
+	return decoded
 }
 
 func (d *responsesStreamDecoder) handleContentPartAdded(out *[]Chunk, payload *Value) {
@@ -410,6 +389,9 @@ func (d *responsesStreamDecoder) handleDelta(out *[]Chunk, eventType string, pay
 			block = &Block{Kind: BlockText}
 		}
 		decoded = d.startBlock(out, key, kind, block, outputIndex)
+		if kind == responsesKindToolCall && eventType == "response.custom_tool_call_input.delta" {
+			decoded.customTool = true
+		}
 	}
 	// 首个增量与 part.text 逐字相同：本地无从判定上游是在重发首片，还是续写恰好同字（两种解释
 	// 产生同一串字节），而交付顺序不可回退，故把这段悬置到声明式全文到达再交付——声明是权威，
@@ -464,6 +446,14 @@ func (d *responsesStreamDecoder) reconcile(out *[]Chunk, decoded *responsesDecod
 	}
 	decoded.pending = ""
 	if tail := declaredTextTail(decoded.emitted.String(), declared); len(tail) > 0 {
+		if decoded.kind == responsesKindToolCall && decoded.customTool {
+			decoded.customOpened = true
+			d.appendArgsDelta(out, decoded, tail)
+			if strings.HasSuffix(decoded.emitted.String(), `"}`) {
+				decoded.customClosed = true
+			}
+			return
+		}
 		d.emitDeltaChunk(out, decoded, tail)
 	}
 }
@@ -513,7 +503,14 @@ func (d *responsesStreamDecoder) handleDone(out *[]Chunk, eventType string, payl
 			key = "part:" + strconv.Itoa(outputIndex) + ":" + strconv.Itoa(intOrDefault(payload, "content_index", 0))
 		}
 		created := d.startBlock(out, key, kind, block, outputIndex)
-		d.emitDeltaChunk(out, created, full)
+		if kind == responsesKindToolCall && eventType == "response.custom_tool_call_input.done" {
+			created.customTool = true
+			created.customOpened = true
+			created.customClosed = strings.HasSuffix(full, `"}`)
+			d.appendArgsDelta(out, created, full)
+		} else {
+			d.emitDeltaChunk(out, created, full)
+		}
 		d.closeBlock(out, created)
 		return
 	}
@@ -565,14 +562,14 @@ func (d *responsesStreamDecoder) recoverItemContent(out *[]Chunk, payload *Value
 	case "function_call":
 		args, _ := stringField(item, "arguments")
 		d.ensureStart(out)
-		decoded := d.openToolCallBlock(out, item, itemID, outputIndex)
+		decoded := d.openToolCallBlock(out, item, itemID, outputIndex, false)
 		if len(args) > 0 {
 			d.reconcile(out, decoded, args)
 		}
 	case "custom_tool_call":
 		input, _ := stringField(item, "input")
 		d.ensureStart(out)
-		decoded := d.openToolCallBlock(out, item, itemID, outputIndex)
+		decoded := d.openToolCallBlock(out, item, itemID, outputIndex, true)
 		if len(input) > 0 {
 			d.reconcile(out, decoded, customToolCallArgs(input))
 		}
@@ -629,9 +626,19 @@ func (d *responsesStreamDecoder) handleFrame(frame SSEFrame) []Chunk {
 		// 畸形 / 心跳 / 无法解析的帧：忽略，不抛错
 		return out
 	}
-	eventType, _ := stringField(payload, "type")
-	if eventType == "" && frame.HasEvent {
-		eventType = frame.Event
+	eventType := effectiveFrameEvent(frame, payload)
+	if eventType == "response.failed" || eventType == "response.error" || eventType == "error" || responsesPayloadHasError(payload) {
+		var response *Value
+		if eventType == "response.failed" {
+			response = payload.ObjectField("response")
+			if response == nil {
+				response = payload
+			}
+		} else if eventType == "response.error" || responsesPayloadHasError(payload) {
+			response = payload.ObjectField("response")
+		}
+		d.terminal(&out, response, true)
+		return out
 	}
 
 	switch eventType {
@@ -680,14 +687,6 @@ func (d *responsesStreamDecoder) handleFrame(frame SSEFrame) []Chunk {
 			response = payload
 		}
 		d.terminal(&out, response, false)
-	case "response.failed":
-		response := payload.ObjectField("response")
-		if response == nil {
-			response = payload
-		}
-		d.terminal(&out, response, true)
-	case "error":
-		d.terminal(&out, nil, true)
 	default:
 		// 未映射事件（各类工具生命周期）：静默忽略
 	}
@@ -709,12 +708,13 @@ func (d *responsesStreamDecoder) Flush() []Chunk {
 	if d.finished {
 		return nil
 	}
-	var out []Chunk
-	d.ensureStart(&out)
-	d.closeAll(&out)
-	d.emitDelta(&out)
-	out = append(out, Chunk{Kind: ChunkEnd})
 	d.finished = true
+	var out []Chunk
+	if d.started {
+		d.closeAll(&out)
+	}
+	// 缺尾 EOF：保留已交付内容并关闭块，但按失败收尾，不补正常终止事件。
+	out = append(out, Chunk{Kind: ChunkEnd, Failed: true})
 	return out
 }
 

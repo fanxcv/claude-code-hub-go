@@ -122,9 +122,9 @@ func TestChatStreamExplicitFinishWithEmptyContentKeepsNormalEnd(t *testing.T) {
 	}
 }
 
-// TestChatStreamContentWithoutEndFrameKeepsNormalTail 钉住兼容面：
-// 已有正文但上游没发结束帧时，Flush 仍按既有行为补 delta 与正常 ChunkEnd。
-func TestChatStreamContentWithoutEndFrameKeepsNormalTail(t *testing.T) {
+// TestChatStreamContentWithoutEndFrameFails 钉住：已有正文但无 finish_reason 与 [DONE] 时，
+// 传输 EOF 不得补成功尾；已交付正文保留，ChunkEnd 必须标记失败。
+func TestChatStreamContentWithoutEndFrameFails(t *testing.T) {
 	decoder := newChatStreamDecoder(ConvertCtx{
 		ClientFormat: FormatClaude,
 		TargetProto:  ProtocolOpenAIChat,
@@ -135,22 +135,25 @@ func TestChatStreamContentWithoutEndFrameKeepsNormalTail(t *testing.T) {
 	chunks = append(chunks, decoder.Flush()...)
 
 	var text string
-	ended := false
+	failed := false
 	for _, chunk := range chunks {
 		if chunk.TextDelta != nil {
 			text += *chunk.TextDelta
 		}
+		if chunk.Kind == ChunkDelta && chunk.StopReason != nil {
+			t.Fatalf("缺协议结束不得发正常 stop_reason：%+v", chunk)
+		}
 		if chunk.Kind == ChunkEnd {
-			if chunk.Failed {
-				t.Fatal("已有正文不得按失败收尾")
+			if !chunk.Failed {
+				t.Fatal("已有正文但无 finish_reason/[DONE] 不得按成功收尾")
 			}
-			ended = true
+			failed = true
 		}
 	}
 	if text != "PONG" {
 		t.Fatalf("正文 = %q，期望 PONG", text)
 	}
-	if !ended {
-		t.Fatalf("缺正常 ChunkEnd：%+v", chunks)
+	if !failed {
+		t.Fatalf("缺失败收尾 ChunkEnd：%+v", chunks)
 	}
 }

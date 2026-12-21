@@ -3,6 +3,7 @@ package convert
 import (
 	"math"
 	"strconv"
+	"strings"
 )
 
 // anthropic-messages · 流式编解码
@@ -19,6 +20,9 @@ type anthropicStreamDecoder struct {
 	started bool
 	ended   bool
 	failed  bool
+
+	pendingStop  *StopReason
+	pendingUsage *Usage
 
 	hubCounter int
 	// indexMap 是「上游 content_block index → 枢纽 blockIndex」。
@@ -95,12 +99,12 @@ func (d *anthropicStreamDecoder) handleFrame(frame SSEFrame) []Chunk {
 		d.malformedFrames++
 		return nil
 	}
-	event := ""
-	if frame.HasEvent {
-		event = frame.Event
-	}
-	if event == "" {
-		event, _ = stringField(payload, "type")
+	event := effectiveFrameEvent(frame, payload)
+	if event == "error" || event == "response.error" || payloadHasErrorObject(payload) {
+		d.failed = true
+		d.pendingStop = nil
+		d.pendingUsage = nil
+		return []Chunk{{Kind: ChunkEnd, Failed: true}}
 	}
 
 	switch event {
@@ -168,23 +172,30 @@ func (d *anthropicStreamDecoder) handleFrame(frame SSEFrame) []Chunk {
 		delta := payload.ObjectField("delta")
 		rawReason, hasReason := stringField(delta, "stop_reason")
 		reason := StopReasonFromAnthropic(rawReason, hasReason)
+		d.pendingStop = &reason
 		usage := usageFromAnthropic(fieldOrNil(payload, "usage"))
-		chunk := Chunk{Kind: ChunkDelta, StopReason: &reason}
 		if !usage.IsEmpty() {
-			chunk.Usage = usage
+			d.pendingUsage = mergeUsage(d.pendingUsage, usage)
 		}
-		return []Chunk{chunk}
+		// 终态元数据等到 message_stop 一并吐出：缺尾或随后报错时不得留下成功标记。
+		return nil
 
 	case "message_stop":
 		if d.ended {
 			return nil
 		}
 		d.ended = true
-		return []Chunk{{Kind: ChunkEnd}}
-
-	case "error":
-		d.failed = true
-		return []Chunk{{Kind: ChunkEnd, Failed: true}}
+		var out []Chunk
+		if d.pendingStop != nil {
+			chunk := Chunk{Kind: ChunkDelta, StopReason: d.pendingStop}
+			if d.pendingUsage != nil {
+				chunk.Usage = d.pendingUsage
+			}
+			out = append(out, chunk)
+		}
+		d.pendingStop = nil
+		d.pendingUsage = nil
+		return append(out, Chunk{Kind: ChunkEnd})
 
 	default:
 		// ping / 未知事件：忽略但计数
@@ -201,17 +212,32 @@ func (d *anthropicStreamDecoder) Push(chunk []byte) []Chunk {
 }
 
 func (d *anthropicStreamDecoder) Flush() []Chunk {
-	// 上游未发 message_stop 时补发 end，保证 start/end 各一次
+	// 只有真实 message_stop 才算协议完成；缺尾 EOF 保留已交付内容但按失败收尾。
 	if !d.started || d.ended || d.failed {
 		return nil
 	}
-	d.ended = true
-	return []Chunk{{Kind: ChunkEnd}}
+	d.failed = true
+	d.pendingStop = nil
+	d.pendingUsage = nil
+	return []Chunk{{Kind: ChunkEnd, Failed: true}}
 }
 
 // ---------------------------------------------------------------------------
 // 编码：枢纽块 → 客户端 Anthropic SSE
 // ---------------------------------------------------------------------------
+
+const (
+	anthropicDeferredToolMaxBytes      = 64 << 10
+	anthropicDeferredToolTotalMaxBytes = 1 << 20
+	anthropicDeferredToolMaxCount      = 64
+)
+
+type anthropicDeferredTool struct {
+	hub     int
+	block   *Block
+	args    strings.Builder
+	stopped bool
+}
 
 type anthropicStreamEncoder struct {
 	ctx ConvertCtx
@@ -219,6 +245,7 @@ type anthropicStreamEncoder struct {
 	started   bool
 	deltaSent bool
 	ended     bool
+	failed    bool
 
 	stopReason StopReason
 	usage      *Usage
@@ -230,6 +257,10 @@ type anthropicStreamEncoder struct {
 	wireCounter int
 	// openBlock 是当前未关闭的块（枢纽下标 ↔ 本线下标）。
 	openBlock *anthropicOpenBlock
+	// deferred 是按首次出现顺序暂存的非活动工具块（首工具之外）。
+	deferred      map[int]*anthropicDeferredTool
+	deferredOrder []int
+	deferredBytes int
 
 	autoClosedBlocks int
 }
@@ -237,13 +268,14 @@ type anthropicStreamEncoder struct {
 type anthropicOpenBlock struct {
 	hub  int
 	wire int
+	tool bool
 	// placeholderSignature 非空时，关闭本块前补发一条 signature_delta（见
 	// PlaceholderThinkingSignature）：官方流式的签名走增量事件，块起始里不带。
 	placeholderSignature string
 }
 
 func newAnthropicStreamEncoder(ctx ConvertCtx) StreamEncoder {
-	return &anthropicStreamEncoder{ctx: ctx, stopReason: StopEndTurn}
+	return &anthropicStreamEncoder{ctx: ctx, stopReason: StopEndTurn, deferred: map[int]*anthropicDeferredTool{}}
 }
 
 func (e *anthropicStreamEncoder) emit(event string, payload *Value) []byte {
@@ -360,7 +392,128 @@ func (e *anthropicStreamEncoder) skeletonFor(block *Block) *Value {
 	}
 }
 
+func (e *anthropicStreamEncoder) deferToolBlock(chunk Chunk) [][]byte {
+	if chunk.Block == nil || chunk.Block.Kind != BlockToolCall || chunk.BlockIndex == nil {
+		return nil
+	}
+	hub := *chunk.BlockIndex
+	if e.openBlock != nil && e.openBlock.hub == hub {
+		return nil
+	}
+	if _, exists := e.deferred[hub]; exists {
+		return nil
+	}
+	if len(e.deferredOrder) >= anthropicDeferredToolMaxCount || e.deferredBytes >= anthropicDeferredToolTotalMaxBytes {
+		return e.failDeferredTool()
+	}
+	e.deferred[hub] = &anthropicDeferredTool{hub: hub, block: chunk.Block}
+	e.deferredOrder = append(e.deferredOrder, hub)
+	return nil
+}
+
+func (e *anthropicStreamEncoder) bufferDeferredArgs(entry *anthropicDeferredTool, delta string) bool {
+	if delta == "" {
+		return true
+	}
+	if entry.args.Len()+len(delta) > anthropicDeferredToolMaxBytes ||
+		e.deferredBytes+len(delta) > anthropicDeferredToolTotalMaxBytes {
+		return false
+	}
+	entry.args.WriteString(delta)
+	e.deferredBytes += len(delta)
+	return true
+}
+
+func (e *anthropicStreamEncoder) removeDeferred(hub int) *anthropicDeferredTool {
+	entry := e.deferred[hub]
+	if entry == nil {
+		return nil
+	}
+	delete(e.deferred, hub)
+	for index, current := range e.deferredOrder {
+		if current == hub {
+			e.deferredOrder = append(e.deferredOrder[:index], e.deferredOrder[index+1:]...)
+			break
+		}
+	}
+	e.deferredBytes -= entry.args.Len()
+	return entry
+}
+
+// failDeferredTool 在延迟工具暂存越界时进入不可恢复失败：关掉当前块，不再补成功终止帧。
+func (e *anthropicStreamEncoder) failDeferredTool() [][]byte {
+	e.failed = true
+	e.deferred = map[int]*anthropicDeferredTool{}
+	e.deferredOrder = nil
+	e.deferredBytes = 0
+	e.ctx.reportStreamLoss(LossUnknownFieldTool, "tool_call.deferred_buffer_overflow")
+	var out [][]byte
+	out = append(out, e.closeOpenBlock(true)...)
+	e.deltaSent = true
+	e.ended = true
+	return out
+}
+
+func (e *anthropicStreamEncoder) openDeferredTool(entry *anthropicDeferredTool) [][]byte {
+	var out [][]byte
+	out = append(out, e.ensureStart()...)
+	out = append(out, e.closeOpenBlock(true)...)
+	skeleton := e.skeletonFor(entry.block)
+	if skeleton == nil {
+		return out
+	}
+	wire := e.wireCounter
+	e.wireCounter++
+	e.hasToolCall = true
+	e.openBlock = &anthropicOpenBlock{hub: entry.hub, wire: wire, tool: true}
+	out = append(out, e.emit("content_block_start", NewObject().
+		Set("type", NewString("content_block_start")).
+		Set("index", NewNumberInt(int64(wire))).
+		Set("content_block", skeleton)))
+	if entry.args.Len() > 0 {
+		out = append(out, e.emit("content_block_delta", NewObject().
+			Set("type", NewString("content_block_delta")).
+			Set("index", NewNumberInt(int64(wire))).
+			Set("delta", NewObject().
+				Set("type", NewString("input_json_delta")).
+				Set("partial_json", NewString(entry.args.String())))))
+	}
+	return out
+}
+
+func (e *anthropicStreamEncoder) flushStoppedDeferred() [][]byte {
+	var out [][]byte
+	for len(e.deferredOrder) > 0 {
+		hub := e.deferredOrder[0]
+		entry := e.deferred[hub]
+		if entry == nil || !entry.stopped {
+			break
+		}
+		e.removeDeferred(hub)
+		out = append(out, e.openDeferredTool(entry)...)
+		out = append(out, e.closeOpenBlock(false)...)
+	}
+	return out
+}
+
+func (e *anthropicStreamEncoder) flushAllDeferred() [][]byte {
+	var out [][]byte
+	for len(e.deferredOrder) > 0 {
+		hub := e.deferredOrder[0]
+		entry := e.removeDeferred(hub)
+		if entry == nil {
+			continue
+		}
+		out = append(out, e.openDeferredTool(entry)...)
+		out = append(out, e.closeOpenBlock(false)...)
+	}
+	return out
+}
+
 func (e *anthropicStreamEncoder) Push(chunk Chunk) [][]byte {
+	if e.failed {
+		return nil
+	}
 	var out [][]byte
 	switch chunk.Kind {
 	case ChunkStart:
@@ -371,12 +524,19 @@ func (e *anthropicStreamEncoder) Push(chunk Chunk) [][]byte {
 		return out
 
 	case ChunkBlockStart:
+		if chunk.Block != nil && chunk.Block.Kind == BlockToolCall {
+			if (e.openBlock != nil && e.openBlock.tool) || len(e.deferredOrder) > 0 {
+				out = append(out, e.deferToolBlock(chunk)...)
+				return out
+			}
+		}
 		skeleton := e.skeletonFor(chunk.Block)
 		if skeleton == nil {
 			return out
 		}
 		out = append(out, e.ensureStart()...)
 		out = append(out, e.closeOpenBlock(true)...)
+		out = append(out, e.flushStoppedDeferred()...)
 		hub := e.wireCounter
 		if chunk.BlockIndex != nil {
 			hub = *chunk.BlockIndex
@@ -393,7 +553,12 @@ func (e *anthropicStreamEncoder) Push(chunk Chunk) [][]byte {
 			!block.Redacted && block.Signature == "" && e.ctx.shouldPlaceholderThinkingSignature() {
 			placeholderSignature = PlaceholderThinkingSignature()
 		}
-		e.openBlock = &anthropicOpenBlock{hub: hub, wire: wire, placeholderSignature: placeholderSignature}
+		e.openBlock = &anthropicOpenBlock{
+			hub:                  hub,
+			wire:                 wire,
+			tool:                 chunk.Block != nil && chunk.Block.Kind == BlockToolCall,
+			placeholderSignature: placeholderSignature,
+		}
 		payload := NewObject().
 			Set("type", NewString("content_block_start")).
 			Set("index", NewNumberInt(int64(wire))).
@@ -402,7 +567,25 @@ func (e *anthropicStreamEncoder) Push(chunk Chunk) [][]byte {
 		return out
 
 	case ChunkBlockDelta:
-		if chunk.BlockIndex == nil || e.openBlock == nil || e.openBlock.hub != *chunk.BlockIndex {
+		if chunk.BlockIndex == nil {
+			return out
+		}
+		hub := *chunk.BlockIndex
+		if entry := e.deferred[hub]; entry != nil {
+			if chunk.ArgsDelta == nil {
+				return out
+			}
+			if !e.bufferDeferredArgs(entry, *chunk.ArgsDelta) {
+				out = append(out, e.failDeferredTool()...)
+				return out
+			}
+			if e.openBlock == nil && len(e.deferredOrder) > 0 && e.deferredOrder[0] == hub && !entry.stopped {
+				e.removeDeferred(hub)
+				out = append(out, e.openDeferredTool(entry)...)
+			}
+			return out
+		}
+		if e.openBlock == nil || e.openBlock.hub != hub {
 			// 未先收到该块的 block_start：无 id/name 可用，不得凭空补块起始事件
 			return out
 		}
@@ -430,10 +613,22 @@ func (e *anthropicStreamEncoder) Push(chunk Chunk) [][]byte {
 		return out
 
 	case ChunkBlockStop:
-		if chunk.BlockIndex == nil || e.openBlock == nil || e.openBlock.hub != *chunk.BlockIndex {
+		if chunk.BlockIndex == nil {
+			return out
+		}
+		hub := *chunk.BlockIndex
+		if entry := e.deferred[hub]; entry != nil {
+			entry.stopped = true
+			if e.openBlock == nil {
+				out = append(out, e.flushStoppedDeferred()...)
+			}
+			return out
+		}
+		if e.openBlock == nil || e.openBlock.hub != hub {
 			return out
 		}
 		out = append(out, e.closeOpenBlock(false)...)
+		out = append(out, e.flushStoppedDeferred()...)
 		return out
 
 	case ChunkDelta:
@@ -459,6 +654,7 @@ func (e *anthropicStreamEncoder) Push(chunk Chunk) [][]byte {
 				return out
 			}
 		}
+		out = append(out, e.flushAllDeferred()...)
 		out = append(out, e.closeOpenBlock(true)...)
 		out = append(out, e.ensureDelta()...)
 		return out
@@ -466,6 +662,7 @@ func (e *anthropicStreamEncoder) Push(chunk Chunk) [][]byte {
 	case ChunkEnd:
 		out = append(out, e.ensureStart()...)
 		out = append(out, e.closeOpenBlock(true)...)
+		out = append(out, e.flushAllDeferred()...)
 		if chunk.Failed {
 			// 上游已失败：不发 message_delta 的 stop_reason，也不发 message_stop。
 			// deltaSent 同时置位，免得 Flush 补上这两个正常终止帧。
@@ -485,11 +682,12 @@ func (e *anthropicStreamEncoder) Push(chunk Chunk) [][]byte {
 
 func (e *anthropicStreamEncoder) Flush() [][]byte {
 	// 从未收到 start：不产出半个流
-	if !e.started {
+	if !e.started || e.failed {
 		return nil
 	}
 	var out [][]byte
 	out = append(out, e.closeOpenBlock(true)...)
+	out = append(out, e.flushAllDeferred()...)
 	out = append(out, e.ensureDelta()...)
 	if !e.ended {
 		e.ended = true
