@@ -73,7 +73,7 @@ type StreamOptions struct {
 	FamilyResolved bool
 	// AmbiguousRetrySafe 为真表示当前请求正文可安全重放（无托管/外部副作用工具、
 	// 非压缩触发、普通 Responses 路径）。用于提交前未分类 gate_error 与显式
-	// overloaded_error 各自至多一次的同家补试。
+	// overloaded_error 共享的同一次同家补试（合计至多一次额外发送）。
 	AmbiguousRetrySafe bool
 	// ForceGate 为真时即使上游未声明 SSE 也走门控（对应 Node 的 codex-responses 强制流式路径）。
 	ForceGate bool

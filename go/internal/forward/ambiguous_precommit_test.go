@@ -333,24 +333,24 @@ func TestForwardLoopOverloadRecoveryOnlyOnFirstRequestSend(t *testing.T) {
 		Limits: Limits{RetryDelay: time.Millisecond},
 		Select: func(context.Context, []int64) (*Candidate, error) {
 			selectCalls++
-			next := ambiguousTestCandidate("http://127.0.0.1:2", 10)
-			next.Provider.ID = 2
+			next := ambiguousTestCandidate("http://127.0.0.1:2", 1)
+			next.Provider.ID = int64(selectCalls + 1)
 			return next, nil
 		},
 	}
 	execute := func(_ context.Context, provider Provider, _ *Plan, outcome *AttemptOutcome) (*attemptResponse, *Failure) {
 		calls++
-		failure := &Failure{
-			Category:   CategoryProviderError,
-			StatusCode: http.StatusBadGateway,
-			ProviderID: provider.ID,
-			Attempt:    outcome.Attempt,
-			Message:    "precommit failure",
+		if provider.ID >= 3 {
+			return &attemptResponse{}, nil
 		}
-		if provider.ID == 2 {
-			failure.OverloadPrecommitError = true
+		return nil, &Failure{
+			Category:               CategoryProviderError,
+			StatusCode:             http.StatusBadGateway,
+			ProviderID:             provider.ID,
+			Attempt:                outcome.Attempt,
+			OverloadPrecommitError: provider.ID == 2,
+			Message:                "precommit failure",
 		}
-		return nil, failure
 	}
 	_, err := forwardLoop(context.Background(), newAmbiguousTestPctx(t),
 		ambiguousTestCandidate("http://127.0.0.1:1", 1), deps, true, execute,
@@ -362,8 +362,8 @@ func TestForwardLoopOverloadRecoveryOnlyOnFirstRequestSend(t *testing.T) {
 	if !errors.As(err, &failure) || failure.RetryDecision != RetryDecisionRequestBudgetExhausted {
 		t.Fatalf("非首次请求发送不得再启补试，实际 %+v", failure)
 	}
-	if calls != 2 || selectCalls < 1 {
-		t.Fatalf("跨供应商后只允许两次发送：execute=%d select=%d，期望 2 次发送且已尝试换家", calls, selectCalls)
+	if calls != 2 || selectCalls != 1 {
+		t.Fatalf("请求预算耗尽后不得落向第三个供应商：execute=%d select=%d，期望 2/1", calls, selectCalls)
 	}
 }
 

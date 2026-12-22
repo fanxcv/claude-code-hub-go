@@ -121,7 +121,17 @@ func TestCheckpointOriginLockedGateErrorReportsRestrictedDetails(t *testing.T) {
 			wantRecovery: "retry_later",
 		},
 		{
-			name:         "model_not_found_is_the_only_other_whitelisted_code",
+			name:         "explicit_overload_is_allowlisted_temporary",
+			failure:      checkpointGuidanceFailureSSE("overloaded_error"),
+			passThrough:  true,
+			retryBudget:  2,
+			wantHitsA:    3,
+			wantAttempts: 2,
+			wantCode:     "overloaded_error",
+			wantRecovery: "retry_later",
+		},
+		{
+			name:         "model_not_found_is_allowlisted_permanent_code",
 			failure:      checkpointGuidanceFailureSSE("model_not_found"),
 			passThrough:  true,
 			retryBudget:  2,

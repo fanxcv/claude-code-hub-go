@@ -588,10 +588,12 @@ const (
 	checkpointRecoveryRetryLater    = "retry_later"
 	checkpointRecoveryRestoreIssuer = "restore_origin_or_rebuild_context"
 
-	// 只有这两个上游 code 允许出现在受限诊断里：server_error 是上游自述的临时故障，
-	// model_not_found 可证「签发方已不认识该模型」。其余取值一律省略。
-	checkpointCodeServerError   = "server_error"
-	checkpointCodeModelNotFound = "model_not_found"
+	// 只有这三个上游 code 允许出现在受限诊断里：server_error 是上游自述的临时故障，
+	// overloaded_error 来自结构化的显式过载判定，model_not_found 可证「签发方已不认识该模型」。
+	// 其余取值一律省略。
+	checkpointCodeServerError     = "server_error"
+	checkpointCodeOverloadedError = "overloaded_error"
+	checkpointCodeModelNotFound   = "model_not_found"
 )
 
 // checkpointGateErrorDetails 给「签发方锁定的续写在提交前收到 gate_error」补受限定位信息。
@@ -622,7 +624,7 @@ func checkpointGateErrorDetails(
 		"attempts": checkpointRealAttempts(result),
 		"recovery": checkpointRecoveryRestoreIssuer,
 	}
-	if code == checkpointCodeServerError {
+	if code == checkpointCodeServerError || code == checkpointCodeOverloadedError {
 		facts["recovery"] = checkpointRecoveryRetryLater
 	}
 	if code != "" {
@@ -631,14 +633,17 @@ func checkpointGateErrorDetails(
 	return map[string]any{"checkpoint": facts}
 }
 
-// checkpointProvenUpstreamCode 取可证的上游错误码：只认两个白名单取值，其余省略。
+// checkpointProvenUpstreamCode 取可证的上游错误码：只认三个白名单取值，其余省略。
 //
-// server_error 直接用 forward 已算好的结构化判定（response.failed + 白名单 code），不重复解码；
+// server_error / overloaded_error 直接用 forward 已算好的结构化判定，不重复解码；
 // model_not_found 只能按固定路径从上游错误帧里解出来（帧体已在 forward 里截断留存），解不出
 // 就省略——不从自由文案里猜。
 func checkpointProvenUpstreamCode(failure *forward.Failure) string {
 	if failure == nil {
 		return ""
+	}
+	if failure.OverloadPrecommitError {
+		return checkpointCodeOverloadedError
 	}
 	if failure.TransientUpstreamError {
 		return checkpointCodeServerError

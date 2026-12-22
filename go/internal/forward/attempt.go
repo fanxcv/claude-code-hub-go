@@ -504,7 +504,7 @@ func forwardLoop(
 	seen := make(map[int64]struct{}, 4)
 	precommitRecoveries := 0
 	sends := 0
-	stopAfterPrecommitRecovery := false
+	stopAfterRequestBudget := false
 	for attempted := 0; attempted < limits.MaxProviderSwitches; {
 		if _, repeat := seen[current.Provider.ID]; repeat {
 			deps.logger().Warn("forward: 选路返回了已排除的候选，按候选耗尽处理", map[string]any{
@@ -825,15 +825,15 @@ func forwardLoop(
 				}
 			}
 			// 内层循环只可能因重试耗尽而走到这里：其余分类都在循环内直接返回。
-			if precommitRecovered {
-				stopAfterPrecommitRecovery = true
+			if precommitRecovered || failure.RetryDecision == RetryDecisionRequestBudgetExhausted {
+				stopAfterRequestBudget = true
 				break
 			}
 			failedProviders = append(failedProviders, current.Provider.ID)
 			break
 		}
 
-		if stopAfterPrecommitRecovery {
+		if stopAfterRequestBudget {
 			break
 		}
 		if deps.Select == nil {

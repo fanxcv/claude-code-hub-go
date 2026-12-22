@@ -13,12 +13,15 @@ import (
 const (
 	checkpointReasonIssuerTemporarilyUnavailable = "issuer_temporarily_unavailable"
 
-	checkpointTemporaryUnavailableMessage = "请求携带的 compaction checkpoint 的原签发上游暂时不可用；请稍后重试，或移除该 checkpoint 后新开会话重试"
+	checkpointTemporaryUnavailableMessage = "请求携带的 compaction checkpoint 的原签发上游暂时不可用；请稍后重试"
 	checkpointRetryAfterSeconds           = "5"
 
 	checkpointRetrySkippedRejected       = "checkpoint_constraint_rejected"
 	checkpointRetrySkippedReplayUnsafe   = forward.RetryDecisionUnsafeReplay
 	checkpointRetrySkippedNonRecoverable = forward.RetryDecisionNonRetryable
+
+	checkpointFilterReasonUnknown     = "unknown_filter_reason"
+	checkpointFilterReasonConflicting = "conflicting_filter_reasons"
 )
 
 type checkpointRejectionStage string
@@ -101,7 +104,7 @@ func checkpointRejectionDetails(reason, recovery string) map[string]any {
 }
 
 // checkpointOriginTemporaryFilter 只从正面、白名单化的实际选路/过滤事实认定原签发方暂时不可用，
-// 并返回命中的确切固定理由。仅当原签发方全部匹配记录都属于健康/熔断/限流/冷却档才成立；
+// 并返回命中的确切固定理由。仅当原签发方全部匹配记录都属于健康/熔断/冷却档才成立；
 // 任何同 id 的永久/未知记录与临时记录并存时 fail closed，候选缺席或文案匹配一律不算。
 func checkpointOriginTemporaryFilter(
 	state *RequestState,
@@ -109,11 +112,14 @@ func checkpointOriginTemporaryFilter(
 	diagnostic *guard.NoProviderDiagnostic,
 ) (bool, string) {
 	if originProviderID <= 0 {
-		return false, ""
+		return false, checkpointFilterReasonUnknown
 	}
 	hasTemp := false
 	hasNonTemp := false
 	tempReason := ""
+	permanentReason := ""
+	hasUnknown := false
+	hasConflict := false
 	consider := func(id int64, reason route.Reason) {
 		if id != originProviderID {
 			return
@@ -126,6 +132,16 @@ func checkpointOriginTemporaryFilter(
 			return
 		}
 		hasNonTemp = true
+		fixed := checkpointPermanentFilterReason(reason)
+		if fixed == "" {
+			hasUnknown = true
+			return
+		}
+		if permanentReason != "" && permanentReason != fixed {
+			hasConflict = true
+			return
+		}
+		permanentReason = fixed
 	}
 	if diagnostic != nil {
 		for _, filtered := range diagnostic.Filtered {
@@ -142,16 +158,50 @@ func checkpointOriginTemporaryFilter(
 			}
 		}
 	}
-	if hasNonTemp || !hasTemp {
-		return false, ""
+	if hasNonTemp {
+		switch {
+		case hasConflict || (hasUnknown && permanentReason != ""):
+			return false, checkpointFilterReasonConflicting
+		case hasUnknown:
+			return false, checkpointFilterReasonUnknown
+		case permanentReason != "":
+			return false, permanentReason
+		default:
+			return false, checkpointFilterReasonUnknown
+		}
+	}
+	if !hasTemp {
+		return false, checkpointFilterReasonUnknown
 	}
 	return true, tempReason
 }
 
+func checkpointPermanentFilterReason(reason route.Reason) string {
+	switch reason {
+	case route.ReasonDisabled,
+		route.ReasonExcluded,
+		route.ReasonRateLimited,
+		route.ReasonScheduleInactive,
+		route.ReasonFormatTypeMismatch,
+		route.ReasonProtocolConversionDisabled,
+		route.ReasonTypeMismatch,
+		route.ReasonModelNotAllowed,
+		route.ReasonClientRestriction,
+		route.ReasonEndpointUnavailable,
+		route.ReasonCheckpointOriginMismatch,
+		route.ReasonUpstreamModelUnavailable,
+		route.ReasonNoAlternativeFailOpen:
+		return string(reason)
+	default:
+		return ""
+	}
+}
+
+// checkpointTemporaryFilterReason 是 503 的唯一允许清单。RateLimited 不在其中：该理由同时
+// 覆盖金额配额与并发上限，仅凭 ID/Reason 无法证明只是暂时繁忙，故保持保守的既有 400。
 func checkpointTemporaryFilterReason(reason route.Reason) bool {
 	switch reason {
 	case route.ReasonCircuitOpen,
-		route.ReasonRateLimited,
 		route.ReasonProviderErrorCooldown,
 		route.ReasonAmbiguousPrecommitCooldown,
 		route.ReasonSlowRateCooldown,

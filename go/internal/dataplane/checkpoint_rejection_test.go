@@ -90,17 +90,6 @@ func TestCheckpointOriginTemporaryFilterReturnsRecoverable503(t *testing.T) {
 			wantFilterReason: string(route.ReasonCircuitOpen),
 		},
 		{
-			name: "guard diagnostic rate limited",
-			diagnostic: &guard.NoProviderDiagnostic{
-				RequestedModel: compactTestModel,
-				Filtered: []guard.NoProviderFiltered{
-					{ID: 7, Reason: string(route.ReasonRateLimited)},
-				},
-			},
-			wantStage:        string(checkpointRejectionStageGuardNoProvider),
-			wantFilterReason: string(route.ReasonRateLimited),
-		},
-		{
 			name: "initial selection context cooldown",
 			chainEntry: func(t *testing.T) []byte {
 				return checkpointSelectionChainEntry(t, []route.Filtered{
@@ -196,17 +185,24 @@ func TestCheckpointOriginPermanentOrUnknownFilterStays400(t *testing.T) {
 		name       string
 		filtered   []route.Filtered
 		chainEntry bool
+		wantReason string
+		wantStage  string
 	}{
-		{name: "disabled origin", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonDisabled}}},
-		{name: "model not allowed", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonModelNotAllowed}}},
-		{name: "endpoint unavailable", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonEndpointUnavailable}}},
-		{name: "origin absent from filtered", filtered: []route.Filtered{{ID: 8, Reason: route.ReasonCheckpointOriginMismatch}}},
-		{name: "temp plus permanent matching origin fails closed", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonCircuitOpen}, {ID: 7, Reason: route.ReasonDisabled}}},
-		{name: "initial selection context disabled", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonDisabled}}, chainEntry: true},
+		{name: "disabled origin", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonDisabled}}, wantReason: string(route.ReasonDisabled), wantStage: string(checkpointRejectionStageGuardNoProvider)},
+		{name: "model not allowed", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonModelNotAllowed}}, wantReason: string(route.ReasonModelNotAllowed), wantStage: string(checkpointRejectionStageGuardNoProvider)},
+		{name: "endpoint unavailable", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonEndpointUnavailable}}, wantReason: string(route.ReasonEndpointUnavailable), wantStage: string(checkpointRejectionStageGuardNoProvider)},
+		{name: "quota/rate_limited stays permanent", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonRateLimited}}, wantReason: string(route.ReasonRateLimited), wantStage: string(checkpointRejectionStageGuardNoProvider)},
+		{name: "origin absent from filtered", filtered: []route.Filtered{{ID: 8, Reason: route.ReasonCheckpointOriginMismatch}}, wantReason: checkpointFilterReasonUnknown, wantStage: string(checkpointRejectionStageGuardNoProvider)},
+		{name: "temp plus permanent matching origin fails closed", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonCircuitOpen}, {ID: 7, Reason: route.ReasonDisabled}}, wantReason: string(route.ReasonDisabled), wantStage: string(checkpointRejectionStageGuardNoProvider)},
+		{name: "conflicting permanent reasons", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonDisabled}, {ID: 7, Reason: route.ReasonModelNotAllowed}}, wantReason: checkpointFilterReasonConflicting, wantStage: string(checkpointRejectionStageGuardNoProvider)},
+		{name: "unknown matching reason", filtered: []route.Filtered{{ID: 7, Reason: route.Reason("unexpected_filter_reason")}}, wantReason: checkpointFilterReasonUnknown, wantStage: string(checkpointRejectionStageGuardNoProvider)},
+		{name: "initial selection context disabled", filtered: []route.Filtered{{ID: 7, Reason: route.ReasonDisabled}}, chainEntry: true, wantReason: string(route.ReasonDisabled), wantStage: string(checkpointRejectionStageInitialSelection)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			handler, upstreamA, upstreamB := newCheckpointRejectionHandler(t, item)
+			logs := &bytes.Buffer{}
+			handler.logger = logx.New(logs)
 			hitsA, hitsB := upstreamA.hitCount(), upstreamB.hitCount()
 			if tc.chainEntry {
 				handler.options.Base.Provider = &checkpointRejectionSelector{
@@ -237,6 +233,16 @@ func TestCheckpointOriginPermanentOrUnknownFilterStays400(t *testing.T) {
 			if facts == nil || facts["reason"] != checkpointReasonIssuerUnavailable ||
 				facts["recovery"] != checkpointRecoveryRestoreIssuer {
 				t.Fatalf("400 机器可读原因不符：%v", facts)
+			}
+			logOutput := logs.String()
+			for _, want := range []string{
+				`"classification":"issuer_unavailable"`,
+				`"rejectionStage":"` + tc.wantStage + `"`,
+				`"originFilterReason":"` + tc.wantReason + `"`,
+			} {
+				if !strings.Contains(logOutput, want) {
+					t.Fatalf("永久/未知拒绝日志缺安全固定字段 %s：%s", want, logOutput)
+				}
 			}
 			if upstreamA.hitCount() != hitsA || upstreamB.hitCount() != hitsB {
 				t.Fatalf("拒绝路径不得出站，实际 A=%d B=%d", upstreamA.hitCount(), upstreamB.hitCount())
@@ -283,9 +289,9 @@ func TestCheckpointOriginTemporaryFilterRequiresAllOriginRecordsTemporary(t *tes
 	state := &RequestState{PC: pc}
 	state.PC.SetSelectionChainEntry(checkpointSelectionChainEntry(t, []route.Filtered{{ID: 7, Reason: route.ReasonCircuitOpen}}))
 	temporary, reason := checkpointOriginTemporaryFilter(state, 7, &guard.NoProviderDiagnostic{
-		Filtered: []guard.NoProviderFiltered{{ID: 7, Reason: string(route.ReasonRateLimited)}},
+		Filtered: []guard.NoProviderFiltered{{ID: 7, Reason: string(route.ReasonProviderErrorCooldown)}},
 	})
-	if !temporary || reason != string(route.ReasonRateLimited) {
+	if !temporary || reason != string(route.ReasonProviderErrorCooldown) {
 		t.Fatalf("应返回白名单内确切理由，实际 temporary=%v reason=%q", temporary, reason)
 	}
 	temporary, reason = checkpointOriginTemporaryFilter(state, 7, nil)
@@ -295,15 +301,14 @@ func TestCheckpointOriginTemporaryFilterRequiresAllOriginRecordsTemporary(t *tes
 	temporary, reason = checkpointOriginTemporaryFilter(state, 7, &guard.NoProviderDiagnostic{
 		Filtered: []guard.NoProviderFiltered{{ID: 7, Reason: string(route.ReasonDisabled)}},
 	})
-	if temporary || reason != "" {
-		t.Fatalf("临时与永久记录并存必须 fail closed，实际 temporary=%v reason=%q", temporary, reason)
+	if temporary || reason != string(route.ReasonDisabled) {
+		t.Fatalf("临时与永久记录并存必须 fail closed 并保留固定永久原因，实际 temporary=%v reason=%q", temporary, reason)
 	}
 }
 
 func TestCheckpointTemporaryFilterReasonAllowlist(t *testing.T) {
 	for _, reason := range []route.Reason{
 		route.ReasonCircuitOpen,
-		route.ReasonRateLimited,
 		route.ReasonProviderErrorCooldown,
 		route.ReasonAmbiguousPrecommitCooldown,
 		route.ReasonSlowRateCooldown,
@@ -315,6 +320,7 @@ func TestCheckpointTemporaryFilterReasonAllowlist(t *testing.T) {
 		}
 	}
 	for _, reason := range []route.Reason{
+		route.ReasonRateLimited,
 		route.ReasonDisabled,
 		route.ReasonExcluded,
 		route.ReasonScheduleInactive,
