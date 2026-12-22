@@ -420,7 +420,7 @@ func forwardLoop(
 	pc *pctx.Context,
 	initial *Candidate,
 	deps Deps,
-	allowAmbiguousRetry bool,
+	allowSafePrecommitRetry bool,
 	execute attemptExecutor,
 	onSuccess onAttemptSuccess,
 ) (*Result, error) {
@@ -502,7 +502,9 @@ func forwardLoop(
 	// 终止性不靠额度兜底：每轮外层迭代要么消耗一次额度、要么把候选记进 seen 与排除集，两者
 	// 都单调，故有界；seen 再兜一层「选路不守排除列表」的异常实现，避免退化成死循环。
 	seen := make(map[int64]struct{}, 4)
-	ambiguousRetries := 0
+	precommitRecoveries := 0
+	sends := 0
+	stopAfterPrecommitRecovery := false
 	for attempted := 0; attempted < limits.MaxProviderSwitches; {
 		if _, repeat := seen[current.Provider.ID]; repeat {
 			deps.logger().Warn("forward: 选路返回了已排除的候选，按候选耗尽处理", map[string]any{
@@ -517,7 +519,7 @@ func forwardLoop(
 
 		skipRetryAndSwitch := current.RawPassthrough && !current.RawCrossProviderFallback
 		maxAttempts := ResolveMaxAttempts(current.Provider, limits)
-		ambiguousRetried := false
+		precommitRecovered := false
 		if skipRetryAndSwitch {
 			maxAttempts = 1
 		}
@@ -654,6 +656,7 @@ func forwardLoop(
 				SkippedRetryAndSwitch: skipRetryAndSwitch,
 			}
 
+			sends++
 			response, failure := execute(ctx, current.Provider, plan, &outcome)
 			if failure == nil {
 				if response.Stream != nil {
@@ -718,6 +721,7 @@ func forwardLoop(
 			})
 
 			if failure.NoReplay {
+				failure.RetryDecision = RetryDecisionNoReplay
 				return exitWithError(failure)
 			}
 
@@ -733,12 +737,14 @@ func forwardLoop(
 			// 锁定路径（TransientRetryOnly）完全不整流：整流器唯一的出路是「同一供应商再发一次」，
 			// 而本路径只因上游结构化的临时错误帧补试（见下面的第二道闸）；让整流器借道会把首次
 			// 非临时错误也变成一次额外发送，超出该路径的发送总量硬上限。
-			if !skipRetryAndSwitch && !deps.TransientRetryOnly && !failure.AmbiguousPrecommitError && !ambiguousRetried {
+			if !skipRetryAndSwitch && !deps.TransientRetryOnly &&
+				!failure.AmbiguousPrecommitError && !failure.OverloadPrecommitError && !precommitRecovered {
 				rectified := deps.applyReactiveRectifier(ctx, current.Provider, failure, &rectifier, attempt)
 				if rectified.Matched && !rectified.Applied {
 					// already_retried / not_applicable：Node 归为不可重试的客户端错误并直接终止
 					// （不重试、不切换、不计入熔断器）。
 					failure.Category = CategoryNonRetryableClientError
+					failure.RetryDecision = RetryDecisionNonRetryable
 					return exitWithError(failure)
 				}
 				if rectified.Applied {
@@ -754,10 +760,16 @@ func forwardLoop(
 
 			// 客户端中断、客户端输入错误与本地过载：不重试、不切换，立即终止。
 			if !failure.Category.RetriesSameProvider() && !failure.Category.SwitchesProvider() {
+				if failure.Category == CategoryClientAbort {
+					failure.RetryDecision = RetryDecisionClientAbort
+				} else {
+					failure.RetryDecision = RetryDecisionNonRetryable
+				}
 				return exitWithError(failure)
 			}
 
 			if skipRetryAndSwitch {
+				failure.RetryDecision = RetryDecisionPassthrough
 				return exitWithError(failure)
 			}
 
@@ -773,12 +785,18 @@ func forwardLoop(
 			// 第二道闸（Deps.TransientRetryOnly）：签发方锁定的请求从竞速改走串行后，只把
 			// 「上游结构化的临时错误帧」还给同家重试；其余分类不因“换了个转发模式”而被多发一次。
 			// 不满足时直接落到下面的「重试耗尽」分支（计熔断、换家或如实失败），不另开一条退出路。
-			retryAmbiguous := failure.AmbiguousPrecommitError && allowAmbiguousRetry &&
-				ambiguousRetries == 0 && attempt == 1 && maxAttempts > 1
-			retrySameProvider := !ambiguousRetried && !failure.AmbiguousPrecommitError &&
+			retryPrecommit := (failure.AmbiguousPrecommitError || failure.OverloadPrecommitError) &&
+				allowSafePrecommitRetry && precommitRecoveries == 0 && sends == 1 && maxAttempts > 1
+			retrySameProvider := !precommitRecovered &&
+				!failure.AmbiguousPrecommitError && !failure.OverloadPrecommitError &&
 				failure.Category.RetriesSameProvider() && attempt < maxAttempts &&
 				(!deps.TransientRetryOnly || failure.TransientUpstreamError)
-			if retryAmbiguous || retrySameProvider {
+			if !retryPrecommit && !retrySameProvider {
+				failure.RetryDecision = retrySkipDecision(
+					failure, deps, allowSafePrecommitRetry, precommitRecovered, precommitRecoveries, attempt, maxAttempts, sends,
+				)
+			}
+			if retryPrecommit || retrySameProvider {
 				if err := deps.sleep(ctx, limits.RetryDelay); err != nil {
 					return exitWithError(&Failure{
 						Category:     CategoryClientAbort,
@@ -791,9 +809,9 @@ func forwardLoop(
 						Err:          err,
 					})
 				}
-				if retryAmbiguous {
-					ambiguousRetries++
-					ambiguousRetried = true
+				if retryPrecommit {
+					precommitRecoveries++
+					precommitRecovered = true
 				}
 				continue
 			}
@@ -807,10 +825,17 @@ func forwardLoop(
 				}
 			}
 			// 内层循环只可能因重试耗尽而走到这里：其余分类都在循环内直接返回。
+			if precommitRecovered {
+				stopAfterPrecommitRecovery = true
+				break
+			}
 			failedProviders = append(failedProviders, current.Provider.ID)
 			break
 		}
 
+		if stopAfterPrecommitRecovery {
+			break
+		}
 		if deps.Select == nil {
 			break
 		}
@@ -846,6 +871,47 @@ func forwardLoop(
 		return exitWithError(fmt.Errorf("%w: provider#%d", ErrProvidersExhausted, initial.Provider.ID))
 	}
 	return exitWithError(fmt.Errorf("%w: %w", ErrProvidersExhausted, lastFailure))
+}
+
+// retrySkipDecision 在失败决策点给出固定的「不再发送」原因，供日志直接读取。
+func retrySkipDecision(
+	failure *Failure,
+	deps Deps,
+	allowSafePrecommitRetry bool,
+	precommitRecovered bool,
+	precommitRecoveries int,
+	attempt int,
+	maxAttempts int,
+	sends int,
+) string {
+	if precommitRecovered {
+		return RetryDecisionRecoveryAlreadyUsed
+	}
+	if failure.AmbiguousPrecommitError || failure.OverloadPrecommitError {
+		if !allowSafePrecommitRetry {
+			return RetryDecisionUnsafeReplay
+		}
+		if precommitRecoveries > 0 || sends > 1 {
+			return RetryDecisionRequestBudgetExhausted
+		}
+		if maxAttempts <= 1 {
+			return RetryDecisionMaxAttemptsOne
+		}
+		return RetryDecisionNotEligible
+	}
+	if failure.Category.RetriesSameProvider() {
+		if maxAttempts <= 1 {
+			return RetryDecisionMaxAttemptsOne
+		}
+		if attempt >= maxAttempts {
+			return RetryDecisionBudgetExhausted
+		}
+		if deps.TransientRetryOnly {
+			return RetryDecisionTransientRetryOnly
+		}
+		return RetryDecisionNotEligible
+	}
+	return RetryDecisionNonRetryable
 }
 
 // statusUpstreamTimeout 是上游超时的合成状态码（524 = A Timeout Occurred）。

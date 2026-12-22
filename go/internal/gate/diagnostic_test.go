@@ -156,6 +156,185 @@ func TestGateTransientServerErrorFrame(t *testing.T) {
 	}
 }
 
+// TestGateOverloadPrecommitErrorFrame 钉住显式过载帧的结构化判定：只认合法错误事件与允许的
+// code/type 路径里的 overloaded_error，不读自由文案，不接受矛盾声明、4xx、鉴权/配额/限流或未知码。
+func TestGateOverloadPrecommitErrorFrame(t *testing.T) {
+	cases := []struct {
+		name      string
+		precommit *PrecommitError
+		want      bool
+	}{
+		{
+			name: "event error + error.type overloaded_error",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`,
+			},
+			want: true,
+		},
+		{
+			name: "event error + error.code overloaded_error",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"code":"overloaded_error"}}`,
+			},
+			want: true,
+		},
+		{
+			name: "response.error event + response.error.code overloaded_error",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.error",
+				FrameData:  `{"type":"response.error","response":{"error":{"code":"overloaded_error"}}}`,
+			},
+			want: true,
+		},
+		{
+			name: "response.failed + response.error.type overloaded_error",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.failed",
+				FrameData:  `{"type":"response.failed","response":{"status":"failed","error":{"type":"overloaded_error"}}}`,
+			},
+			want: true,
+		},
+		{
+			name: "无事件行时回退载荷 type",
+			precommit: &PrecommitError{
+				Reason:    FailGateError,
+				FrameData: `{"type":"error","error":{"type":"overloaded_error"}}`,
+			},
+			want: true,
+		},
+		{
+			name: "显式 5xx 状态仍算过载",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"type":"overloaded_error","status_code":529}}`,
+			},
+			want: true,
+		},
+		{
+			name: "仅自由文案含 overloaded 不算",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"message":"overloaded_error please retry"}}`,
+			},
+		},
+		{
+			name: "鉴权错误不算过载",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"type":"authentication_error"}}`,
+			},
+		},
+		{
+			name: "配额错误不算过载",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"code":"insufficient_quota"}}`,
+			},
+		},
+		{
+			name: "限流错误不算过载",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"type":"rate_limit_error"}}`,
+			},
+		},
+		{
+			name: "显式 4xx 状态与过载矛盾",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"type":"overloaded_error","status_code":429}}`,
+			},
+		},
+		{
+			name: "code 与 type 声明冲突",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"type":"overloaded_error","code":"server_error"}}`,
+			},
+		},
+		{
+			name: "顶层 code 与 overloaded_error 冲突",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","code":"invalid_api_key","error":{"type":"overloaded_error"}}`,
+			},
+		},
+		{
+			name: "多个状态码声明冲突",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"type":"overloaded_error","status_code":503},"status_code":529}`,
+			},
+		},
+		{
+			name: "未知 code 不算过载也不落入歧义",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"code":"upstream_shed_beta"}}`,
+			},
+		},
+		{
+			name: "畸形帧",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"type":"overloaded_error"`,
+			},
+		},
+		{
+			name: "无关事件",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "response.output_text.delta",
+				FrameData:  `{"type":"response.output_text.delta","error":{"type":"overloaded_error"}}`,
+			},
+		},
+		{
+			name: "事件名与载荷类型冲突",
+			precommit: &PrecommitError{
+				Reason:     FailGateError,
+				FrameEvent: "error",
+				FrameData:  `{"type":"response.failed","error":{"type":"overloaded_error"}}`,
+			},
+		},
+		{
+			name: "非错误帧原因",
+			precommit: &PrecommitError{
+				Reason:     FailIdleTimeout,
+				FrameEvent: "error",
+				FrameData:  `{"type":"error","error":{"type":"overloaded_error"}}`,
+			},
+		},
+		{name: "nil"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := IsOverloadPrecommitErrorFrame(testCase.precommit); got != testCase.want {
+				t.Fatalf("IsOverloadPrecommitErrorFrame = %v，期望 %v", got, testCase.want)
+			}
+			if testCase.name == "未知 code 不算过载也不落入歧义" && IsAmbiguousPrecommitErrorFrame(testCase.precommit) {
+				t.Fatal("未知 code 不得被归入歧义错误")
+			}
+		})
+	}
+}
+
 // TestGateDiagnosticSafe 钉住尝试留痕摘要（DiagnosticSummary）的脱敏与可诊断边界：
 // 只允许固定词、白名单常量与 400–599 的整数状态码；未知值省略；畸形帧只记原因；
 // 长度不超 160 字节。任何上游正文（含密钥、prompt）都不得进入摘要，

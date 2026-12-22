@@ -1,11 +1,9 @@
 package dataplane
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -15,7 +13,6 @@ import (
 	"github.com/fanxcv/claude-code-hub-go/go/internal/egress"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/gate"
-	"github.com/fanxcv/claude-code-hub-go/go/internal/guard"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/route"
 )
 
@@ -578,27 +575,6 @@ func checkpointContinuationReplaySafe(path string, tree map[string]any) bool {
 	return !hasCompactionTrigger(tree) && !requestsHostedTool(tree)
 }
 
-func (h *Handler) rejectCheckpointConstraint(
-	writer http.ResponseWriter,
-	ctx context.Context,
-	state *RequestState,
-	constraint checkpointConstraint,
-) {
-	message := constraint.message()
-	path := ""
-	if state != nil && state.PC != nil {
-		path = state.PC.Path()
-	}
-	h.logger.Warn("dataplane.checkpoint_origin_rejected", map[string]any{
-		"path":     path,
-		"conflict": constraint.kind == checkpointConstraintConflict || constraint.kind == checkpointConstraintModelMismatch,
-	})
-	h.settleFailure(ctx, state, http.StatusBadRequest, message)
-	h.writeGuardResponse(writer, state, guard.BuildErrorWithDetails(
-		http.StatusBadRequest, message, "", checkpointRejectionDetails(constraint), "",
-	))
-}
-
 // 受限诊断的稳定标识：reason 说明「为什么只能这样」，recovery 说明「客户端还能做什么」。
 //
 // 客户端此前只看到一句笼统的 gate_error 或一段人话，分不清「上游一时抽风，稍后重试」
@@ -617,24 +593,6 @@ const (
 	checkpointCodeServerError   = "server_error"
 	checkpointCodeModelNotFound = "model_not_found"
 )
-
-// checkpointRejectionDetails 给三种检查点拒绝补机器可读引导。
-//
-// 只多给稳定标识，与那句人话同义（恢复原签发方，或移除 checkpoint 后重开会话）：不写渠道
-// id、URL、凭据与密文，拒绝体的既有文案与 400 状态码逐字不变。
-func checkpointRejectionDetails(constraint checkpointConstraint) map[string]any {
-	reason := checkpointReasonIssuerUnavailable
-	switch constraint.kind {
-	case checkpointConstraintConflict:
-		reason = checkpointReasonIssuerConflict
-	case checkpointConstraintModelMismatch:
-		reason = checkpointReasonModelMismatch
-	}
-	return map[string]any{"checkpoint": map[string]any{
-		"reason":   reason,
-		"recovery": checkpointRecoveryRestoreIssuer,
-	}}
-}
 
 // checkpointGateErrorDetails 给「签发方锁定的续写在提交前收到 gate_error」补受限定位信息。
 //

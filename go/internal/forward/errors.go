@@ -206,6 +206,21 @@ const (
 	ProbeSlowKindRate = "rate"
 )
 
+// RetryDecision 固定取值：转发循环在失败决策点实际采用的「不再发送」原因。
+const (
+	RetryDecisionNoReplay               = "no_replay"
+	RetryDecisionPassthrough            = "passthrough"
+	RetryDecisionClientAbort            = "client_abort"
+	RetryDecisionNonRetryable           = "non_retryable"
+	RetryDecisionUnsafeReplay           = "unsafe_replay"
+	RetryDecisionMaxAttemptsOne         = "max_attempts_one"
+	RetryDecisionTransientRetryOnly     = "transient_retry_only"
+	RetryDecisionBudgetExhausted        = "budget_exhausted"
+	RetryDecisionRecoveryAlreadyUsed    = "recovery_already_used"
+	RetryDecisionRequestBudgetExhausted = "request_budget_exhausted"
+	RetryDecisionNotEligible            = "not_eligible"
+)
+
 type Failure struct {
 	// Category 是分类结果，决定重试与切换。
 	Category Category
@@ -244,6 +259,13 @@ type Failure struct {
 	// event=error，且既有规则分类仍为供应商错误/502。它不等于可重试：还需调用方
 	// 确认正文可安全重放，且只允许一次独立于供应商重试上限的同家补试。
 	AmbiguousPrecommitError bool
+	// OverloadPrecommitError 为真表示门控提交前收到结构化的显式 overloaded_error
+	// 错误帧（判据见 gate.IsOverloadPrecommitErrorFrame）。它同样不等于可重试：
+	// 仅在调用方确认正文可安全重放时允许一次独立于供应商重试上限的同家补试。
+	OverloadPrecommitError bool
+	// RetryDecision 是转发循环在最终失败时记录的固定重试决策（为何没有再次发送）。
+	// 只写固定常量，供诊断日志直接读取，不从尝试次数事后推断。
+	RetryDecision string
 
 	ProviderID   int64
 	ProviderName string

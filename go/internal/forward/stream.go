@@ -72,7 +72,8 @@ type StreamOptions struct {
 	// FamilyResolved 为真表示 Family 是调用方显式给的（含显式要求「不做门控」）。
 	FamilyResolved bool
 	// AmbiguousRetrySafe 为真表示当前请求正文可安全重放（无托管/外部副作用工具、
-	// 非压缩触发、普通 Responses 路径）。仅用于提交前未分类 gate_error 的一次补试。
+	// 非压缩触发、普通 Responses 路径）。用于提交前未分类 gate_error 与显式
+	// overloaded_error 各自至多一次的同家补试。
 	AmbiguousRetrySafe bool
 	// ForceGate 为真时即使上游未声明 SSE 也走门控（对应 Node 的 codex-responses 强制流式路径）。
 	ForceGate bool
@@ -505,6 +506,7 @@ func (d Deps) gateFailure(err error, plan *Plan, outcome *AttemptOutcome) *Failu
 	// 结构化临时错误帧的判定必须在下面清掉 FrameData 之前取：它同期门控那次解析。
 	transientUpstreamError := gate.IsTransientServerErrorFrame(precommit)
 	ambiguousPrecommitError := gate.IsAmbiguousPrecommitErrorFrame(precommit)
+	overloadPrecommitError := gate.IsOverloadPrecommitErrorFrame(precommit)
 	// 决策输入（错误规则匹配、被动整流、客户端错误体）已在上面取走；原始帧的引用在这里
 	// 释放，不让一次失败的完整上游帧随 Failure 驻留。尝试留痕只写白名单摘要。
 	chainMessage := gate.DiagnosticSummary(precommit)
@@ -536,6 +538,9 @@ func (d Deps) gateFailure(err error, plan *Plan, outcome *AttemptOutcome) *Failu
 		failure.StatusCode = statusUpstreamTimeout
 	}
 	failure.AmbiguousPrecommitError = ambiguousPrecommitError &&
+		failure.Category == CategoryProviderError && failure.StatusCode == http.StatusBadGateway &&
+		!failure.RequestScoped && !failure.NoReplay
+	failure.OverloadPrecommitError = overloadPrecommitError &&
 		failure.Category == CategoryProviderError && failure.StatusCode == http.StatusBadGateway &&
 		!failure.RequestScoped && !failure.NoReplay
 	return failure

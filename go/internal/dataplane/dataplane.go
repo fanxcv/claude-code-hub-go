@@ -556,7 +556,13 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		// 若并入下面的 500，客户端会看到 internal_server_error 而非可重试语义。
 		if errors.Is(err, guard.ErrNoProviderAvailable) {
 			if constraint := h.checkpointConstraintFor(state, body); constraint.active() {
-				h.rejectCheckpointConstraint(writer, requestCtx, state, constraint)
+				var diagnostic *guard.NoProviderDiagnostic
+				var noProvider *guard.NoProviderError
+				if errors.As(err, &noProvider) {
+					d := noProvider.Diagnostic()
+					diagnostic = &d
+				}
+				h.rejectCheckpointConstraint(writer, requestCtx, state, constraint, checkpointRejectionStageGuardNoProvider, diagnostic)
 				return
 			}
 			fields := map[string]any{"path": request.URL.Path}
@@ -683,7 +689,14 @@ func (h *Handler) forward(
 	constraint := h.checkpointConstraintFor(state, body)
 	if constraint.kind == checkpointConstraintConflict || constraint.kind == checkpointConstraintModelMismatch ||
 		(constraint.kind == checkpointConstraintOrigin && selection.ProviderID != constraint.origin.providerID) {
-		h.rejectCheckpointConstraint(writer, requestCtx, state, constraint)
+		stage := checkpointRejectionStageInitialSelection
+		switch constraint.kind {
+		case checkpointConstraintConflict:
+			stage = checkpointRejectionStageConstraintConflict
+		case checkpointConstraintModelMismatch:
+			stage = checkpointRejectionStageModelMismatch
+		}
+		h.rejectCheckpointConstraint(writer, requestCtx, state, constraint, stage, nil)
 		return
 	}
 
@@ -709,7 +722,7 @@ func (h *Handler) forward(
 	if constraint.kind == checkpointConstraintOrigin {
 		filtered, compatible := filterCandidateForCheckpoint(candidate, constraint.origin)
 		if !compatible {
-			h.rejectCheckpointConstraint(writer, requestCtx, state, constraint)
+			h.rejectCheckpointConstraint(writer, requestCtx, state, constraint, checkpointRejectionStageCandidateFilter, nil)
 			return
 		}
 		candidate = filtered
@@ -899,6 +912,7 @@ func (h *Handler) forward(
 			return
 		}
 		// 签发方锁定的续写在提交前撞上 gate_error：details 与可见说明在此一并给出。
+		h.logCheckpointGateError(state, constraint, result, failure)
 		h.writeGuardResponse(writer, state,
 			checkpointGateErrorResponse(status, message, genericCopy, constraint, result, failure))
 		return
