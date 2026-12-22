@@ -34,11 +34,10 @@ describe("computeLogsTableHeight", () => {
 });
 
 describe("computeCompactLogsTableMinWidth", () => {
-  test("默认紧凑可见列落在 1440 内容宽度内，恢复次要列后仅局部横向增长", () => {
-    const defaultWidth = computeCompactLogsTableMinWidth(COMPACT_DEFAULT_HIDDEN_COLUMNS);
-    expect(defaultWidth).toBe(1376);
-    expect(defaultWidth).toBeLessThanOrEqual(1377);
-    expect(computeCompactLogsTableMinWidth([])).toBe(1680);
-    expect(computeCompactLogsTableMinWidth([], 96)).toBe(1712);
+  test("保留全部列与英文字段时仍能放入 1280px 桌面内容区", () => {
+    expect(computeCompactLogsTableMinWidth(COMPACT_DEFAULT_HIDDEN_COLUMNS)).toBe(798);
+    expect(computeCompactLogsTableMinWidth([])).toBe(1102);
+    expect(computeCompactLogsTableMinWidth([], 96)).toBe(1134);
+    expect(computeCompactLogsTableMinWidth([], 96)).toBeLessThanOrEqual(1280 - 64 - 17);
   });
 });

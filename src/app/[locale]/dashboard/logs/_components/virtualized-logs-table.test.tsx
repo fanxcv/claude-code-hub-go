@@ -872,7 +872,10 @@ describe("virtualized-logs-table multiplier badge", () => {
       "div[data-layout-compact='true']"
     ) as HTMLDivElement | null;
     expect(compactGrid).not.toBeNull();
-    expect(compactGrid?.style.minWidth).toBe("1680px");
+    expect(compactGrid?.style.minWidth).toBe("1102px");
+    expect(findHeader()?.children).toHaveLength(14);
+    expect(findHeader()?.children[5]?.className).toContain("min-w-[120px]");
+    expect(findHeader()?.children[6]?.className).toContain("min-w-[140px]");
     expect(container.querySelector("div.min-w-\\[1120px\\]")).toBeNull();
     expect(findHeader()?.className).toContain("min-h-8");
     expect(findHeader()?.className).toContain("text-xs");

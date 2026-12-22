@@ -11,13 +11,13 @@ export const COMPACT_DEFAULT_HIDDEN_COLUMNS: LogsTableColumn[] = [
   "performance",
 ];
 
-const COMPACT_FIXED_COLUMN_WIDTHS = { time: 48, model: 430, status: 60 } as const;
+const COMPACT_FIXED_COLUMN_WIDTHS = { time: 48, model: 140, status: 60 } as const;
 const COMPACT_TOGGLEABLE_COLUMN_WIDTHS: Record<LogsTableColumn, number> = {
-  user: 128,
-  key: 96,
+  user: 72,
+  key: 64,
   sessionId: 84,
   ip: 96,
-  provider: 320,
+  provider: 120,
   reasoningEffort: 60,
   protocolConversion: 64,
   tokens: 64,
@@ -26,7 +26,7 @@ const COMPACT_TOGGLEABLE_COLUMN_WIDTHS: Record<LogsTableColumn, number> = {
   performance: 84,
 };
 
-/** 紧凑表格内层最小宽度：按当前可见列累加，宽表只在表格局部横向滚动。 */
+/** 按可见列保留可读底线；桌面剩余宽度由 flex 分配，窄屏才在表内横向滚动。 */
 export function computeCompactLogsTableMinWidth(
   hiddenColumns: readonly LogsTableColumn[] = [],
   protocolConversionWidth = COMPACT_TOGGLEABLE_COLUMN_WIDTHS.protocolConversion
