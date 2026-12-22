@@ -9,8 +9,9 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { Dialog } from "@/components/ui/dialog";
 import { EditKeyForm } from "@/app/[locale]/dashboard/_components/user/forms/edit-key-form";
 
+const routerMocks = vi.hoisted(() => ({ refresh: vi.fn() }));
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ refresh: vi.fn() }),
+  useRouter: () => routerMocks,
 }));
 
 const sonnerMocks = vi.hoisted(() => ({
@@ -60,6 +61,7 @@ function render(node: ReactNode) {
 
   return {
     container,
+    queryClient,
     unmount: () => {
       act(() => root.unmount());
       container.remove();
@@ -84,32 +86,21 @@ describe("EditKeyForm: 清除 expiresAt 后应携带 expiresAt 字段提交（�
   test("点击 Clear Date 后提交应调用 editKey 并携带 expiresAt 字段", async () => {
     const messages = loadMessages();
 
-    const { unmount } = render(
+    const onSuccess = vi.fn();
+    const { queryClient, unmount } = render(
       <NextIntlClientProvider locale="en" messages={messages} timeZone="UTC">
         <Dialog open onOpenChange={() => {}}>
           <EditKeyForm
             keyData={{ id: 1, name: "k", expiresAt: "2026-01-04T23:59:59.999Z" }}
-            user={{
-              id: 10,
-              name: "u",
-              description: "",
-              role: "user",
-              rpm: null,
-              dailyQuota: null,
-              providerGroup: "default",
-              tags: [],
-              dailyResetMode: "fixed",
-              dailyResetTime: "00:00",
-              isEnabled: true,
-              expiresAt: null,
-              createdAt: new Date(),
-              updatedAt: new Date(),
-            }}
+            user={{ id: 10, providerGroup: "default" }}
             isAdmin
+            onSuccess={onSuccess}
           />
         </Dialog>
       </NextIntlClientProvider>
     );
+
+    queryClient.setQueryData(["users"], [{ id: 10 }]);
 
     await act(async () => {
       clickButtonByText("2026-01-04");
@@ -132,6 +123,9 @@ describe("EditKeyForm: 清除 expiresAt 后应携带 expiresAt 字段提交（�
     const [, payload] = call;
 
     expect("expiresAt" in payload).toBe(true);
+    expect(queryClient.getQueryState(["users"])?.isInvalidated).toBe(true);
+    expect(routerMocks.refresh).not.toHaveBeenCalled();
+    expect(onSuccess).toHaveBeenCalledOnce();
 
     unmount();
   });

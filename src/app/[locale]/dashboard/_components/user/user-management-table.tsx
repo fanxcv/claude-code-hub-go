@@ -105,7 +105,7 @@ const EMPTY_KEYS_HEIGHT = 68; // py-6 * 2 + line height
 const MIN_TABLE_WIDTH_CLASS = "min-w-[1070px]";
 const GRID_COLUMNS_CLASS = "grid-cols-[minmax(260px,1fr)_120px_repeat(7,90px)_80px]";
 
-// 用户 key 的新增/编辑/删除会触发 router.refresh()，该路由段子树随之卸载重挂，
+// 用户 key 的新增/删除等操作可能触发 router.refresh()，该路由段子树随之卸载重挂，
 // 组件内的展开态会被 useState 初始化器重置（表现为操作完 key 后用户行自动收起）。
 // 这里在模块层留一份展开态，重挂时按 id 还原；同一次挂载内的写入见下方同步 effect。
 // ponytail: 页面整刷/热更新会清空；若将来需跨标签页保留，改 sessionStorage。

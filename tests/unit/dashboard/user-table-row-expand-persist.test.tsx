@@ -3,7 +3,7 @@
  *
  * 回归钉子：用户管理表格的「行展开态」必须跨子树重挂载存活。
  *
- * 背景：对该用户 key 做新增 / 编辑保存 / 删除后，链路末尾的 router.refresh() 会重建路由段，
+ * 历史背景：对该用户 key 做新增 / 编辑保存 / 删除后，router.refresh() 会重建路由段，
  * 表格组件被卸载后重挂（本用例用 unmount + 重新 render 模拟同一效果）。若展开态只存在 useState
  * 里，重挂即被初始化器重置，表现为「操作完 key 后用户行自动收起，每次都要重新点开」。
  *
@@ -22,13 +22,37 @@ vi.mock("next-intl", () => ({
   useLocale: () => "zh-CN",
 }));
 
+const routerMocks = vi.hoisted(() => ({ refresh: vi.fn(), push: vi.fn(), replace: vi.fn() }));
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ refresh: vi.fn(), push: vi.fn(), replace: vi.fn() }),
+  useRouter: () => routerMocks,
+}));
+
+vi.mock("@/app/[locale]/dashboard/_components/user/key-row-item", () => ({
+  KeyRowItem: ({
+    keyData,
+    onEdit,
+  }: {
+    keyData: { id: number; name: string };
+    onEdit: () => void;
+  }) => (
+    <button type="button" data-testid={`edit-key-${keyData.id}`} onClick={onEdit}>
+      {keyData.name}
+    </button>
+  ),
+}));
+
+vi.mock("@/app/[locale]/dashboard/_components/user/edit-key-dialog", () => ({
+  EditKeyDialog: ({ open, onSuccess }: { open: boolean; onSuccess: () => void }) =>
+    open ? (
+      <button type="button" data-testid="save-key" onClick={onSuccess}>
+        save
+      </button>
+    ) : null,
 }));
 
 vi.mock("@/i18n/routing", () => ({
   Link: ({ children }: { children: ReactNode }) => children,
-  useRouter: () => ({ refresh: vi.fn(), push: vi.fn(), replace: vi.fn() }),
+  useRouter: () => routerMocks,
 }));
 
 // 虚拟列表依赖元素测量与 ResizeObserver，happy-dom 下不渲染任何行；钉住只渲染首行。
@@ -82,7 +106,7 @@ describe("UserManagementTable 行展开态跨重挂载保留", () => {
   let container: HTMLDivElement | null = null;
   let root: ReturnType<typeof createRoot> | null = null;
 
-  function mount() {
+  function mount(displayUsers = users) {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -91,7 +115,7 @@ describe("UserManagementTable 行展开态跨重挂载保留", () => {
       root!.render(
         <QueryClientProvider client={queryClient}>
           <UserManagementTable
-            users={users}
+            users={displayUsers}
             currentUser={currentUser}
             translations={translations}
           />
@@ -131,5 +155,62 @@ describe("UserManagementTable 行展开态跨重挂载保留", () => {
     unmount();
     mount();
     expect(row().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("保存 Key 只关闭编辑框，不刷新路由或丢失展开与滚动位置", async () => {
+    routerMocks.refresh.mockClear();
+    mount([
+      {
+        ...users[0],
+        keys: [
+          {
+            id: 10,
+            name: "key-1",
+            maskedKey: "sk-test-mask",
+            canReveal: false,
+            canCopy: false,
+            expiresAt: "",
+            status: "enabled",
+            todayUsage: 0,
+            todayCallCount: 0,
+            todayTokens: 0,
+            lastUsedAt: null,
+            lastProviderName: null,
+            modelStats: [],
+            createdAt: new Date("2026-01-01T00:00:00Z"),
+            createdAtFormatted: "2026-01-01",
+            canLoginWebUi: true,
+            limit5hUsd: null,
+            limit5hResetMode: "rolling",
+            limitDailyUsd: null,
+            dailyResetMode: "fixed",
+            dailyResetTime: "00:00",
+            limitWeeklyUsd: null,
+            limitMonthlyUsd: null,
+            limitConcurrentSessions: 0,
+          },
+        ],
+      },
+    ]);
+    clickRow();
+    const expandedRow = row();
+    const scroller = container!.querySelector(".overflow-y-auto") as HTMLDivElement;
+    expect(scroller).not.toBeNull();
+    scroller.scrollTop = 80;
+
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[data-testid="edit-key-10"]')!.click();
+    });
+    expect(container!.querySelector('[data-testid="save-key"]')).not.toBeNull();
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[data-testid="save-key"]')!.click();
+    });
+
+    expect(routerMocks.refresh).not.toHaveBeenCalled();
+    expect(container!.querySelector('[data-testid="save-key"]')).toBeNull();
+    expect(row()).toBe(expandedRow);
+    expect(row().getAttribute("aria-expanded")).toBe("true");
+    expect(scroller.scrollTop).toBe(80);
+    expect(container!.querySelector('[data-testid="edit-key-10"]')).not.toBeNull();
   });
 });

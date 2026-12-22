@@ -1,7 +1,6 @@
 "use client";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, RotateCcw } from "lucide-react";
-import { useRouter } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
 import { useCallback, useEffect, useState, useTransition } from "react";
 import { toast } from "sonner";
@@ -70,7 +69,6 @@ export function EditKeyForm({ keyData, user, isAdmin = false, onSuccess }: EditK
   const [isResettingLimits, setIsResettingLimits] = useState(false);
   const [resetLimitsDialogOpen, setResetLimitsDialogOpen] = useState(false);
   const locale = useLocale();
-  const router = useRouter();
   const queryClient = useQueryClient();
   const t = useTranslations("quota.keys.editKeyForm");
   const tKeyEdit = useTranslations("dashboard.userManagement.keyEditSection.fields");
@@ -119,7 +117,6 @@ export function EditKeyForm({ keyData, user, isAdmin = false, onSuccess }: EditK
       // 与 user-key-table-row 的限额快改保持同一处置。无参失效会牵动全站查询，故收窄。
       if (user) clearUsageCache(user.id);
       queryClient.invalidateQueries({ queryKey: ["users"] });
-      router.refresh();
     } catch (error) {
       console.error("[EditKeyForm] reset limits only failed", error);
       toast.error(t("resetLimits.error"));
@@ -189,10 +186,10 @@ export function EditKeyForm({ keyData, user, isAdmin = false, onSuccess }: EditK
             return;
           }
           toast.success(t("success"));
+          queryClient.invalidateQueries({ queryKey: ["users"] });
           queryClient.invalidateQueries({ queryKey: ["userKeyGroups"] });
           queryClient.invalidateQueries({ queryKey: ["userTags"] });
           onSuccess?.();
-          router.refresh();
         } catch (err) {
           console.error("编辑Key失败:", err);
           toast.error(t("retryError"));

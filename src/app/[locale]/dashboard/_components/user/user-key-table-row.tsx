@@ -735,11 +735,7 @@ export function UserKeyTableRow({
                 limitConcurrentSessions: user.limitConcurrentSessions ?? undefined,
               }}
               isAdmin={isAdmin}
-              onSuccess={() => {
-                setEditingKeyId(null);
-                queryClient.invalidateQueries({ queryKey: ["users"] });
-                router.refresh();
-              }}
+              onSuccess={() => setEditingKeyId(null)}
             />
           );
         })()}

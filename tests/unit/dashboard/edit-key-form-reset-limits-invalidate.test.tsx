@@ -128,6 +128,7 @@ describe("EditKeyForm: 重置限额后不得做全局查询失效", () => {
 
     // 用户限额用量走模块级缓存，React Query 失效覆盖不到
     expect(usageCacheMocks.clearUsageCache).toHaveBeenCalledWith(10);
+    expect(routerMocks.refresh).not.toHaveBeenCalled();
 
     unmount();
   });
