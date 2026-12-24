@@ -637,6 +637,49 @@ func (r *SlowRateReader) ClaimAmbiguousPrecommitProbe(ctx context.Context, sessi
 	return claimed == 1
 }
 
+// checkpointOriginProbeKeyPrefix 是「压缩检查点原签发方暂时被排除」恢复探针的租约键前缀。
+//
+// 按**供应商**一张而非按会话：熔断/冷却的暂时性排除是全局状态，限频按家生效，
+// 不随会话数放大探针流量。
+const checkpointOriginProbeKeyPrefix = "cch:ckptprobe:"
+
+// checkpointOriginProbeTTL 是一次探针租约的有效期：同一家 10 秒内至多被探一次。
+const checkpointOriginProbeTTL = 10 * time.Second
+
+// CheckpointOriginProbeKey 是检查点原签发方恢复探针的租约键。
+func CheckpointOriginProbeKey(providerID int64) string {
+	return checkpointOriginProbeKeyPrefix + strconv.FormatInt(providerID, 10)
+}
+
+// ClaimCheckpointOriginProbe 原子领取一次检查点原签发方的恢复探针租约（SET NX PX）。
+//
+// 失败或 Redis 故障时 fail-closed：宁可继续 503，也不无限制地撞一个已知暂时不可用的渠道。
+func (r *SlowRateReader) ClaimCheckpointOriginProbe(ctx context.Context, providerID int64) bool {
+	if r == nil || r.redis == nil || providerID <= 0 {
+		return false
+	}
+	claimed, err := r.redis.SetNX(ctx, CheckpointOriginProbeKey(providerID), "1", checkpointOriginProbeTTL).Result()
+	if err != nil {
+		r.warn("route.checkpoint_origin_probe_failed", "", err)
+		return false
+	}
+	return claimed
+}
+
+// CooldownRemaining 返回本会话对某供应商冷却键的剩余时长；无键、已过期或不可读时返回 0。
+//
+// 只用于把 503 的 Retry-After 对齐到真实窗口：读不到时调用方回退到固定值。
+func (r *SlowRateReader) CooldownRemaining(ctx context.Context, sessionID string, keyID, providerID int64) time.Duration {
+	if r == nil || r.redis == nil || sessionID == "" || keyID == 0 || providerID <= 0 {
+		return 0
+	}
+	ttl, err := r.redis.PTTL(ctx, SlowRateCooldownKey(sessionID, keyID, providerID)).Result()
+	if err != nil || ttl <= 0 {
+		return 0
+	}
+	return ttl
+}
+
 // InCooldown 批量判定候选里哪些「对本会话正在冷却期内」，并给出成因。
 //
 // 语义边界：

@@ -74,3 +74,16 @@ func (s *Selector) ambiguousCooldownProbe(req Request) func(context.Context, int
 		return s.opts.SlowRate.ClaimAmbiguousPrecommitProbe(ctx, req.SessionID, req.KeyID, providerID)
 	}
 }
+
+// checkpointOriginProbe 领取「检查点原签发方被暂时性排除」的恢复探针。
+//
+// 与歧义探针同一模式（无替代时领取一次），差别是键按**供应商**而非会话：熔断是全局状态，
+// 限频应按家生效。nil 表示未装配（无 Redis 时与既有的 fail-closed 一致）。
+func (s *Selector) checkpointOriginProbe() func(context.Context, int64) bool {
+	if s.opts.SlowRate == nil {
+		return nil
+	}
+	return func(ctx context.Context, providerID int64) bool {
+		return s.opts.SlowRate.ClaimCheckpointOriginProbe(ctx, providerID)
+	}
+}

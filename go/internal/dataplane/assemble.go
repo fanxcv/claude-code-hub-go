@@ -247,6 +247,29 @@ func resolveHealth(options StoreOptions) *route.HealthReader {
 	})
 }
 
+// checkpointOriginWait 读检查点原签发方暂时排除的剩余时长：熔断开闸余时或本会话冷却余时。
+//
+// 只用于把 503 的 Retry-After 对齐到真实窗口；理由不在暂时性白名单内或读不到时返回 0，
+// 调用方回退到固定值。未装配的读取器（nil 接收者）同样返回 0。
+func checkpointOriginWait(
+	health *route.HealthReader,
+	slow *route.SlowRateReader,
+) func(ctx context.Context, sessionID string, keyID, providerID int64, reason string) time.Duration {
+	return func(ctx context.Context, sessionID string, keyID, providerID int64, reason string) time.Duration {
+		switch route.Reason(reason) {
+		case route.ReasonCircuitOpen:
+			return health.ProviderOpenRemaining(ctx, providerID)
+		case route.ReasonProviderErrorCooldown,
+			route.ReasonAmbiguousPrecommitCooldown,
+			route.ReasonSlowRateCooldown,
+			route.ReasonUpstreamStreamCutCooldown:
+			return slow.CooldownRemaining(ctx, sessionID, keyID, providerID)
+		default:
+			return 0
+		}
+	}
+}
+
 // newBodyOptions 构造入站正文的共享参数：解压限额与进程级正文准入各一份。
 //
 // 必须由装配函数建一次并交给所有消费者：Admission 与解压限流器都按「在途总量」记账，
@@ -609,6 +632,7 @@ func NewStoreBacked(options StoreOptions) (*Assembly, error) {
 		},
 		// 全局并发统计开关透传（nil = 未接线，见 Options 的字段注释）。
 		ProviderConcurrencyTracking: options.ProviderConcurrencyTracking,
+		CheckpointOriginWait:        checkpointOriginWait(healthReader, options.RouteOptions.SlowRate),
 		providerConcurrency:         providerConcurrency,
 		// 提交后掉速（二级闸）的写入面：与其它低速事实同一个适配器实例。
 		// 缺 Redis 时为 nil ⇒ 不处置（只落标定日志），与接线前逐字一致。

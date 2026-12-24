@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/guard"
@@ -14,7 +16,11 @@ const (
 	checkpointReasonIssuerTemporarilyUnavailable = "issuer_temporarily_unavailable"
 
 	checkpointTemporaryUnavailableMessage = "请求携带的 compaction checkpoint 的原签发上游暂时不可用；请稍后重试"
-	checkpointRetryAfterSeconds           = "5"
+
+	// checkpointRetryAfterFallbackSeconds 是读不到原签发方剩余排除时长时的 Retry-After 兜底；
+	// checkpointRetryAfterMaxSeconds 是上限：更长的时间让客户端再转一次，不做无限等待。
+	checkpointRetryAfterFallbackSeconds = 5
+	checkpointRetryAfterMaxSeconds      = 60
 
 	checkpointRetrySkippedRejected       = "checkpoint_constraint_rejected"
 	checkpointRetrySkippedReplayUnsafe   = forward.RetryDecisionUnsafeReplay
@@ -77,9 +83,39 @@ func (h *Handler) rejectCheckpointConstraint(
 	h.settleFailure(ctx, state, status, message)
 	response := guard.BuildErrorWithDetails(status, message, "", checkpointRejectionDetails(reason, recovery), "")
 	if temporary {
-		response = response.WithHeader("Retry-After", checkpointRetryAfterSeconds)
+		response = response.WithHeader("Retry-After", h.checkpointRetryAfter(ctx, state, constraint.origin.providerID, originFilterReason))
 	}
 	h.writeGuardResponse(writer, state, response)
+}
+
+// checkpointRetryAfter 返回原签发方暂时排除的剩余秒数；读不到时回退到固定值，上限 60 秒。
+//
+// 为何要读真实值：熔断开闸窗口以分钟计，固定的 5 秒会让客户端按错的时间重试（必然再撞 503）。
+func (h *Handler) checkpointRetryAfter(ctx context.Context, state *RequestState, providerID int64, reason string) string {
+	wait := h.checkpointOriginWait(ctx, state, providerID, reason)
+	seconds := checkpointRetryAfterFallbackSeconds
+	if wait > 0 {
+		seconds = int((wait + time.Second - 1) / time.Second)
+	}
+	if seconds < 1 {
+		seconds = 1
+	}
+	if seconds > checkpointRetryAfterMaxSeconds {
+		seconds = checkpointRetryAfterMaxSeconds
+	}
+	return strconv.Itoa(seconds)
+}
+
+// checkpointOriginWait 问接线方原签发方当前的剩余排除时长；未接线或拿不到会话身份时返回 0。
+func (h *Handler) checkpointOriginWait(ctx context.Context, state *RequestState, providerID int64, reason string) time.Duration {
+	if h == nil || h.options.CheckpointOriginWait == nil || state == nil || state.PC == nil {
+		return 0
+	}
+	auth, ok := state.PC.Auth()
+	if !ok || auth.KeyID <= 0 {
+		return 0
+	}
+	return h.options.CheckpointOriginWait(ctx, state.sessionID, auth.KeyID, providerID, reason)
 }
 
 func checkpointRejectionReason(constraint checkpointConstraint, temporary bool) string {
@@ -197,20 +233,11 @@ func checkpointPermanentFilterReason(reason route.Reason) string {
 	}
 }
 
-// checkpointTemporaryFilterReason 是 503 的唯一允许清单。RateLimited 不在其中：该理由同时
-// 覆盖金额配额与并发上限，仅凭 ID/Reason 无法证明只是暂时繁忙，故保持保守的既有 400。
+// checkpointTemporaryFilterReason 是 503 的唯一允许清单，口径与选路侧的恢复探针共用
+// route.TemporaryExclusionReason；RateLimited 不在其中：该理由同时覆盖金额配额与并发上限，
+// 仅凭 ID/Reason 无法证明只是暂时繁忙，故保持保守的既有 400。
 func checkpointTemporaryFilterReason(reason route.Reason) bool {
-	switch reason {
-	case route.ReasonCircuitOpen,
-		route.ReasonProviderErrorCooldown,
-		route.ReasonAmbiguousPrecommitCooldown,
-		route.ReasonSlowRateCooldown,
-		route.ReasonSlowRateQuarantine,
-		route.ReasonUpstreamStreamCutCooldown:
-		return true
-	default:
-		return false
-	}
+	return route.TemporaryExclusionReason(reason)
 }
 
 func (h *Handler) logCheckpointGateError(

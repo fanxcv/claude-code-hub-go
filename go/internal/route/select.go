@@ -158,6 +158,9 @@ type Request struct {
 	SessionIdentity SessionIdentity
 	// ProviderFilter 是调用方追加的硬过滤（例如检查点签发方限制）：返回 false 的候选在基础过滤阶段排除。
 	ProviderFilter func(Provider) bool
+	// CheckpointOrigin 非零表示本请求携带的压缩检查点钉死了原签发方（与 ProviderFilter 同源）：
+	// 只有该 id 在「被暂时性理由剔除且无其他候选」时才有资格领取一次恢复探针。0 表示未锁定。
+	CheckpointOrigin int64
 }
 
 // SessionIdentity 是会话身份的来源，决定前缀兜底层是否参与本次选路。
@@ -325,19 +328,21 @@ func (s *Selector) resolve(ctx context.Context, req Request, withAffinity bool) 
 	}
 
 	filtered := s.applyFilters(ctx, providers, filterInput{
-		requestedModel: req.Model,
-		format:         req.Format,
-		group:          req.Group,
-		excluded:       excluded,
-		endpoints:      req.Endpoint,
-		endpointGate:   s.opts.EndpointGate,
-		gates:          s.opts.Gates,
-		scheduleGate:   req.ScheduleGate,
-		clientGate:     req.ClientGate,
-		cooldown:       cooldown,
-		quarantined:    quarantineExcluded,
-		ambiguousProbe: s.ambiguousCooldownProbe(req),
-		providerFilter: req.ProviderFilter,
+		requestedModel:        req.Model,
+		format:                req.Format,
+		group:                 req.Group,
+		excluded:              excluded,
+		endpoints:             req.Endpoint,
+		endpointGate:          s.opts.EndpointGate,
+		gates:                 s.opts.Gates,
+		scheduleGate:          req.ScheduleGate,
+		clientGate:            req.ClientGate,
+		cooldown:              cooldown,
+		quarantined:           quarantineExcluded,
+		ambiguousProbe:        s.ambiguousCooldownProbe(req),
+		providerFilter:        req.ProviderFilter,
+		checkpointOrigin:      req.CheckpointOrigin,
+		checkpointOriginProbe: s.checkpointOriginProbe(),
 	})
 	dc := filtered.context
 	healthy, modelUnavailable := s.softenModelUnavailable(req, &dc, filtered.healthy)

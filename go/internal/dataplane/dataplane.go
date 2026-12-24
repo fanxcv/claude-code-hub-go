@@ -84,6 +84,9 @@ type SelectionFacts struct {
 	RawPassthrough bool
 	// ProviderFilter 是选路层追加的候选硬过滤（如检查点签发方限制）；nil 表示不判定。
 	ProviderFilter func(route.Provider) bool
+	// CheckpointOrigin 是检查点钉死的原签发方（0 表示未锁定）：选路只在它被暂时性理由
+	// 剔除且无其他候选时允许领取恢复探针。
+	CheckpointOrigin int64
 }
 
 // CandidateSource 把一次已选中的供应商投影成转发候选（含密钥、端点与超时口径）。
@@ -323,6 +326,9 @@ type Options struct {
 	// 渠道自己有没有设 providers.limit_concurrent_sessions（见 provider_concurrency.go
 	// 的 acquire 闸门说明）。
 	ProviderConcurrencyTracking func(ctx context.Context) bool
+	// CheckpointOriginWait 读检查点原签发方当前暂时性排除的剩余时长（熔断开闸余时或
+	// 本会话冷却余时）；nil 或返回 0 时 503 回退到固定的 Retry-After。
+	CheckpointOriginWait func(ctx context.Context, sessionID string, keyID, providerID int64, reason string) time.Duration
 	// providerConcurrency 由本包装配（见 assemble）：nil 表示未接线，转发层整段跳过。
 	providerConcurrency *providerConcurrencyGate
 }
@@ -538,6 +544,16 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if setter, ok := deps.Provider.(guard.ProviderFilterSetter); ok {
 		deps.Provider = setter.WithProviderFilter(h.checkpointProviderFilter(state, body))
 	}
+	if pinner, ok := deps.Provider.(guard.CheckpointOriginPinner); ok {
+		// 约束要等鉴权与正文步骤跑完才能算出，故传函数、由选路时求值。
+		deps.Provider = pinner.WithCheckpointOrigin(func() int64 {
+			constraint := h.checkpointConstraintFor(state, body)
+			if constraint.kind != checkpointConstraintOrigin {
+				return 0
+			}
+			return constraint.origin.providerID
+		})
+	}
 	chain, err := guard.Assemble(deps, spec.Policy)
 	if err != nil {
 		h.logger.Error("dataplane.chain_build_failed", map[string]any{"path": request.URL.Path, "error": err.Error()})
@@ -706,6 +722,7 @@ func (h *Handler) forward(
 	facts.RawPassthrough = spec.RawPassthrough
 	if constraint.kind == checkpointConstraintOrigin {
 		facts.ProviderFilter = constraint.allowsProvider
+		facts.CheckpointOrigin = constraint.origin.providerID
 	}
 	candidate, capture, err := h.options.Candidates.Candidate(requestCtx, selection, facts)
 	if err != nil || candidate == nil {

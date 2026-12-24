@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/gate"
@@ -393,5 +394,45 @@ func TestCheckpointGateRetrySkippedReasonFixed(t *testing.T) {
 	}
 	if got := checkpointGateRetrySkippedReason(checkpointConstraint{replaySafe: true}, &forward.Failure{}); got != checkpointRetrySkippedNonRecoverable {
 		t.Fatalf("无决策记录时不可恢复错误应为固定原因，实际 %q", got)
+	}
+}
+
+// TestCheckpointTemporaryRejectionUsesRealRetryAfter 钉住 503 的 Retry-After 对齐到真实剩余窗口：
+// 写死的 5 秒在分钟级熔断窗口下会让客户端按错的时间重试（必然再撞 503）。
+func TestCheckpointTemporaryRejectionUsesRealRetryAfter(t *testing.T) {
+	cases := []struct {
+		name string
+		wait time.Duration
+		want string
+	}{
+		{name: "real remaining seconds", wait: 42 * time.Second, want: "42"},
+		{name: "capped at one minute", wait: 5 * time.Minute, want: "60"},
+		{name: "fallback when unknown", wait: 0, want: "5"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const item = "sealed-retry-after"
+			handler, _, _ := newCheckpointRejectionHandler(t, item)
+			handler.options.CheckpointOriginWait = func(context.Context, string, int64, int64, string) time.Duration {
+				return tc.wait
+			}
+			handler.options.Base.Provider = &checkpointRejectionSelector{
+				err: guard.NewNoProviderError(route.DecisionContext{
+					RequestedModel:          compactTestModel,
+					TotalProviders:          2,
+					ModelSupportedProviders: 2,
+					FilteredProviders: []route.Filtered{
+						{ID: 7, Reason: route.ReasonCircuitOpen},
+					},
+				}, "responses"),
+			}
+			recorder := checkpointTestPost(t, handler, "/v1/responses", checkpointGuidanceCarryBody(item), checkpointTestClientKey)
+			if recorder.Code != http.StatusServiceUnavailable {
+				t.Fatalf("暂时过滤应返回 503，实际 %d：%s", recorder.Code, recorder.Body.String())
+			}
+			if got := recorder.Header().Get("Retry-After"); got != tc.want {
+				t.Fatalf("Retry-After = %q，期望 %q", got, tc.want)
+			}
+		})
 	}
 }

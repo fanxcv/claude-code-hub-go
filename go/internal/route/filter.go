@@ -65,6 +65,10 @@ type filterInput struct {
 	quarantined map[int64]bool
 	// providerFilter 是调用方追加的硬过滤（nil 即不判定）。
 	providerFilter func(Provider) bool
+	// checkpointOrigin 非零表示本请求被压缩检查点钉在原签发方（见 Request.CheckpointOrigin）。
+	checkpointOrigin int64
+	// checkpointOriginProbe 原子领取一次「原签发方被暂时性排除」的恢复探针；nil 时 fail-closed。
+	checkpointOriginProbe func(context.Context, int64) bool
 }
 
 // filterResult 是候选过滤的结果与留痕。
@@ -268,6 +272,12 @@ func (s *Selector) applyFilters(
 			break
 		}
 	}
+	// 检查点锁定：原签发方是唯一候选（其余家已被硬过滤剔除），被暂时性理由剔除后无替代可换。
+	// 拒绝它只会让整段会话失联（503 issuer_temporarily_unavailable）；按供应商限频
+	// 领取一次恢复探针，命中则把原签发方放回健康池，留痕理由改写为无替代软回退。
+	if len(healthy) == 0 && in.checkpointOrigin > 0 && in.checkpointOriginProbe != nil {
+		healthy = restoreCheckpointOrigin(ctx, enabled, healthFiltered, in)
+	}
 	dc.FilteredProviders = append(dc.FilteredProviders, healthFiltered...)
 	dc.AfterHealthCheck = len(healthy)
 
@@ -317,6 +327,61 @@ func softSignalRejection(reason Reason) bool {
 	return reason == ReasonSlowRateCooldown ||
 		reason == ReasonSlowRateQuarantine ||
 		reason == ReasonUpstreamStreamCutCooldown
+}
+
+// TemporaryExclusionReason 判定该排除理由是否属于「暂时性」（熔断、冷却、低速隔离）。
+//
+// 口径的唯一真源：数据面的检查点拒绝只在这张白名单内认定「原签发方暂时不可用」（503），
+// 选路侧也只在这张白名单内允许检查点锁定的原签发方领取恢复探针。两边共用本函数，不再各写一份。
+func TemporaryExclusionReason(reason Reason) bool {
+	switch reason {
+	case ReasonCircuitOpen,
+		ReasonProviderErrorCooldown,
+		ReasonAmbiguousPrecommitCooldown,
+		ReasonSlowRateCooldown,
+		ReasonSlowRateQuarantine,
+		ReasonUpstreamStreamCutCooldown:
+		return true
+	default:
+		return false
+	}
+}
+
+// restoreCheckpointOrigin 在「只剩原签发方、且它被暂时性理由剔除」时领取一次恢复探针。
+//
+// 只认基础过滤已通过（enabled）又落在健康/冷却/隔离阶段的暂时性记录：永久理由（禁用、换密钥、
+// 模型不允许）不在此列，它们没有恢复的预期。探针未领取或原签发方不在 enabled 中时返回 nil。
+func restoreCheckpointOrigin(
+	ctx context.Context,
+	enabled []Provider,
+	healthFiltered []Filtered,
+	in filterInput,
+) []Provider {
+	recordIndex := -1
+	for index := range healthFiltered {
+		if healthFiltered[index].ID != in.checkpointOrigin ||
+			!TemporaryExclusionReason(healthFiltered[index].Reason) {
+			continue
+		}
+		recordIndex = index
+		break
+	}
+	if recordIndex < 0 {
+		return nil
+	}
+	var origin Provider
+	for _, provider := range enabled {
+		if provider.ID == in.checkpointOrigin {
+			origin = provider
+			break
+		}
+	}
+	if origin.ID == 0 || !in.checkpointOriginProbe(ctx, in.checkpointOrigin) {
+		return nil
+	}
+	healthFiltered[recordIndex].Reason = ReasonNoAlternativeFailOpen
+	healthFiltered[recordIndex].Details = string(ReasonNoAlternativeFailOpen)
+	return []Provider{origin}
 }
 
 // cooldownReason 把冷却成因折算成过滤理由与 i18n 键。

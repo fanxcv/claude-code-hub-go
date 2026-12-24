@@ -400,6 +400,15 @@ type ProviderFilterSetter interface {
 	WithProviderFilter(filter func(route.Provider) bool) ProviderSelector
 }
 
+// CheckpointOriginPinner 是 ProviderSelector 的可选扩展：声明本次请求被压缩检查点钉在的
+// 原签发方（返回 0 即未锁定），供选路在其仅被暂时性理由剔除时领取恢复探针。
+//
+// 取函数而不是值：约束要等鉴权与正文步骤跑完才能算出（见 dataplane 的
+// checkpointConstraintFor），而选器视图在链装配时就要建好。
+type CheckpointOriginPinner interface {
+	WithCheckpointOrigin(origin func() int64) ProviderSelector
+}
+
 // MessageContextWriter 在转发前建立请求日志上下文（创建 message_request 行）。
 //
 // 只创建、不落终态：终态属终态结算包。

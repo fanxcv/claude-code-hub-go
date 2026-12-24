@@ -88,12 +88,13 @@ func (s *candidateSource) Failover(ctx context.Context, facts SelectionFacts) (*
 		return nil, route.Result{}, nil
 	}
 	result, err := s.router.selector.SelectFailover(ctx, route.Request{
-		Model:          facts.Model,
-		Format:         facts.Format,
-		Group:          facts.Group,
-		KeyID:          facts.KeyID,
-		ExcludeIDs:     facts.ExcludeIDs,
-		ProviderFilter: facts.ProviderFilter,
+		Model:            facts.Model,
+		Format:           facts.Format,
+		Group:            facts.Group,
+		KeyID:            facts.KeyID,
+		ExcludeIDs:       facts.ExcludeIDs,
+		ProviderFilter:   facts.ProviderFilter,
+		CheckpointOrigin: facts.CheckpointOrigin,
 		// AffinityBody 刻意不传：该路径不咨询亲和（Node parity，见 route.SelectFailover）。
 		// 传了也是死数据，而「传着却不用」还会给后来者把它改回 Select 留下静默复活的机会。
 	})

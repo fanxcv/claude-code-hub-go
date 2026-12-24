@@ -71,6 +71,9 @@ type ProviderRouter struct {
 	SystemTimezone func(ctx context.Context) string
 	// providerFilter 是本次请求附加的候选硬过滤（由 WithProviderFilter 注入的副本持有）。
 	providerFilter func(route.Provider) bool
+	// checkpointOrigin 取本次请求被压缩检查点钉住的原签发方（返回 0 即未锁定）。
+	// 它与 providerFilter 同源，由 WithCheckpointOrigin 注入的副本持有。
+	checkpointOrigin func() int64
 
 	logger *logx.Logger
 }
@@ -195,9 +198,10 @@ func (r *ProviderRouter) Select(ctx context.Context, req *pctx.Context) (pctx.Pr
 		AffinityFingerprint: r.affinityFingerprint(body, format),
 		// 两个请求级门槛：Node 在 pickRandomProvider 里每请求解析一次 systemTimezone 后做
 		// 活动时段判定（Step 2a-2），并用本次请求的头部/正文做供应商级客户端名单判定（Step 1）。
-		ScheduleGate:   r.scheduleGate(ctx),
-		ClientGate:     r.clientGate(req),
-		ProviderFilter: r.providerFilter,
+		ScheduleGate:     r.scheduleGate(ctx),
+		ClientGate:       r.clientGate(req),
+		ProviderFilter:   r.providerFilter,
+		CheckpointOrigin: r.checkpointOriginID(),
 	}
 	result, err := r.selector.Select(ctx, selectionRequest)
 	if err != nil {
@@ -413,6 +417,24 @@ func (r *ProviderRouter) WithProviderFilter(filter func(route.Provider) bool) Pr
 	view := *r
 	view.providerFilter = filter
 	return &view
+}
+
+// WithCheckpointOrigin 返回钉住原签发方的副本；nil 接收者不构造视图。
+func (r *ProviderRouter) WithCheckpointOrigin(origin func() int64) ProviderSelector {
+	if r == nil {
+		return nil
+	}
+	view := *r
+	view.checkpointOrigin = origin
+	return &view
+}
+
+// checkpointOriginID 取本次请求的原签发方；未注入或未锁定返回 0。
+func (r *ProviderRouter) checkpointOriginID() int64 {
+	if r == nil || r.checkpointOrigin == nil {
+		return 0
+	}
+	return r.checkpointOrigin()
 }
 
 // ProviderGroupTag 取选定供应商的分组标签（providers.group_tag）。

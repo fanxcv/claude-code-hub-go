@@ -291,6 +291,28 @@ func (h *HealthReader) ProviderOpen(ctx context.Context, providerID int64) (bool
 	}
 }
 
+// ProviderOpenRemaining 返回供应商熔断的剩余开闸时长；未开闸、配置禁用或不可读时返回 0。
+//
+// 只用于把 503 的 Retry-After 对齐到真实窗口，不参与选路判定（判定仍走 ProviderOpen）。
+func (h *HealthReader) ProviderOpenRemaining(ctx context.Context, providerID int64) time.Duration {
+	if h == nil || h.redis == nil || providerID <= 0 {
+		return 0
+	}
+	state, config, reason := h.readProviderCircuit(ctx, providerID)
+	if reason != "" || len(state) == 0 || config.Disabled() {
+		return 0
+	}
+	if CircuitState(state["circuitState"]) != StateOpen {
+		return 0
+	}
+	until := parseInt64(state["circuitOpenUntil"])
+	remaining := until - h.now().UnixMilli()
+	if remaining <= 0 {
+		return 0
+	}
+	return time.Duration(remaining) * time.Millisecond
+}
+
 // ProviderState 返回用于落链记录的熔断状态快照（Node 的 getCircuitState 语义）。
 //
 // 三态如实回，**不得把 raw=half-open 折成 closed**：Node 的六处落链（provider-selector.ts:287/
