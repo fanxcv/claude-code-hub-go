@@ -705,6 +705,68 @@ func TestQuotaSignalValidationAndIsolation(t *testing.T) {
 	ticket.release()
 }
 
+// TestQuotaSignalLimitFlagsAndStaleFullRevalidate 验证：上游显式 allowed/limit_reached 优先于百分比；
+// 满额读数超过复核时长未刷新时降级为单探针，新读数到达后恢复。
+func TestQuotaSignalLimitFlagsAndStaleFullRevalidate(t *testing.T) {
+	now := time.Unix(1900000750, 0).UTC()
+	futureReset := now.Add(24 * time.Hour)
+	state := newQuotaState()
+	key := quotaScopeKey{providerID: 961060450, providerType: convert.ProviderCodex}
+
+	clearEvent := fmt.Sprintf(
+		`{"type":"codex.rate_limits","rate_limits":{"allowed":true,"limit_reached":false,"primary":{"used_percent":100,"window_minutes":10080,"reset_at":%d}}}`,
+		futureReset.Unix(),
+	)
+	clearWindows := parseQuotaEventWindows([]byte(clearEvent), now)
+	if len(clearWindows) != 1 || clearWindows[0].exhausted() || !clearWindows[0].explicitlyClear() {
+		t.Fatalf("明确未触限的事件解析不对: %+v", clearWindows)
+	}
+	state.observe(key, clearWindows, now)
+	ticket, reason, _, _ := state.admit(key, now, func() time.Time { return now })
+	if reason != "" || ticket == nil {
+		t.Fatalf("明确未触限时不应拒绝，实际 reason=%q", reason)
+	}
+	ticket.release()
+
+	reachedEvent := fmt.Sprintf(
+		`{"type":"codex.rate_limits","rate_limits":{"allowed":true,"limit_reached":true,"primary":{"used_percent":10,"window_minutes":300,"reset_at":%d}}}`,
+		futureReset.Unix(),
+	)
+	if windows := parseQuotaEventWindows([]byte(reachedEvent), now); len(windows) != 1 || !windows[0].exhausted() {
+		t.Fatalf("limit_reached=true 应判满额: %+v", windows)
+	}
+
+	fullEvent := fmt.Sprintf(
+		`{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":100,"window_minutes":10080,"reset_at":%d}}}`,
+		futureReset.Unix(),
+	)
+	state.observe(key, parseQuotaEventWindows([]byte(fullEvent), now), now)
+	if _, reject, _, _ := state.admit(key, now, func() time.Time { return now }); reject != quotaRejectFull {
+		t.Fatalf("新鲜满额观测应判 full，实际 %q", reject)
+	}
+
+	later := now.Add(quotaFullRevalidateTTL + time.Second)
+	probe, reason, _, _ := state.admit(key, later, func() time.Time { return later })
+	if reason != "" || probe == nil {
+		t.Fatalf("满额读数过期后应放行单探针，实际 reason=%q", reason)
+	}
+	if _, reason, _, _ := state.admit(key, later, func() time.Time { return later }); reason != quotaRejectNearBusy {
+		t.Fatalf("探针在途时应限制并发，实际 %q", reason)
+	}
+	probe.release()
+
+	recoveredEvent := fmt.Sprintf(
+		`{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":1,"window_minutes":10080,"reset_at":%d}}}`,
+		futureReset.Unix(),
+	)
+	state.observe(key, parseQuotaEventWindows([]byte(recoveredEvent), later), later)
+	recovered, reason, _, _ := state.admit(key, later, func() time.Time { return later })
+	if reason != "" || recovered == nil {
+		t.Fatalf("新读数后应恢复放行，实际 reason=%q", reason)
+	}
+	recovered.release()
+}
+
 // TestQuotaSignalHedgeSkipsFullAndFailsWithoutCandidate 验证竞速路径同样在拨号前跳过满额候选、
 // 换路成功，且无候选时交回可重试归因而不计健康度。
 func TestQuotaSignalHedgeSkipsFullAndFailsWithoutCandidate(t *testing.T) {

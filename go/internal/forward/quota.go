@@ -28,6 +28,7 @@ const (
 	quotaFullPercent        = 100.0
 	quotaMaxWindowMinutes   = 525600 // 一年，拒绝明显失真的窗口
 	quotaNoResetTTL         = 5 * time.Minute
+	quotaFullRevalidateTTL  = 5 * time.Minute // 满额读数超过此时长未刷新即降级为单探针
 	quotaResetSlack         = time.Minute
 	quotaMaxScopes          = 1024
 	quotaMaxWindows         = 2
@@ -50,11 +51,34 @@ type quotaScopeKey struct {
 }
 
 type quotaWindow struct {
-	spanMinutes int64
-	usedPercent float64
-	resetsAt    time.Time
-	observedAt  time.Time
-	expiresAt   time.Time
+	spanMinutes  int64
+	usedPercent  float64
+	resetsAt     time.Time
+	observedAt   time.Time
+	expiresAt    time.Time
+	allowed      *bool
+	limitReached *bool
+}
+
+// exhausted 判定窗口是否满额：上游显式给出 allowed/limit_reached 时以显式字段为准，
+// 缺省才回退 used_percent 阈值。
+func (w quotaWindow) exhausted() bool {
+	if w.limitReached != nil {
+		return *w.limitReached
+	}
+	if w.allowed != nil {
+		return !*w.allowed
+	}
+	return w.usedPercent >= quotaFullPercent
+}
+
+// explicitlyClear 表示上游明确未触限（allowed=true 或 limit_reached=false），
+// 此时即便 used_percent 已达 100 也不按满额或临界处理。
+func (w quotaWindow) explicitlyClear() bool {
+	if w.limitReached != nil {
+		return !*w.limitReached
+	}
+	return w.allowed != nil && *w.allowed
 }
 
 type quotaEntry struct {
@@ -149,16 +173,21 @@ func (s *quotaState) admit(
 	var latestReset time.Time
 	fullResetKnown := true
 	for _, window := range entry.windows {
-		if window.usedPercent >= quotaFullPercent {
-			full = true
-			if window.resetsAt.IsZero() {
-				fullResetKnown = false
-			} else if window.resetsAt.After(latestReset) {
-				latestReset = window.resetsAt
+		if window.exhausted() {
+			if window.observedAt.Add(quotaFullRevalidateTTL).After(now) {
+				full = true
+				if window.resetsAt.IsZero() {
+					fullResetKnown = false
+				} else if window.resetsAt.After(latestReset) {
+					latestReset = window.resetsAt
+				}
+				continue
 			}
+			// 满额读数超过复核时长未刷新：降级为临界，仅放行单个在途探针重新观测。
+			near = true
 			continue
 		}
-		if window.usedPercent >= quotaNearPercent {
+		if !window.explicitlyClear() && window.usedPercent >= quotaNearPercent {
 			near = true
 		}
 	}
@@ -407,8 +436,10 @@ func parseQuotaEventWindows(data []byte, now time.Time) []quotaWindow {
 		Type             string `json:"type"`
 		MeteredLimitName string `json:"metered_limit_name"`
 		RateLimits       *struct {
-			Primary   *quotaEventWindow `json:"primary"`
-			Secondary *quotaEventWindow `json:"secondary"`
+			Allowed      *bool             `json:"allowed"`
+			LimitReached *bool             `json:"limit_reached"`
+			Primary      *quotaEventWindow `json:"primary"`
+			Secondary    *quotaEventWindow `json:"secondary"`
 		} `json:"rate_limits"`
 	}
 	if err := json.Unmarshal(data, &event); err != nil || event.Type != "codex.rate_limits" || event.RateLimits == nil {
@@ -437,7 +468,10 @@ func parseQuotaEventWindows(data []byte, now time.Time) []quotaWindow {
 		if stale {
 			continue
 		}
-		windows = append(windows, newQuotaWindow(now, item.WindowMinutes, used, resetsAt))
+		window := newQuotaWindow(now, item.WindowMinutes, used, resetsAt)
+		window.allowed = event.RateLimits.Allowed
+		window.limitReached = event.RateLimits.LimitReached
+		windows = append(windows, window)
 	}
 	return windows
 }
