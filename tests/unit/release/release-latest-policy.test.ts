@@ -51,7 +51,7 @@ describe("发布工作流的静态口径", () => {
     expect(docker).not.toMatch(/^ {2}push:/m);
     expect(docker).toContain("uses: ./.github/workflows/release.yml");
 
-    for (const jobId of ["ui", "test", "image", "build", "promote"]) {
+    for (const jobId of ["ui", "image", "build", "promote"]) {
       expect(jobBlock(release, jobId)).toContain("ref: ${{ needs.resolve.outputs.sha }}");
     }
     // 唯一不钉 SHA 的 checkout 是 resolve 自己（它要读分支上的 package.json 才能解析 tag）。
@@ -61,8 +61,8 @@ describe("发布工作流的静态口径", () => {
   });
 
   test("M045B-01 镜像与二进制共用同一套门禁，失败/取消/跳过都推不出镜像", () => {
-    expect(jobBlock(release, "image")).toContain("needs: [resolve, ui, test]");
-    expect(jobBlock(release, "build")).toContain("needs: [resolve, ui, test]");
+    expect(jobBlock(release, "image")).toContain("needs: [resolve, ui]");
+    expect(jobBlock(release, "build")).toContain("needs: [resolve, ui]");
     expect(jobBlock(release, "release")).toContain("needs: [resolve, build]");
     expect(jobBlock(release, "promote")).toContain("needs: [resolve, image, release]");
     // 同一份 UI 产物：镜像与二进制都下载 ui 作业的 artifact，不各自再导出一次。

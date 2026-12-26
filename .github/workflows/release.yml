@@ -309,8 +309,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: binaries
           path: artifacts
-          merge-multiple: true
 
       - name: 校验下载产物
         run: |
