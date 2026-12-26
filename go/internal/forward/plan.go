@@ -194,6 +194,12 @@ type OverrideAuditSource interface {
 	OverrideAuditEntries() []map[string]any
 }
 
+// CodexServiceTierSource 由 OverrideApplier 实现**额外**提供：本次覆写后出站正文里的
+// codex service_tier（供 x-codex-routing-hint 拼接 tier）。
+type CodexServiceTierSource interface {
+	CodexServiceTier() string
+}
+
 // CacheTTLResolver 由 OverrideApplier 实现**额外**提供：本次请求解析出的缓存 TTL。
 //
 // 为什么必须由覆写实现提供：TTL 的解析（密钥偏好 ?? 供应商偏好，forwarder.ts:774）与正文里的
@@ -566,6 +572,14 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 	}
 
 	// 5) 出站 headers 最后构造：它依赖最终基址。
+	finalModel := in.Client.Model
+	if redirect != nil {
+		finalModel = redirect.Target
+	}
+	codexTier := ""
+	if source, ok := in.Overrides.(CodexServiceTierSource); ok {
+		codexTier = source.CodexServiceTier()
+	}
 	plan.Headers = BuildUpstreamHeaders(HeaderInput{
 		ClientHeaders:     in.Client.Headers,
 		Provider:          provider,
@@ -574,6 +588,7 @@ func BuildPlan(in PlanInput) (*Plan, error) {
 		ClientUserAgent:   in.ClientUserAgent,
 		FilteredUserAgent: in.FilteredUserAgent,
 		UserAgentModified: in.UserAgentModified,
+		CodexRoutingHint:  codexRoutingHint(provider, plan.URL, finalModel, codexTier),
 	})
 	if provider.Type == convert.ProviderCodex {
 		plan.turnState = newCodexTurnStateBinding(in.Client, provider, plan.URL)

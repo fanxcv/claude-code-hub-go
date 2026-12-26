@@ -78,6 +78,32 @@ func TestConvertCptVariantTierAndPriorityTracks(t *testing.T) {
 	}
 }
 
+func TestConvertCptVariantUltrafastTrack(t *testing.T) {
+	variant := CptPricingVariant{
+		Provider: "openai",
+		Charges: map[string]CptCharge{
+			"prompt":     {Price: "3", Unit: chargeUnitPerMTokens},
+			"completion": {Price: "15", Unit: chargeUnitPerMTokens},
+			"cache_read": {Price: "0.3", Unit: chargeUnitPerMTokens},
+		},
+		Tracks: []CptTrack{
+			{Label: "ultrafast", Factor: "3", Triggers: []CptTrackTrigger{
+				{Kind: "body_matches", Field: "service_tier", Pattern: "^ultrafast$"},
+			}},
+		},
+	}
+	node := convertCptVariant(variant)
+	if got := node["input_cost_per_token_ultrafast"]; got != 9e-06 {
+		t.Fatalf("ultrafast 输入价应为 3 x 3 / 1e6 = 9e-06, 实际 %v", got)
+	}
+	if got := node["output_cost_per_token_ultrafast"]; got != 4.5e-05 {
+		t.Fatalf("ultrafast 输出价应为 4.5e-05, 实际 %v", got)
+	}
+	if got := node["cache_read_input_token_cost_ultrafast"]; got != 9e-07 {
+		t.Fatalf("ultrafast 缓存读取价应为 9e-07, 实际 %v", got)
+	}
+}
+
 func TestConvertCptVariantUnsupportedTriggerSuppressesTrackOnly(t *testing.T) {
 	threshold := 1234.0
 	variant := CptPricingVariant{

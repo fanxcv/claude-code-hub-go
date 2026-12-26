@@ -241,6 +241,7 @@
     "pinFailed": "Failed to pin provider pricing",
     "pinned": "Pinned",
     "priority": "Fast mode pricing",
+    "ultrafast": "Ultrafast mode pricing",
     "official": "Official"
   }
 }

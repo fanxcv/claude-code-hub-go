@@ -116,6 +116,28 @@ const PRIORITY_FIELD_BY_CHARGE: Record<
   },
 };
 
+/** ultrafast 服务档可映射的计费维度 -> ultrafast 字段名(含分层组合) */
+const ULTRAFAST_FIELD_BY_CHARGE: Record<
+  string,
+  { base: string; above200k?: string; above272k?: string }
+> = {
+  prompt: {
+    base: "input_cost_per_token_ultrafast",
+    above200k: "input_cost_per_token_above_200k_tokens_ultrafast",
+    above272k: "input_cost_per_token_above_272k_tokens_ultrafast",
+  },
+  completion: {
+    base: "output_cost_per_token_ultrafast",
+    above200k: "output_cost_per_token_above_200k_tokens_ultrafast",
+    above272k: "output_cost_per_token_above_272k_tokens_ultrafast",
+  },
+  cache_read: {
+    base: "cache_read_input_token_cost_ultrafast",
+    above200k: "cache_read_input_token_cost_above_200k_tokens_ultrafast",
+    above272k: "cache_read_input_token_cost_above_272k_tokens_ultrafast",
+  },
+};
+
 function chargeTarget(chargeKey: string, charge: CptCharge): ChargeFieldTarget | null {
   if (charge.unit === "per_M_tokens") {
     const tokenField = TOKEN_CHARGE_FIELDS[chargeKey];
@@ -154,6 +176,8 @@ type TrackClass =
   | { kind: "tier"; tier: "200k" | "272k" }
   | { kind: "priority" }
   | { kind: "priority_tier"; tier: "200k" | "272k" }
+  | { kind: "ultrafast" }
+  | { kind: "ultrafast_tier"; tier: "200k" | "272k" }
   | { kind: "unsupported" };
 
 function classifyThreshold(threshold: number | undefined): "200k" | "272k" | null {
@@ -168,7 +192,17 @@ function isPriorityTrigger(trigger: CptTrackTrigger): boolean {
     trigger.kind === "body_matches" &&
     trigger.field === "service_tier" &&
     typeof trigger.pattern === "string" &&
-    /priority/.test(trigger.pattern)
+    !/ultrafast/.test(trigger.pattern) &&
+    /priority|fast/.test(trigger.pattern)
+  );
+}
+
+function isUltrafastTrigger(trigger: CptTrackTrigger): boolean {
+  return (
+    trigger.kind === "body_matches" &&
+    trigger.field === "service_tier" &&
+    typeof trigger.pattern === "string" &&
+    /ultrafast/.test(trigger.pattern)
   );
 }
 
@@ -183,12 +217,17 @@ function classifyTrack(track: CptTrack): TrackClass {
 
   let tier: "200k" | "272k" | null = null;
   let priority = false;
+  let ultrafast = false;
 
   for (const trigger of triggers) {
     if (trigger.kind === "input_tokens_above") {
       const classified = classifyThreshold(trigger.threshold);
       if (!classified) return { kind: "unsupported" };
       tier = classified;
+      continue;
+    }
+    if (isUltrafastTrigger(trigger)) {
+      ultrafast = true;
       continue;
     }
     if (isPriorityTrigger(trigger)) {
@@ -203,8 +242,11 @@ function classifyTrack(track: CptTrack): TrackClass {
     return { kind: "unsupported" };
   }
 
+  if (ultrafast && priority) return { kind: "unsupported" };
+  if (tier && ultrafast) return { kind: "ultrafast_tier", tier };
   if (tier && priority) return { kind: "priority_tier", tier };
   if (tier) return { kind: "tier", tier };
+  if (ultrafast) return { kind: "ultrafast" };
   if (priority) return { kind: "priority" };
   return { kind: "unsupported" };
 }
@@ -281,21 +323,25 @@ export function convertCptVariant(variant: CptPricingVariant): Record<string, un
     const classified = classifyTrack(track);
     if (classified.kind === "default" || classified.kind === "unsupported") continue;
 
-    if (classified.kind === "tier" || classified.kind === "priority_tier") {
-      const isPriority = classified.kind === "priority_tier";
-      for (const [chargeKey, fields] of Object.entries(TIER_FIELD_BY_CHARGE)) {
+    if (
+      classified.kind === "tier" ||
+      classified.kind === "priority_tier" ||
+      classified.kind === "ultrafast_tier"
+    ) {
+      const fieldTable =
+        classified.kind === "priority_tier"
+          ? PRIORITY_FIELD_BY_CHARGE
+          : classified.kind === "ultrafast_tier"
+            ? ULTRAFAST_FIELD_BY_CHARGE
+            : TIER_FIELD_BY_CHARGE;
+      for (const chargeKey of Object.keys(TIER_FIELD_BY_CHARGE)) {
         const basePrice = basePriceOf(chargeKey);
         if (basePrice === null) continue;
         const factor = trackFactorFor(track, chargeKey);
         if (factor === null || factor < 0) continue;
 
-        const field = isPriority
-          ? classified.tier === "200k"
-            ? PRIORITY_FIELD_BY_CHARGE[chargeKey]?.above200k
-            : PRIORITY_FIELD_BY_CHARGE[chargeKey]?.above272k
-          : classified.tier === "200k"
-            ? fields.above200k
-            : fields.above272k;
+        const fields = fieldTable[chargeKey];
+        const field = classified.tier === "200k" ? fields?.above200k : fields?.above272k;
         if (!field) continue;
 
         node[field] = roundPrecision((basePrice * factor) / MILLION);
@@ -304,8 +350,10 @@ export function convertCptVariant(variant: CptPricingVariant): Record<string, un
       continue;
     }
 
-    // priority 服务档(不带 tokens 阈值)
-    for (const [chargeKey, fields] of Object.entries(PRIORITY_FIELD_BY_CHARGE)) {
+    // priority / ultrafast 服务档(不带 tokens 阈值)
+    const fieldTable =
+      classified.kind === "ultrafast" ? ULTRAFAST_FIELD_BY_CHARGE : PRIORITY_FIELD_BY_CHARGE;
+    for (const [chargeKey, fields] of Object.entries(fieldTable)) {
       const basePrice = basePriceOf(chargeKey);
       if (basePrice === null) continue;
       const factor = trackFactorFor(track, chargeKey);

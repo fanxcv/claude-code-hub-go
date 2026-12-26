@@ -68,39 +68,39 @@ var tokenChargeFields = map[string]string{
 	"cache_write_1h": "cache_creation_input_token_cost_above_1hr",
 }
 
-type tierFields struct {
-	above200k string
-	above272k string
-}
-
-// tierFieldByCharge 对应 TIER_FIELD_BY_CHARGE。
-var tierFieldByCharge = map[string]tierFields{
-	"prompt": {
-		above200k: "input_cost_per_token_above_200k_tokens",
-		above272k: "input_cost_per_token_above_272k_tokens",
-	},
-	"completion": {
-		above200k: "output_cost_per_token_above_200k_tokens",
-		above272k: "output_cost_per_token_above_272k_tokens",
-	},
-	"cache_read": {
-		above200k: "cache_read_input_token_cost_above_200k_tokens",
-		above272k: "cache_read_input_token_cost_above_272k_tokens",
-	},
-	"cache_write": {
-		above200k: "cache_creation_input_token_cost_above_200k_tokens",
-		above272k: "cache_creation_input_token_cost_above_272k_tokens",
-	},
-	"cache_write_1h": {
-		above200k: "cache_creation_input_token_cost_above_1hr_above_200k_tokens",
-		above272k: "cache_creation_input_token_cost_above_1hr_above_272k_tokens",
-	},
-}
-
 type priorityFields struct {
 	base      string
 	above200k string
 	above272k string
+}
+
+// tierFieldByCharge 对应 TIER_FIELD_BY_CHARGE（base 仅占位，分层轨道只取 above 字段）。
+var tierFieldByCharge = map[string]priorityFields{
+	"prompt": {
+		base:      "input_cost_per_token",
+		above200k: "input_cost_per_token_above_200k_tokens",
+		above272k: "input_cost_per_token_above_272k_tokens",
+	},
+	"completion": {
+		base:      "output_cost_per_token",
+		above200k: "output_cost_per_token_above_200k_tokens",
+		above272k: "output_cost_per_token_above_272k_tokens",
+	},
+	"cache_read": {
+		base:      "cache_read_input_token_cost",
+		above200k: "cache_read_input_token_cost_above_200k_tokens",
+		above272k: "cache_read_input_token_cost_above_272k_tokens",
+	},
+	"cache_write": {
+		base:      "cache_creation_input_token_cost",
+		above200k: "cache_creation_input_token_cost_above_200k_tokens",
+		above272k: "cache_creation_input_token_cost_above_272k_tokens",
+	},
+	"cache_write_1h": {
+		base:      "cache_creation_input_token_cost_above_1hr",
+		above200k: "cache_creation_input_token_cost_above_1hr_above_200k_tokens",
+		above272k: "cache_creation_input_token_cost_above_1hr_above_272k_tokens",
+	},
 }
 
 // priorityFieldByCharge 对应 PRIORITY_FIELD_BY_CHARGE（注意只有三个维度）。
@@ -122,10 +122,30 @@ var priorityFieldByCharge = map[string]priorityFields{
 	},
 }
 
+// ultrafastFieldByCharge 对应 ULTRAFAST_FIELD_BY_CHARGE（与 priority 同三档）。
+var ultrafastFieldByCharge = map[string]priorityFields{
+	"prompt": {
+		base:      "input_cost_per_token_ultrafast",
+		above200k: "input_cost_per_token_above_200k_tokens_ultrafast",
+		above272k: "input_cost_per_token_above_272k_tokens_ultrafast",
+	},
+	"completion": {
+		base:      "output_cost_per_token_ultrafast",
+		above200k: "output_cost_per_token_above_200k_tokens_ultrafast",
+		above272k: "output_cost_per_token_above_272k_tokens_ultrafast",
+	},
+	"cache_read": {
+		base:      "cache_read_input_token_cost_ultrafast",
+		above200k: "cache_read_input_token_cost_above_200k_tokens_ultrafast",
+		above272k: "cache_read_input_token_cost_above_272k_tokens_ultrafast",
+	},
+}
+
 // tierChargeOrder / priorityChargeOrder 复刻 TS 的 Object.entries 插入序。
 var (
-	tierChargeOrder     = []string{"prompt", "completion", "cache_read", "cache_write", "cache_write_1h"}
-	priorityChargeOrder = []string{"prompt", "completion", "cache_read"}
+	tierChargeOrder      = []string{"prompt", "completion", "cache_read", "cache_write", "cache_write_1h"}
+	priorityChargeOrder  = []string{"prompt", "completion", "cache_read"}
+	ultrafastChargeOrder = []string{"prompt", "completion", "cache_read"}
 )
 
 // capabilityFieldMap 对应 CAPABILITY_FIELD_MAP。
@@ -252,6 +272,8 @@ const (
 	trackClassTier
 	trackClassPriority
 	trackClassPriorityTier
+	trackClassUltrafast
+	trackClassUltrafastTier
 	trackClassUnsupported
 )
 
@@ -270,11 +292,19 @@ func classifyThreshold(threshold float64) string {
 	return ""
 }
 
-// isPriorityTrigger 复刻 /priority/.test(pattern)——子串匹配，大小写敏感。
+// isPriorityTrigger 识别 fast/priority 服务档：pattern 含 priority 或 fast，且不是 ultrafast。
 func isPriorityTrigger(trigger CptTrackTrigger) bool {
 	return trigger.Kind == "body_matches" &&
 		trigger.Field == "service_tier" &&
-		strings.Contains(trigger.Pattern, "priority")
+		!strings.Contains(trigger.Pattern, "ultrafast") &&
+		(strings.Contains(trigger.Pattern, "priority") || strings.Contains(trigger.Pattern, "fast"))
+}
+
+// isUltrafastTrigger 识别 ultrafast 服务档触发条件（pattern 含 ultrafast）。
+func isUltrafastTrigger(trigger CptTrackTrigger) bool {
+	return trigger.Kind == "body_matches" &&
+		trigger.Field == "service_tier" &&
+		strings.Contains(trigger.Pattern, "ultrafast")
 }
 
 // classifyTrack 复刻 classifyTrack。
@@ -284,6 +314,7 @@ func classifyTrack(track CptTrack) trackClass {
 	}
 	tier := ""
 	priority := false
+	ultrafast := false
 	for _, trigger := range track.Triggers {
 		switch {
 		case trigger.Kind == "input_tokens_above":
@@ -294,6 +325,8 @@ func classifyTrack(track CptTrack) trackClass {
 				return trackClass{kind: trackClassUnsupported}
 			}
 			tier = classified
+		case isUltrafastTrigger(trigger):
+			ultrafast = true
 		case isPriorityTrigger(trigger):
 			priority = true
 		case trigger.Kind == "header_matches":
@@ -302,11 +335,18 @@ func classifyTrack(track CptTrack) trackClass {
 			return trackClass{kind: trackClassUnsupported}
 		}
 	}
+	if ultrafast && priority {
+		return trackClass{kind: trackClassUnsupported}
+	}
 	switch {
+	case tier != "" && ultrafast:
+		return trackClass{kind: trackClassUltrafastTier, tier: tier}
 	case tier != "" && priority:
 		return trackClass{kind: trackClassPriorityTier, tier: tier}
 	case tier != "":
 		return trackClass{kind: trackClassTier, tier: tier}
+	case ultrafast:
+		return trackClass{kind: trackClassUltrafast}
 	case priority:
 		return trackClass{kind: trackClassPriority}
 	default:
@@ -403,8 +443,14 @@ func convertCptVariant(variant CptPricingVariant) map[string]any {
 		switch classified.kind {
 		case trackClassDefault, trackClassUnsupported:
 			continue
-		case trackClassTier, trackClassPriorityTier:
-			isPriority := classified.kind == trackClassPriorityTier
+		case trackClassTier, trackClassPriorityTier, trackClassUltrafastTier:
+			fieldTable := tierFieldByCharge
+			switch classified.kind {
+			case trackClassPriorityTier:
+				fieldTable = priorityFieldByCharge
+			case trackClassUltrafastTier:
+				fieldTable = ultrafastFieldByCharge
+			}
 			for _, chargeKey := range tierChargeOrder {
 				basePrice, ok := basePriceOf(chargeKey)
 				if !ok {
@@ -414,24 +460,15 @@ func convertCptVariant(variant CptPricingVariant) map[string]any {
 				if !ok || factor < 0 {
 					continue
 				}
+				fields, known := fieldTable[chargeKey]
+				if !known {
+					continue
+				}
 				var field string
-				if isPriority {
-					fields, known := priorityFieldByCharge[chargeKey]
-					if !known {
-						continue
-					}
-					if classified.tier == "200k" {
-						field = fields.above200k
-					} else {
-						field = fields.above272k
-					}
+				if classified.tier == "200k" {
+					field = fields.above200k
 				} else {
-					fields := tierFieldByCharge[chargeKey]
-					if classified.tier == "200k" {
-						field = fields.above200k
-					} else {
-						field = fields.above272k
-					}
+					field = fields.above272k
 				}
 				if field == "" {
 					continue
@@ -439,8 +476,14 @@ func convertCptVariant(variant CptPricingVariant) map[string]any {
 				node[field] = roundPrecision((basePrice * factor) / cptMillion)
 				hasBillableField = true
 			}
-		case trackClassPriority:
-			for _, chargeKey := range priorityChargeOrder {
+		case trackClassPriority, trackClassUltrafast:
+			fieldTable := priorityFieldByCharge
+			order := priorityChargeOrder
+			if classified.kind == trackClassUltrafast {
+				fieldTable = ultrafastFieldByCharge
+				order = ultrafastChargeOrder
+			}
+			for _, chargeKey := range order {
 				basePrice, ok := basePriceOf(chargeKey)
 				if !ok {
 					continue
@@ -449,7 +492,7 @@ func convertCptVariant(variant CptPricingVariant) map[string]any {
 				if !ok || factor < 0 {
 					continue
 				}
-				node[priorityFieldByCharge[chargeKey].base] = roundPrecision((basePrice * factor) / cptMillion)
+				node[fieldTable[chargeKey].base] = roundPrecision((basePrice * factor) / cptMillion)
 				hasBillableField = true
 			}
 		}

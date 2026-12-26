@@ -372,9 +372,13 @@ func (s *storeSettler) NonStream(
 		ProviderMultiplier: s.state.ProviderMultiplier,
 		ProviderGroupTag:   s.state.ProviderGroupTag,
 		UserGroup:          s.state.UserGroup,
-		// codex priority 档：非流式可拿到响应侧 service_tier（见 codex_priority_billing.go）。
-		PriorityServiceTierApplied: s.codexPriority.applied(context.Background(),
-			string(result.Provider.Type), effectiveRequestedServiceTier(s.state, result.Plan), parseServiceTierFromResponseText(result.Body)),
+		// codex 服务档：非流式可拿到响应侧 service_tier（见 codex_priority_billing.go）。
+		PriorityServiceTierApplied: s.codexPriority.selectedTier(context.Background(),
+			string(result.Provider.Type), effectiveRequestedServiceTier(s.state, result.Plan),
+			parseServiceTierFromResponseText(result.Body)) == codexPriorityTier,
+		UltrafastServiceTierApplied: s.codexPriority.selectedTier(context.Background(),
+			string(result.Provider.Type), effectiveRequestedServiceTier(s.state, result.Plan),
+			parseServiceTierFromResponseText(result.Body)) == codexUltrafastTier,
 	})
 	// 成本倍率列：非流式不写 F3b（Node 只在流式路径产出，见 cachescore.go）。
 	applyCostMultipliers(&settlement, s.state)
@@ -517,8 +521,10 @@ func (s *storeSettler) Stream(ctx context.Context, pc *pctx.Context, outcome for
 		UserGroup:          s.state.UserGroup,
 		// 流式只给请求侧档位：actual 需扫整段 SSE（见文件头注释），缺失时与 Node
 		// 「响应未返回 service_tier」同支，回退 requested。
-		PriorityServiceTierApplied: s.codexPriority.applied(context.Background(),
-			string(outcome.Provider.Type), effectiveRequestedServiceTier(s.state, outcome.Plan), ""),
+		PriorityServiceTierApplied: s.codexPriority.selectedTier(context.Background(),
+			string(outcome.Provider.Type), effectiveRequestedServiceTier(s.state, outcome.Plan), "") == codexPriorityTier,
+		UltrafastServiceTierApplied: s.codexPriority.selectedTier(context.Background(),
+			string(outcome.Provider.Type), effectiveRequestedServiceTier(s.state, outcome.Plan), "") == codexUltrafastTier,
 	})
 	applyCostMultipliers(&settlement, s.state)
 	// F3b 缓存模拟列（仅流式，与 Node 同一处产出）。

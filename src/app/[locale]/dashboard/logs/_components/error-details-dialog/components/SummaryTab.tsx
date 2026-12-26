@@ -34,6 +34,7 @@ import {
   getPricingResolutionSpecialSetting,
   getThinkingSignatureModelDetectionSpecialSetting,
   hasPriorityServiceTierSpecialSetting,
+  hasUltrafastServiceTierSpecialSetting,
 } from "@/lib/utils/special-settings";
 import { extractThinkingEffortInfo } from "@/lib/utils/thinking-effort";
 import { getFake200ReasonKey } from "../../fake200-reason";
@@ -137,7 +138,9 @@ export function SummaryTab({
   const pricingSourceLabel = pricingResolution
     ? t(`billingDetails.pricingSource.${pricingResolution.source}`)
     : null;
-  const hasPriorityServiceTier = hasPriorityServiceTierSpecialSetting(specialSettings);
+  const hasUltrafastServiceTier = hasUltrafastServiceTierSpecialSetting(specialSettings);
+  const hasPriorityServiceTier =
+    hasUltrafastServiceTier || hasPriorityServiceTierSpecialSetting(specialSettings);
   const thinkingSignatureDetection =
     getThinkingSignatureModelDetectionSpecialSetting(specialSettings);
   const showNoSignatureBadge =
@@ -632,12 +635,21 @@ export function SummaryTab({
 
               {hasPriorityServiceTier ? (
                 <div className="flex justify-between items-center">
-                  <span className="text-muted-foreground">{t("billingDetails.fast")}:</span>
+                  <span className="text-muted-foreground">
+                    {t(
+                      hasUltrafastServiceTier ? "billingDetails.ultrafast" : "billingDetails.fast"
+                    )}
+                    :
+                  </span>
                   <Badge
                     variant="outline"
                     className="text-xs bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-950/30 dark:text-orange-300 dark:border-orange-800"
                   >
-                    {t("billingDetails.fastPriority")}
+                    {t(
+                      hasUltrafastServiceTier
+                        ? "billingDetails.ultrafastPriority"
+                        : "billingDetails.fastPriority"
+                    )}
                   </Badge>
                 </div>
               ) : null}

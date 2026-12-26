@@ -313,6 +313,29 @@ function isCodexFastServiceTier(tier: unknown): boolean {
   return tier === "priority" || tier === "fast";
 }
 
+export function hasUltrafastServiceTierSpecialSetting(
+  specialSettings?: SpecialSetting[] | null
+): boolean {
+  if (!Array.isArray(specialSettings) || specialSettings.length === 0) {
+    return false;
+  }
+  const codexServiceTierResult = specialSettings.find(
+    (setting): setting is Extract<SpecialSetting, { type: "codex_service_tier_result" }> =>
+      setting.type === "codex_service_tier_result"
+  );
+  if (codexServiceTierResult?.actualServiceTier === "ultrafast") {
+    return true;
+  }
+  return specialSettings.some(
+    (setting) =>
+      setting.type === "provider_parameter_override" &&
+      setting.providerType === "codex" &&
+      setting.changes.some(
+        (change) => change.path === "service_tier" && change.after === "ultrafast"
+      )
+  );
+}
+
 export function getPriorityServiceTierSpecialSetting(
   specialSettings?: SpecialSetting[] | null
 ): Extract<SpecialSetting, { type: "codex_service_tier_result" }> | null {

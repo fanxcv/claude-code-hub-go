@@ -170,6 +170,14 @@ export function ProviderPricingDialog({ price, trigger, onSuccess }: ProviderPri
                         )}
                       </div>
                     ) : null}
+                    {typeof providerPricing.input_cost_per_token_ultrafast === "number" ? (
+                      <div className="font-mono text-xs text-red-600 dark:text-red-400">
+                        {t("providerPricing.ultrafast")}:{" "}
+                        {formatTokenPrice(
+                          providerPricing.input_cost_per_token_ultrafast as number | undefined
+                        )}
+                      </div>
+                    ) : null}
                   </div>
                   <div>
                     <div className="text-muted-foreground">{t("providerPricing.output")}</div>
@@ -186,6 +194,14 @@ export function ProviderPricingDialog({ price, trigger, onSuccess }: ProviderPri
                         )}
                       </div>
                     ) : null}
+                    {typeof providerPricing.output_cost_per_token_ultrafast === "number" ? (
+                      <div className="font-mono text-xs text-red-600 dark:text-red-400">
+                        {t("providerPricing.ultrafast")}:{" "}
+                        {formatTokenPrice(
+                          providerPricing.output_cost_per_token_ultrafast as number | undefined
+                        )}
+                      </div>
+                    ) : null}
                   </div>
                   <div>
                     <div className="text-muted-foreground">{t("providerPricing.cacheRead")}</div>
@@ -199,6 +215,16 @@ export function ProviderPricingDialog({ price, trigger, onSuccess }: ProviderPri
                         {t("providerPricing.priority")}:{" "}
                         {formatTokenPrice(
                           providerPricing.cache_read_input_token_cost_priority as number | undefined
+                        )}
+                      </div>
+                    ) : null}
+                    {typeof providerPricing.cache_read_input_token_cost_ultrafast === "number" ? (
+                      <div className="font-mono text-xs text-red-600 dark:text-red-400">
+                        {t("providerPricing.ultrafast")}:{" "}
+                        {formatTokenPrice(
+                          providerPricing.cache_read_input_token_cost_ultrafast as
+                            | number
+                            | undefined
                         )}
                       </div>
                     ) : null}

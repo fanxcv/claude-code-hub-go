@@ -262,25 +262,31 @@ func getLongContextScope(value string) string {
 	return "request"
 }
 
-// resolvePriorityAwareLongContextRate 复刻 resolvePriorityAwareLongContextRate：
-// priority 档优先取 priority 变体，且 **272k 优先于 200k**；非 priority 档不看 priority 变体。
-func resolvePriorityAwareLongContextRate(
-	priorityApplied bool,
-	above272k, above272kPriority, above200k, above200kPriority *float64,
+// resolveServiceTierLongContextRate 取分层单价：ultrafast 优先，其次 priority，最后基础价；
+// 每档仍 **272k 优先于 200k**。
+func resolveServiceTierLongContextRate(
+	ultrafastApplied, priorityApplied bool,
+	above272k, above272kUltrafast, above272kPriority, above200k, above200kUltrafast, above200kPriority *float64,
 ) *float64 {
-	if priorityApplied {
-		return coalesceRate(above272kPriority, coalesceRate(above200kPriority,
-			coalesceRate(above272k, above200k)))
+	if ultrafastApplied {
+		if rate := coalesceRate(above272kUltrafast, coalesceRate(above200kUltrafast, nil)); rate != nil {
+			return rate
+		}
+	}
+	if ultrafastApplied || priorityApplied {
+		if rate := coalesceRate(above272kPriority, coalesceRate(above200kPriority, nil)); rate != nil {
+			return rate
+		}
 	}
 	return coalesceRate(above272k, above200k)
 }
 
-// selectPriorityRate 复刻 Node 的 `priorityServiceTierApplied && typeof x === "number" ? x : base`。
-//
-// 判据是「字段存在」而非「字段可用」：不可用的档位价格由 multiplyCost 归零，
-// 这样「档位价写坏了」不会静默回落到基础价（少收），也不会误用坏值（多收）。
-func selectPriorityRate(priorityApplied bool, priorityRate, baseRate *float64) *float64 {
-	if priorityApplied && priorityRate != nil {
+// selectServiceTierRate：ultrafast 价格缺失时回落 priority，再回落基础价。
+func selectServiceTierRate(ultrafastApplied, priorityApplied bool, ultrafastRate, priorityRate, baseRate *float64) *float64 {
+	if ultrafastApplied && ultrafastRate != nil {
+		return ultrafastRate
+	}
+	if (ultrafastApplied || priorityApplied) && priorityRate != nil {
 		return priorityRate
 	}
 	return baseRate

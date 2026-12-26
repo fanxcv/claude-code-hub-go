@@ -51,10 +51,15 @@ type PriceData struct {
 	CacheCreationInputTokenCostAbove1hr *float64 `json:"cache_creation_input_token_cost_above_1hr"`
 	CacheReadInputTokenCost             *float64 `json:"cache_read_input_token_cost"`
 
-	// priority 服务等级单价（OpenAI priority tier）：仅在本次请求被判为 priority 时启用。
+	// priority 服务等级单价（OpenAI Fast mode）：仅在本次请求被判为 priority/fast 时启用。
 	InputCostPerTokenPriority       *float64 `json:"input_cost_per_token_priority"`
 	OutputCostPerTokenPriority      *float64 `json:"output_cost_per_token_priority"`
 	CacheReadInputTokenCostPriority *float64 `json:"cache_read_input_token_cost_priority"`
+
+	// ultrafast 服务等级单价（OpenAI Ultra Fast）：仅在本次请求被判为 ultrafast 时启用。
+	InputCostPerTokenUltrafast       *float64 `json:"input_cost_per_token_ultrafast"`
+	OutputCostPerTokenUltrafast      *float64 `json:"output_cost_per_token_ultrafast"`
+	CacheReadInputTokenCostUltrafast *float64 `json:"cache_read_input_token_cost_ultrafast"`
 
 	// 200k 分层单价（Gemini 等）。
 	InputCostPerTokenAbove200k                   *float64 `json:"input_cost_per_token_above_200k_tokens"`
@@ -65,6 +70,9 @@ type PriceData struct {
 	InputCostPerTokenAbove200kPriority           *float64 `json:"input_cost_per_token_above_200k_tokens_priority"`
 	OutputCostPerTokenAbove200kPriority          *float64 `json:"output_cost_per_token_above_200k_tokens_priority"`
 	CacheReadInputTokenCostAbove200kPriority     *float64 `json:"cache_read_input_token_cost_above_200k_tokens_priority"`
+	InputCostPerTokenAbove200kUltrafast          *float64 `json:"input_cost_per_token_above_200k_tokens_ultrafast"`
+	OutputCostPerTokenAbove200kUltrafast         *float64 `json:"output_cost_per_token_above_200k_tokens_ultrafast"`
+	CacheReadInputTokenCostAbove200kUltrafast    *float64 `json:"cache_read_input_token_cost_above_200k_tokens_ultrafast"`
 
 	// 272k 分层单价（GPT-5.5 等）；存在即说明该模型的分层起点是 272k。
 	InputCostPerTokenAbove272k                   *float64 `json:"input_cost_per_token_above_272k_tokens"`
@@ -75,6 +83,9 @@ type PriceData struct {
 	InputCostPerTokenAbove272kPriority           *float64 `json:"input_cost_per_token_above_272k_tokens_priority"`
 	OutputCostPerTokenAbove272kPriority          *float64 `json:"output_cost_per_token_above_272k_tokens_priority"`
 	CacheReadInputTokenCostAbove272kPriority     *float64 `json:"cache_read_input_token_cost_above_272k_tokens_priority"`
+	InputCostPerTokenAbove272kUltrafast          *float64 `json:"input_cost_per_token_above_272k_tokens_ultrafast"`
+	OutputCostPerTokenAbove272kUltrafast         *float64 `json:"output_cost_per_token_above_272k_tokens_ultrafast"`
+	CacheReadInputTokenCostAbove272kUltrafast    *float64 `json:"cache_read_input_token_cost_above_272k_tokens_ultrafast"`
 
 	// 图片 token 单价；缺省时回落到对应的文本 token 单价（Node 的 `??` 语义）。
 	InputCostPerImageToken  *float64 `json:"input_cost_per_image_token"`
@@ -111,6 +122,8 @@ type CostInput struct {
 	// 的共同判定（Node resolveCodexPriorityBillingDecision 的 effectivePriority），
 	// 属请求级事实，故由调用方判定后传入；本包只负责「按档取价」。
 	PriorityServiceTierApplied bool
+	// UltrafastServiceTierApplied 为真时按 ultrafast 档单价计费（无该档单价时回落 priority 再回落基础价）。
+	UltrafastServiceTierApplied bool
 }
 
 // StoredCostBreakdown 复刻 src/types/cost-breakdown.ts 的 StoredCostBreakdown。
@@ -151,9 +164,15 @@ func ComputeCost(input CostInput) (Cost, error) {
 		return Cost{}, err
 	}
 
-	// 基础单价：priority 档优先（Node 的 `priorityServiceTierApplied && typeof x === "number"`）。
-	inputRate := selectPriorityRate(input.PriorityServiceTierApplied, price.InputCostPerTokenPriority, price.InputCostPerToken)
-	outputRate := selectPriorityRate(input.PriorityServiceTierApplied, price.OutputCostPerTokenPriority, price.OutputCostPerToken)
+	// 基础单价：ultrafast > priority > 基础价。
+	inputRate := selectServiceTierRate(
+		input.UltrafastServiceTierApplied, input.PriorityServiceTierApplied,
+		price.InputCostPerTokenUltrafast, price.InputCostPerTokenPriority, price.InputCostPerToken,
+	)
+	outputRate := selectServiceTierRate(
+		input.UltrafastServiceTierApplied, input.PriorityServiceTierApplied,
+		price.OutputCostPerTokenUltrafast, price.OutputCostPerTokenPriority, price.OutputCostPerToken,
+	)
 
 	cacheCreation5mRate := price.CacheCreationInputTokenCost
 	if cacheCreation5mRate == nil && price.InputCostPerToken != nil {
@@ -168,7 +187,10 @@ func ComputeCost(input CostInput) (Cost, error) {
 	if cacheCreation1hRate == nil {
 		cacheCreation1hRate = cacheCreation5mRate
 	}
-	cacheReadRate := selectPriorityRate(input.PriorityServiceTierApplied, price.CacheReadInputTokenCostPriority, price.CacheReadInputTokenCost)
+	cacheReadRate := selectServiceTierRate(
+		input.UltrafastServiceTierApplied, input.PriorityServiceTierApplied,
+		price.CacheReadInputTokenCostUltrafast, price.CacheReadInputTokenCostPriority, price.CacheReadInputTokenCost,
+	)
 	if cacheReadRate == nil {
 		switch {
 		case price.InputCostPerToken != nil:
@@ -187,25 +209,25 @@ func ComputeCost(input CostInput) (Cost, error) {
 	longContext := MatchLongContextPricing(input.Usage, price)
 	thresholdExceeded := GetLongContextTriggerInputTokens(input.Usage, cache5mTokens, cache1hTokens) >
 		ResolveLongContextThreshold(price)
-	inputAboveThreshold := resolvePriorityAwareLongContextRate(
-		input.PriorityServiceTierApplied,
-		price.InputCostPerTokenAbove272k, price.InputCostPerTokenAbove272kPriority,
-		price.InputCostPerTokenAbove200k, price.InputCostPerTokenAbove200kPriority,
+	inputAboveThreshold := resolveServiceTierLongContextRate(
+		input.UltrafastServiceTierApplied, input.PriorityServiceTierApplied,
+		price.InputCostPerTokenAbove272k, price.InputCostPerTokenAbove272kUltrafast, price.InputCostPerTokenAbove272kPriority,
+		price.InputCostPerTokenAbove200k, price.InputCostPerTokenAbove200kUltrafast, price.InputCostPerTokenAbove200kPriority,
 	)
-	outputAboveThreshold := resolvePriorityAwareLongContextRate(
-		input.PriorityServiceTierApplied,
-		price.OutputCostPerTokenAbove272k, price.OutputCostPerTokenAbove272kPriority,
-		price.OutputCostPerTokenAbove200k, price.OutputCostPerTokenAbove200kPriority,
+	outputAboveThreshold := resolveServiceTierLongContextRate(
+		input.UltrafastServiceTierApplied, input.PriorityServiceTierApplied,
+		price.OutputCostPerTokenAbove272k, price.OutputCostPerTokenAbove272kUltrafast, price.OutputCostPerTokenAbove272kPriority,
+		price.OutputCostPerTokenAbove200k, price.OutputCostPerTokenAbove200kUltrafast, price.OutputCostPerTokenAbove200kPriority,
 	)
 	cacheCreationAboveThreshold := coalesceRate(price.CacheCreationInputTokenCostAbove272k, price.CacheCreationInputTokenCostAbove200k)
 	cacheCreation1hAboveThreshold := coalesceRate(
 		price.CacheCreationInputTokenCostAbove1hrAbove272k,
 		coalesceRate(price.CacheCreationInputTokenCostAbove1hrAbove200k, cacheCreationAboveThreshold),
 	)
-	cacheReadAboveThreshold := resolvePriorityAwareLongContextRate(
-		input.PriorityServiceTierApplied,
-		price.CacheReadInputTokenCostAbove272k, price.CacheReadInputTokenCostAbove272kPriority,
-		price.CacheReadInputTokenCostAbove200k, price.CacheReadInputTokenCostAbove200kPriority,
+	cacheReadAboveThreshold := resolveServiceTierLongContextRate(
+		input.UltrafastServiceTierApplied, input.PriorityServiceTierApplied,
+		price.CacheReadInputTokenCostAbove272k, price.CacheReadInputTokenCostAbove272kUltrafast, price.CacheReadInputTokenCostAbove272kPriority,
+		price.CacheReadInputTokenCostAbove200k, price.CacheReadInputTokenCostAbove200kUltrafast, price.CacheReadInputTokenCostAbove200kPriority,
 	)
 	hasRealCacheCreationBase := price.CacheCreationInputTokenCost != nil
 	hasRealCacheReadBase := price.CacheReadInputTokenCost != nil

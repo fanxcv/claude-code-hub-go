@@ -47,6 +47,8 @@ type ProviderOverrideApplier struct {
 
 	mu     sync.Mutex
 	audits []map[string]any
+	// codexServiceTier 是本次 Apply 后出站正文里的 service_tier（供 x-codex-routing-hint 使用）。
+	codexServiceTier string
 }
 
 // NewProviderOverrideApplier 构造一个请求作用域的覆写器。
@@ -70,6 +72,7 @@ func (a *ProviderOverrideApplier) Apply(
 	if a == nil || len(body) == 0 {
 		return body, nil
 	}
+	a.setCodexServiceTier("")
 	if !hasConfiguredPreference(provider, protocol) && !mayCarryCodexServiceTier(provider, body) {
 		// 零配置早退：不解析、不拷贝。生产上绝大多数供应商没有任何偏好，而本函数在每次尝试
 		// 都会跑（重试/竞速各一次）——为了「可能什么都不做」把整份正文建树并深拷贝，
@@ -138,19 +141,14 @@ func hasConfiguredPreference(provider Provider, protocol convert.WireProtocol) b
 	}
 }
 
-// mayCarryCodexServiceTier 是零配置早退的**例外**：codex 线上「请求自带 service_tier 计费档」
-// 即使一个偏好都没配也要写审计条目（Node 的 `beforeServiceTier === "priority"` 分支，
-// 后扩展至更名后的 fast 与独立高速档 ultrafast），它是计费口径的取证点。
+// mayCarryCodexServiceTier 是零配置早退的**例外**：codex 线上「请求自带 service_tier」
+// 即使一个偏好都没配也要解析正文——计费口径的取证（priority/fast/ultrafast）与
+// x-codex-routing-hint 都需要知道生效档位。
 //
 // 为何用字节扫描而不是解析：早退的全部意义就是避开解析。这里只做过近似——正文里没有
-// 这三个字面量就一定不会命中（不会漏），有则白白解析一次（不会错）。
+// `"service_tier"` 字面量就一定不会命中（不会漏），有则白白解析一次（不会错）。
 func mayCarryCodexServiceTier(provider Provider, body []byte) bool {
-	if provider.Type != convert.ProviderCodex {
-		return false
-	}
-	return bytes.Contains(body, []byte(`"priority"`)) ||
-		bytes.Contains(body, []byte(`"fast"`)) ||
-		bytes.Contains(body, []byte(`"ultrafast"`))
+	return provider.Type == convert.ProviderCodex && bytes.Contains(body, []byte(`"service_tier"`))
 }
 
 // isAuditedCodexServiceTier 报告档位是否属于需留审计的计费档：priority（旧名）、
@@ -160,6 +158,22 @@ func isAuditedCodexServiceTier(tier string) bool {
 }
 
 // OverrideAuditEntries 返回本次 Apply 产生的审计条目（实现 OverrideAuditSource）。
+// CodexServiceTier 返回本次 Apply 后出站正文里的 codex service_tier（未声明时为空）。
+func (a *ProviderOverrideApplier) CodexServiceTier() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.codexServiceTier
+}
+
+func (a *ProviderOverrideApplier) setCodexServiceTier(tier string) {
+	a.mu.Lock()
+	a.codexServiceTier = tier
+	a.mu.Unlock()
+}
+
 func (a *ProviderOverrideApplier) OverrideAuditEntries() []map[string]any {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -362,6 +376,7 @@ func (a *ProviderOverrideApplier) applyCodex(
 	// hit 的一个特例：请求本身带 service_tier=priority 时**即使一个偏好都没配**也写条目
 	// （Node 的 `beforeServiceTier === "priority"`）——那是 priority 计费口径的取证点。
 	serviceTierNow, _ := out.StringField("service_tier")
+	a.setCodexServiceTier(serviceTierNow)
 	if !hasParallelToolCalls && !hasImageGeneration && !hasReasoningEffort && !hasReasoningSummary &&
 		!hasTextVerbosity && !hasServiceTier && !isAuditedCodexServiceTier(serviceTierNow) {
 		return false, nil
@@ -414,6 +429,7 @@ func (a *ProviderOverrideApplier) applyCodex(
 
 	if hasServiceTier {
 		out.Set("service_tier", convert.NewString(serviceTier))
+		a.setCodexServiceTier(serviceTier)
 		changed = true
 	}
 

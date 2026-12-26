@@ -45,6 +45,7 @@ var outboundTransportHeaderBlacklist = []string{
 	"connection",
 	"transfer-encoding",
 	"content-encoding",
+	"x-codex-routing-hint",
 }
 
 // clientIPHeaderNames 是为保留客户端 IP 而豁免黑名单的头（对齐 HeaderProcessor 的 clientIpHeaders）。
@@ -109,6 +110,25 @@ type HeaderInput struct {
 	FilteredUserAgent string
 	// UserAgentModified 为真表示过滤器改写或删除了 User-Agent（codex 的取值分支出处）。
 	UserAgentModified bool
+	// CodexRoutingHint 是发往 Codex 后端的 x-codex-routing-hint 值（空表示不需要）。
+	CodexRoutingHint string
+}
+
+// codexRoutingHint 构造 Codex 后端的 x-codex-routing-hint 值。
+//
+// 官方 Codex 客户端对 chatgpt.com 后端发送 `model=<model>;tier=<tier>`（有档位时），
+// 该头影响后端路由池；缺了它，即使正文里带 service_tier=ultrafast，也可能被分到普通池。
+func codexRoutingHint(provider Provider, baseURL, model, tier string) string {
+	if provider.Type != convert.ProviderCodex || !isNativeCodexSubscriptionBase(baseURL) || model == "" {
+		return ""
+	}
+	if strings.ContainsAny(model, ";\r\n") {
+		return ""
+	}
+	if tier != "" {
+		return "model=" + model + ";tier=" + tier
+	}
+	return "model=" + model
 }
 
 // defaultCodexUserAgent 对齐 Node 侧 DEFAULT_CODEX_USER_AGENT。
@@ -173,6 +193,9 @@ func BuildUpstreamHeaders(in HeaderInput) http.Header {
 			resolved = defaultCodexUserAgent
 		}
 		overrides["user-agent"] = resolved
+		if in.CodexRoutingHint != "" {
+			overrides["x-codex-routing-hint"] = in.CodexRoutingHint
+		}
 	}
 
 	if in.CacheTTL1h {

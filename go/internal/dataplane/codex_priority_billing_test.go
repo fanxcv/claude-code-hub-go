@@ -102,6 +102,21 @@ func TestEffectiveRequestedServiceTierPrefersOutboundOverride(t *testing.T) {
 	})
 }
 
+func TestCodexSelectedTierDistinguishesUltrafast(t *testing.T) {
+	gate := newCodexPriorityGate(prioritySettingsStub{source: "requested"}, nil)
+	ctx := context.Background()
+	if got := gate.selectedTier(ctx, "codex", "ultrafast", ""); got != codexUltrafastTier {
+		t.Fatalf("selectedTier(ultrafast) = %q，期望 %q", got, codexUltrafastTier)
+	}
+	if got := gate.selectedTier(ctx, "codex", "fast", ""); got != codexPriorityTier {
+		t.Fatalf("selectedTier(fast) = %q，期望 %q", got, codexPriorityTier)
+	}
+	actualGate := newCodexPriorityGate(prioritySettingsStub{source: "actual"}, nil)
+	if got := actualGate.selectedTier(ctx, "codex", "ultrafast", "fast"); got != codexPriorityTier {
+		t.Fatalf("actual 优先响应值时应为 priority，实际 %q", got)
+	}
+}
+
 // TestParseServiceTierFromResponseText 钉住响应侧档位的两个取值位置。
 func TestParseServiceTierFromResponseText(t *testing.T) {
 	cases := map[string]string{

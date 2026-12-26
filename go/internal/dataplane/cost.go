@@ -137,6 +137,8 @@ type costInput struct {
 	// PriorityServiceTierApplied 为真时按 priority 档单价计费（codex Fast Mode，
 	// 判定见 codex_priority_billing.go）。
 	PriorityServiceTierApplied bool
+	// UltrafastServiceTierApplied 为真时按 ultrafast 档单价计费。
+	UltrafastServiceTierApplied bool
 	// ProviderMultiplier 是供应商级的成本倍率；nil 表示按 1 计。
 	ProviderMultiplier *float64
 	// ProviderGroupTag 是选中供应商的 group_tag（providers.group_tag）。
@@ -187,11 +189,12 @@ func (r *costResolver) resolve(ctx context.Context, in costInput) *terminal.Cost
 		}
 	}
 	cost, err := terminal.ComputeCost(terminal.CostInput{
-		Usage:                      in.Usage,
-		PriorityServiceTierApplied: in.PriorityServiceTierApplied,
-		PriceData:                  price,
-		ProviderMultiplier:         in.ProviderMultiplier,
-		GroupMultiplier:            r.groupMultiplier(ctx, in.ProviderGroupTag, in.UserGroup),
+		Usage:                       in.Usage,
+		PriorityServiceTierApplied:  in.PriorityServiceTierApplied,
+		UltrafastServiceTierApplied: in.UltrafastServiceTierApplied,
+		PriceData:                   price,
+		ProviderMultiplier:          in.ProviderMultiplier,
+		GroupMultiplier:             r.groupMultiplier(ctx, in.ProviderGroupTag, in.UserGroup),
 	})
 	if err != nil {
 		// 价格数据坏了按「无价格」处理：计费不能把一条正常响应变成错误。

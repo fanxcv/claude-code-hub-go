@@ -34,8 +34,9 @@ import (
 // OpenAI 于 2026-07-30 将 Priority processing 更名为 Fast mode：priority 与 fast 等价，
 // 上游响应可能返回任一字面量。ultrafast 是独立的高速档，不属于本价格档。
 const (
-	codexPriorityTier = "priority"
-	codexFastTier     = "fast"
+	codexPriorityTier  = "priority"
+	codexFastTier      = "fast"
+	codexUltrafastTier = "ultrafast"
 )
 
 // codexPriorityBillingSourceRequested / ...Actual 是设置的两个取值。
@@ -154,17 +155,29 @@ func (g *codexPriorityGate) source(ctx context.Context) string {
 	return value
 }
 
-// applied 判定本次是否按 priority 档单价计费。
+// selectedTier 返回本次计费档位："ultrafast"、"priority"（含 fast）或空串。
 //
 // providerType 必须是 codex（Node 的 resolveCodexPriorityBillingDecision 首判如此）；
 // requested / actual 分别是请求侧与响应侧的档位，空串表示未声明。
-func (g *codexPriorityGate) applied(ctx context.Context, providerType string, requested string, actual string) bool {
+func (g *codexPriorityGate) selectedTier(ctx context.Context, providerType string, requested string, actual string) string {
 	if g == nil || providerType != string(convert.ProviderCodex) {
-		return false
+		return ""
 	}
 	tier := requested
 	if g.source(ctx) == codexPriorityBillingSourceActual && actual != "" {
 		tier = actual
 	}
-	return tier == codexPriorityTier || tier == codexFastTier
+	switch tier {
+	case codexUltrafastTier:
+		return codexUltrafastTier
+	case codexPriorityTier, codexFastTier:
+		return codexPriorityTier
+	default:
+		return ""
+	}
+}
+
+// applied 判定本次是否按 priority 档单价计费。
+func (g *codexPriorityGate) applied(ctx context.Context, providerType string, requested string, actual string) bool {
+	return g.selectedTier(ctx, providerType, requested, actual) == codexPriorityTier
 }

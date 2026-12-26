@@ -38,6 +38,9 @@ export interface ModelPriceData {
   input_cost_per_token_above_200k_tokens_priority?: number;
   output_cost_per_token_above_200k_tokens_priority?: number;
   cache_read_input_token_cost_above_200k_tokens_priority?: number;
+  input_cost_per_token_above_200k_tokens_ultrafast?: number;
+  output_cost_per_token_above_200k_tokens_ultrafast?: number;
+  cache_read_input_token_cost_above_200k_tokens_ultrafast?: number;
 
   // 272K 分层价格（GPT-5.5 等模型保留扩展）
   input_cost_per_token_above_272k_tokens?: number;
@@ -48,11 +51,19 @@ export interface ModelPriceData {
   input_cost_per_token_above_272k_tokens_priority?: number;
   output_cost_per_token_above_272k_tokens_priority?: number;
   cache_read_input_token_cost_above_272k_tokens_priority?: number;
+  input_cost_per_token_above_272k_tokens_ultrafast?: number;
+  output_cost_per_token_above_272k_tokens_ultrafast?: number;
+  cache_read_input_token_cost_above_272k_tokens_ultrafast?: number;
 
-  // 优先服务等级价格（例如 OpenAI priority tier）
+  // 优先服务等级价格（例如 OpenAI priority/fast tier）
   input_cost_per_token_priority?: number;
   output_cost_per_token_priority?: number;
   cache_read_input_token_cost_priority?: number;
+
+  // 极速服务等级价格（OpenAI ultrafast tier）
+  input_cost_per_token_ultrafast?: number;
+  output_cost_per_token_ultrafast?: number;
+  cache_read_input_token_cost_ultrafast?: number;
 
   // 图片生成价格
   output_cost_per_image?: number;

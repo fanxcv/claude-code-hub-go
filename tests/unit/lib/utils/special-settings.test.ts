@@ -3,6 +3,7 @@ import type { SpecialSetting } from "@/types/special-settings";
 import {
   buildUnifiedSpecialSettings,
   hasPriorityServiceTierSpecialSetting,
+  hasUltrafastServiceTierSpecialSetting,
 } from "@/lib/utils/special-settings";
 
 describe("buildUnifiedSpecialSettings", () => {
@@ -256,6 +257,37 @@ describe("hasPriorityServiceTierSpecialSetting", () => {
         },
       ])
     ).toBe(true);
+  });
+
+  test("treats ultrafast as a distinct tier for the ultra fast badge", () => {
+    expect(
+      hasUltrafastServiceTierSpecialSetting([
+        {
+          type: "provider_parameter_override",
+          scope: "provider",
+          providerId: 1,
+          providerName: "p",
+          providerType: "codex",
+          hit: true,
+          changed: true,
+          changes: [{ path: "service_tier", before: null, after: "ultrafast", changed: true }],
+        },
+      ])
+    ).toBe(true);
+    expect(
+      hasPriorityServiceTierSpecialSetting([
+        {
+          type: "provider_parameter_override",
+          scope: "provider",
+          providerId: 1,
+          providerName: "p",
+          providerType: "codex",
+          hit: true,
+          changed: true,
+          changes: [{ path: "service_tier", before: null, after: "ultrafast", changed: true }],
+        },
+      ])
+    ).toBe(false);
   });
 
   test("returns false when billing follows actual non-priority tier", () => {

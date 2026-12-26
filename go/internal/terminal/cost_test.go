@@ -488,6 +488,36 @@ func TestComputeCostUsesPriorityRatesOnlyWhenFlagged(t *testing.T) {
 	}
 }
 
+// ultrafast 档单价优先于 priority 与基础价；缺 ultrafast 字段时回落 priority。
+func TestComputeCostUsesUltrafastRatesWhenFlagged(t *testing.T) {
+	price := []byte(`{"input_cost_per_token":0.000003,"input_cost_per_token_priority":0.000009,
+		"input_cost_per_token_ultrafast":0.000015,"output_cost_per_token":0.000009,
+		"output_cost_per_token_ultrafast":0.000054,"cache_read_input_token_cost":0.0000006,
+		"cache_read_input_token_cost_priority":0.0000018,"cache_read_input_token_cost_ultrafast":0.0000036}`)
+	usage := Usage{
+		InputTokens: int64Ptr(1000), OutputTokens: int64Ptr(1000),
+		CacheReadInputTokens: int64Ptr(1000),
+	}
+	ultrafast := computeCost(t, price, CostInput{
+		Usage: usage, ProviderMultiplier: floatPtr(1), GroupMultiplier: floatPtr(1),
+		UltrafastServiceTierApplied: true,
+	})
+	if ultrafast.Input != "0.015" || ultrafast.Output != "0.054" || ultrafast.CacheRead != "0.0036" {
+		t.Fatalf("ultrafast 应走 ultrafast 价，实际 %+v", ultrafast)
+	}
+
+	fallbackPrice := []byte(`{"input_cost_per_token":0.000003,"input_cost_per_token_priority":0.000009,
+		"input_cost_per_token_ultrafast":0.000015,"output_cost_per_token":0.000004,
+		"output_cost_per_token_priority":0.000009}`)
+	fallback := computeCost(t, fallbackPrice, CostInput{
+		Usage: usage, ProviderMultiplier: floatPtr(1), GroupMultiplier: floatPtr(1),
+		UltrafastServiceTierApplied: true,
+	})
+	if fallback.Output != "0.009" {
+		t.Fatalf("缺 ultrafast 输出价时应回落 priority 价 0.009，实际 %s", fallback.Output)
+	}
+}
+
 // 图片 token 与文本 token 并列成段：有图片单价就用图片价，没有才回落文本价；
 // 两个方向都不并入文本 token 计数。
 func TestComputeCostBillsImageTokensAtImageRate(t *testing.T) {

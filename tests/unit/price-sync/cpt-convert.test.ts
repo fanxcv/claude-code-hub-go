@@ -515,4 +515,23 @@ describe("convertCptTable", () => {
     );
     expect(Object.keys(converted.models)).toEqual([]);
   });
+
+  it("maps ultrafast service tier tracks to ultrafast fields", () => {
+    const node = convertCptVariant(
+      claudeVariant({
+        tracks: [
+          {
+            label: "ultrafast",
+            factor: "1",
+            charge_factors: { prompt: "3", completion: "3", cache_read: "3" },
+            triggers: [{ kind: "body_matches", field: "service_tier", pattern: "^ultrafast$" }],
+          },
+          { label: "standard", factor: "1", triggers: [] },
+        ],
+      })
+    );
+    expect(node?.input_cost_per_token_ultrafast).toBeCloseTo(9e-6, 12);
+    expect(node?.output_cost_per_token_ultrafast).toBeCloseTo(4.5e-5, 12);
+    expect(node?.cache_read_input_token_cost_ultrafast).toBeCloseTo(9e-7, 12);
+  });
 });

@@ -42,7 +42,10 @@ import {
   isProviderFinalized,
   shouldShowCostBadgeInCell,
 } from "@/lib/utils/provider-chain-formatter";
-import { hasPriorityServiceTierSpecialSetting } from "@/lib/utils/special-settings";
+import {
+  hasPriorityServiceTierSpecialSetting,
+  hasUltrafastServiceTierSpecialSetting,
+} from "@/lib/utils/special-settings";
 import type { BillingModelSource } from "@/types/system-config";
 import type { UsageLogRow, UsageLogsBatchResult } from "@/types/usage-logs";
 import { useViewportTableHeight } from "../_hooks/use-viewport-table-height";
@@ -1517,8 +1520,21 @@ export function VirtualizedLogsTable({
                                 <span className="cursor-help inline-flex items-center gap-1">
                                   {formatCurrency(log.costUsd, currencyCode, 6)}
                                   {(() => {
-                                    const hasFast = hasPriorityServiceTierSpecialSetting(
+                                    const hasUltrafast = hasUltrafastServiceTierSpecialSetting(
                                       log.specialSettings
+                                    );
+                                    const hasFast =
+                                      hasUltrafast ||
+                                      hasPriorityServiceTierSpecialSetting(log.specialSettings);
+                                    const fastLabel = t(
+                                      hasUltrafast
+                                        ? "logs.billingDetails.ultrafast"
+                                        : "logs.billingDetails.fast"
+                                    );
+                                    const fastTitle = t(
+                                      hasUltrafast
+                                        ? "logs.billingDetails.ultrafastPriority"
+                                        : "logs.billingDetails.fastPriority"
                                     );
                                     const hasContext1m = Boolean(log.context1mApplied);
                                     if (hasFast && hasContext1m) {
@@ -1527,12 +1543,12 @@ export function VirtualizedLogsTable({
                                           variant="outline"
                                           className="gap-0 px-0.5 text-[9px] leading-3"
                                           title={t("logs.billingDetails.combinedFastContext", {
-                                            fast: t("logs.billingDetails.fast"),
+                                            fast: fastLabel,
                                             context: "1M",
                                           })}
                                         >
                                           <span className="text-orange-700 dark:text-orange-300">
-                                            {t("logs.billingDetails.fast")}
+                                            {fastLabel}
                                           </span>
                                           <span className="text-muted-foreground">·</span>
                                           <span className="text-purple-700 dark:text-purple-300">
@@ -1547,9 +1563,9 @@ export function VirtualizedLogsTable({
                                           <Badge
                                             variant="outline"
                                             className="text-[10px] leading-tight px-1 bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-950/30 dark:text-orange-300 dark:border-orange-800"
-                                            title={t("logs.billingDetails.fastPriority")}
+                                            title={fastTitle}
                                           >
-                                            {t("logs.billingDetails.fast")}
+                                            {fastLabel}
                                           </Badge>
                                         )}
                                         {hasContext1m && (
