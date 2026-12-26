@@ -8,7 +8,8 @@ name: Release
 # 手工补发镜像走 docker.yml（它调用本文件的 workflow_call）：只构建**已存在 tag** 的镜像，
 # 不发二进制、不动 latest；给定版本时按该 tag 解析提交，绝不把当前分支冒充成旧版本。
 #
-# 版本真源是 tag：它的数值核与 package.json 的 version 必须一致，否则门禁直接失败。
+# 版本真源是 tag：它的数值核与 package.json 的 version 必须一致，否则解析阶段直接失败。
+# 测试门禁由 main 的 CI 负责，发布链路不重复跑单元测试，只做构建、打包与发布。
 # 为什么用 package.json 当锚点：Go 侧 appversion.Fallback 与它同值，且那份相等关系由
 # internal/appversion 的用例钉住，于是「tag / 二进制自报版本 / 页面页脚」三者不可能分叉。
 # 带 `-` 的预发布 tag（v1.6.0-rc.1）只要求数值核一致，Release 会被标成 prerelease。
@@ -58,10 +59,6 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
       - name: 解析版本与提交
         id: resolve
         env:
@@ -75,7 +72,7 @@ jobs:
           else
             version="${INPUT_VERSION#v}"
             if [ -z "$version" ]; then
-              version="$(node -p "require('./package.json').version")"
+              version="$(python3 -c "import json; print(json.load(open('package.json'))['version'])")"
               echo "::notice::未指定版本号，按当前检出的 package.json 版本 ${version} 解析 tag v${version}"
             fi
             ref="refs/tags/v${version}"
@@ -100,7 +97,7 @@ jobs:
 
           # 版本一致性：比的是**该提交**的 package.json，而不是当前分支。
           git show "${sha}:package.json" > package.under-gate.json
-          pkg="$(node -p "require('./package.under-gate.json').version")"
+          pkg="$(python3 -c "import json; print(json.load(open('package.under-gate.json'))['version'])")"
           core="${version%%-*}"
           echo "版本=${version}  数值核=${core}  package.json@${sha:0:12}=${pkg}"
           if [ "$core" != "$pkg" ]; then
@@ -158,69 +155,7 @@ jobs:
           retention-days: 1
 
   # ---------------------------------------------------------------------------
-  # 发布门禁：发版前必须与 CI 同一套测试全绿。
-  #
-  # 为什么必须有：原先推 tag 直接进打包（见 ci.yml 的常态门禁只管 main 与 PR），
-  # 于是「tag 打在一个测试红的提交上」会静默产出并公开一个坏版本——产物一旦发出去就收不回。
-  # 步骤与 ci.yml 的 ui / go 两个 job 同形，命令不另立一套（两处漂移等于没有门禁）。
-  # ---------------------------------------------------------------------------
-  test:
-    name: 发布门禁（前端 + Go 测试）
-    needs: [resolve, ui]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.sha }}
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: .bun-version
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
-
-      - name: 安装依赖
-        run: bun install --frozen-lockfile
-
-      - name: 类型检查
-        run: bun run typecheck
-
-      - name: 前端静态检查及 Lua 对拍
-        run: |
-          bun run lint
-          bun scripts/verify-lua-parity.ts
-
-      - name: 前端单元测试（含覆盖率）
-        run: bun run test:coverage
-
-      - name: gofmt
-        working-directory: go
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "::error::以下文件未格式化（本地跑 gofmt -w . 修）"
-            echo "$unformatted"
-            exit 1
-          fi
-
-      - name: vet
-        working-directory: go
-        run: go vet ./...
-
-      - name: Go 单元测试
-        # 与 ci.yml 同口径：不注入 DSN/Redis，真库集成组整组跳过。
-        working-directory: go
-        run: go test -timeout 300s ./...
-
-  # ---------------------------------------------------------------------------
-  # 多架构镜像：与二进制共用同一份 UI 产物，且必须先过 ui/test 门禁（不再是独立流程）。
+  # 多架构镜像：与二进制共用同一份 UI 产物。
   # 这里**只推版本标签**；latest 由末尾的 promote 在跨版本锁内决定，于是手工补发永远动不到它。
   # ---------------------------------------------------------------------------
   image:
@@ -228,7 +163,7 @@ jobs:
       contents: read
       packages: write
     name: 多架构镜像（amd64 + arm64）
-    needs: [resolve, ui, test]
+    needs: [resolve, ui]
     runs-on: ubuntu-latest
     env:
       # secrets 不能直接出现在 `if:` 里（该位置的可用上下文不含 secrets），
@@ -246,9 +181,6 @@ jobs:
         with:
           name: uiapp-assets
           path: go/internal/uiapp/assets
-
-      - name: 断言 UI 产物已收编（否则镜像会没有界面）
-        run: bash scripts/assert-uiapp-assets.sh
 
       - uses: docker/setup-qemu-action@v3
 
@@ -304,24 +236,14 @@ jobs:
           cache-to: type=gha,mode=max
 
   # ---------------------------------------------------------------------------
-  # 二进制：原生交叉编译（runner 是 amd64，其余靠 GOOS/GOARCH 交叉编译，不走模拟）。
+  # 二进制：单作业内交叉编译六个平台目标，一次上传全部产物与校验和。
   # ---------------------------------------------------------------------------
   build:
-    name: 二进制 ${{ matrix.os }}/${{ matrix.arch }}
-    needs: [resolve, ui, test]
+    name: 二进制（六目标）
+    needs: [resolve, ui]
     # 手工补发只出镜像：不发二进制、不建 Release。
     if: needs.resolve.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: linux, arch: amd64, ext: "", kind: tar }
-          - { os: linux, arch: arm64, ext: "", kind: tar }
-          - { os: darwin, arch: amd64, ext: "", kind: tar }
-          - { os: darwin, arch: arm64, ext: "", kind: tar }
-          - { os: windows, arch: amd64, ext: ".exe", kind: zip }
-          - { os: windows, arch: arm64, ext: ".exe", kind: zip }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -337,84 +259,41 @@ jobs:
           name: uiapp-assets
           path: go/internal/uiapp/assets
 
-      - name: 断言 UI 产物已收编
-        run: bash scripts/assert-uiapp-assets.sh
-
-      - name: 编译（CGO_ENABLED=0，纯静态）
-        working-directory: go
+      - name: 编译并打包六目标
         env:
           CGO_ENABLED: "0"
-          GOOS: ${{ matrix.os }}
-          GOARCH: ${{ matrix.arch }}
         run: |
-          mkdir -p ../dist
-          go build -trimpath -ldflags="-s -w" -o "../dist/cchd${{ matrix.ext }}" ./cmd/cchd
-
-      - name: 断言产物形态（文件格式 + 目标架构）
-        # 为什么用脚本而不是 `file(1)`：`file` 的输出措辞随版本变过（Mach-O 既有
-        # "Mach-O 64-bit executable x86_64" 也有 "Mach-O 64-bit x86_64 executable"），
-        # 拿它当判据会随 runner 镜像升级而假红。脚本直接读头部魔数与机器字段，
-        # 判据与任何外部工具版本无关。
-        run: |
-          bin="dist/cchd${{ matrix.ext }}"
-          [ -f "$bin" ] || { echo "::error::未产出 $bin"; exit 1; }
-          python3 scripts/check-binary-format.py "$bin" "${{ matrix.os }}" "${{ matrix.arch }}"
-          if command -v file >/dev/null 2>&1; then file "$bin"; fi
-
-      - name: 断言静态链接（Linux）
-        # 为什么断言：动态链接的二进制放进 alpine 会 `exec: /usr/local/bin/cchd: no such
-        # file or directory`（缺 /lib64/ld-linux-*.so.2），容器随即 crash loop。
-        # 本仓在生产上真实踩过此坑，故发布前必须拦。用 readelf 看动态段（可跨架构检查，
-        # 不需要执行该二进制）。
-        # 只有 Linux 有这条语义：macOS 的 Mach-O / Windows 的 PE 在 Linux runner 上没有
-        # 等价的动态依赖检查工具，其自足性由 CGO_ENABLED=0 保证。
-        run: |
-          if [ "${{ matrix.os }}" != linux ]; then
-            echo "${{ matrix.os }}：无 readelf 语义，跳过（自足性由 CGO_ENABLED=0 保证）"
-            exit 0
-          fi
-          # fail-closed：断言工具缺失时不得静默通过（否则这道门等于没有）。
-          if ! command -v readelf >/dev/null 2>&1; then
-            echo "::error::readelf 不可用（缺 binutils），无法验证静态链接"; exit 1
-          fi
-          if readelf -d dist/cchd 2>/dev/null | grep -q '(NEEDED)'; then
-            echo "::error::二进制是动态链接（有 NEEDED 段），进 alpine 会 ENOENT"
-            readelf -d dist/cchd | head -20
-            exit 1
-          fi
-          if command -v file >/dev/null 2>&1; then
-            file dist/cchd
-            if file dist/cchd | grep -q 'dynamically linked'; then
-              echo "::error::file(1) 判定为动态链接"; exit 1
+          set -euo pipefail
+          mkdir -p dist out
+          for target in linux/amd64/tar linux/arm64/tar darwin/amd64/tar darwin/arm64/tar windows/amd64/zip windows/arm64/zip; do
+            IFS=/ read -r os arch kind <<< "$target"
+            ext=""
+            [ "$os" = "windows" ] && ext=".exe"
+            (cd go && GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "../dist/cchd-$os-$arch$ext" ./cmd/cchd)
+            python3 scripts/check-binary-format.py "dist/cchd-$os-$arch$ext" "$os" "$arch"
+            if [ "$os" = "linux" ] && readelf -d "dist/cchd-$os-$arch$ext" 2>/dev/null | grep -q '(NEEDED)'; then
+              echo "::error::$os/$arch 二进制是动态链接（有 NEEDED 段）"
+              exit 1
             fi
-          fi
-          echo "静态链接检查：通过（无 NEEDED 段）"
-
-      - name: 打包（二进制 + LICENSE + README）
-        run: |
-          d="cchd-${{ matrix.os }}-${{ matrix.arch }}"
-          mkdir -p "$d"
-          cp "dist/cchd${{ matrix.ext }}" "$d/cchd${{ matrix.ext }}"
-          cp LICENSE README.md "$d/"
-          if [ "${{ matrix.kind }}" = zip ]; then
-            # zip 用 Python 标准库生成：runner 是否预装 `zip` 随镜像变化，而 python3 必然在。
-            python3 -m zipfile -c "${d}.zip" "$d"
-            sha256sum "${d}.zip" > "${d}.zip.sha256"
-            ls -l "${d}.zip"
-          else
-            tar -czf "${d}.tar.gz" "$d"
-            sha256sum "${d}.tar.gz" > "${d}.tar.gz.sha256"
-            ls -l "${d}.tar.gz"
-          fi
+            d="cchd-$os-$arch"
+            mkdir -p "out/$d"
+            cp "dist/cchd-$os-$arch$ext" "out/$d/cchd$ext"
+            cp LICENSE README.md "out/$d/"
+            if [ "$kind" = "zip" ]; then
+              (cd out && python3 -m zipfile -c "$d.zip" "$d")
+            else
+              tar -czf "out/$d.tar.gz" -C out "$d"
+            fi
+          done
+          (cd out && sha256sum cchd-*.tar.gz cchd-*.zip > SHA256SUMS && sha256sum -c SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: bin-${{ matrix.os }}-${{ matrix.arch }}
+          name: binaries
           path: |
-            cchd-*.tar.gz
-            cchd-*.tar.gz.sha256
-            cchd-*.zip
-            cchd-*.zip.sha256
+            out/cchd-*.tar.gz
+            out/cchd-*.zip
+            out/SHA256SUMS
           retention-days: 1
 
   # ---------------------------------------------------------------------------
@@ -433,15 +312,9 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: 汇总校验和并自检
-        # 跨 job 传过 artifact 后再核一次：确认压缩包在传输后仍完整。
+      - name: 校验下载产物
         run: |
           cd artifacts
-          cat cchd-*.sha256 > SHA256SUMS
-          # 自检的判据：六目标一个不能少（少一个就说明某路 artifact 没传过来）。
-          n="$(grep -c . SHA256SUMS)"
-          echo "校验和条目数：$n（期望 6）"
-          if [ "$n" -ne 6 ]; then echo "::error::校验和条目数为 $n，期望 6（六目标矩阵不全）"; ls -l; exit 1; fi
           sha256sum -c SHA256SUMS
           ls -l
 

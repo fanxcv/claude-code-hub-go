@@ -127,8 +127,7 @@ jobs:
           ./internal/route/... ./internal/session/...
 
 # ---------------------------------------------------------------------------
-# 想在本工作流里跑**真库集成**（PG + Redis）时的配方（本地已验证过该形态；已接线在 integration.yml：
-# 每夜 cron、手动，以及改动 go/** 的 PR）：
+# 真库集成（PG + Redis）的配方（本地已验证；原 integration.yml 已删除，需要时照此手工跑）：
 #
 #   go:
 #     runs-on: ubuntu-latest
