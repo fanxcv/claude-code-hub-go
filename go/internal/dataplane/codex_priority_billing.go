@@ -6,6 +6,7 @@ import (
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/cfgsync"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/guard"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/logx"
 )
@@ -29,8 +30,13 @@ import (
 // 只留字节数与末次用量；该文件属另一 lane。缺失时的行为与 Node 的「响应未返回值」同支：
 // 回退 requested。
 
-// codexPriorityTier 是触发 priority 单价计费的档位字面量（OpenAI 的 service_tier 取值）。
-const codexPriorityTier = "priority"
+// codexPriorityTier / codexFastTier 是触发 priority（Fast Mode）单价计费的档位字面量。
+// OpenAI 于 2026-07-30 将 Priority processing 更名为 Fast mode：priority 与 fast 等价，
+// 上游响应可能返回任一字面量。ultrafast 是独立的高速档，不属于本价格档。
+const (
+	codexPriorityTier = "priority"
+	codexFastTier     = "fast"
+)
 
 // codexPriorityBillingSourceRequested / ...Actual 是设置的两个取值。
 const (
@@ -77,6 +83,26 @@ func parseServiceTierFromResponseText(body []byte) string {
 		if tier, ok := nested["service_tier"].(string); ok && tier != "" {
 			return tier
 		}
+	}
+	return ""
+}
+
+// effectiveRequestedServiceTier 取本次发往上游时实际生效的 service_tier。
+//
+// 不能只看客户端原始正文：供应商级 Service Tier 覆写发生在转换之后，会把客户端未声明
+// （或声明的别的档位）改成 fast/ultrafast。计费若只认客户端原值，则「在 CCH 上手动开
+// fast」的请求永远按标准价结算。出站正文保留到终态（见 Plan.MaterializedBody），优先
+// 读它；正文不可读时回退客户端采集值。
+func effectiveRequestedServiceTier(state *RequestState, plan *forward.Plan) string {
+	if plan != nil {
+		if body := plan.MaterializedBody(); len(body) > 0 {
+			if tier := parseServiceTierFromResponseText(body); tier != "" {
+				return tier
+			}
+		}
+	}
+	if state != nil {
+		return state.requestedServiceTier
 	}
 	return ""
 }
@@ -140,5 +166,5 @@ func (g *codexPriorityGate) applied(ctx context.Context, providerType string, re
 	if g.source(ctx) == codexPriorityBillingSourceActual && actual != "" {
 		tier = actual
 	}
-	return tier == codexPriorityTier
+	return tier == codexPriorityTier || tier == codexFastTier
 }

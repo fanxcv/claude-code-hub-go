@@ -37,7 +37,14 @@ export type CodexParallelToolCallsPreference = "inherit" | "true" | "false";
 // - "false": 强制移除 type="image_generation" 的工具能力
 export type CodexImageGenerationPreference = "inherit" | "true" | "false";
 
-export type CodexServiceTierPreference = "inherit" | "auto" | "default" | "flex" | "priority";
+export type CodexServiceTierPreference =
+  | "inherit"
+  | "auto"
+  | "default"
+  | "flex"
+  | "priority"
+  | "fast"
+  | "ultrafast";
 
 // Codex (Responses API) max_output_tokens override
 // - "inherit": follow client request (default)

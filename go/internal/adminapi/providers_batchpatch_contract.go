@@ -153,7 +153,7 @@ var providerPatchFieldSpecs = []providerPatchFieldSpec{
 	{
 		Field: "codex_service_tier_preference", ProviderKey: "codexServiceTierPreference",
 		ValueKind: patchValueNullableText, Group: providerGroupCodex, Clearable: true, ClearValue: "inherit",
-		Validate: validateEnum("inherit", "auto", "default", "flex", "priority"),
+		Validate: validateEnum("inherit", "auto", "default", "flex", "priority", "fast", "ultrafast"),
 	},
 	{
 		Field: "codex_max_tokens_preference", ProviderKey: "codexMaxTokensPreference",

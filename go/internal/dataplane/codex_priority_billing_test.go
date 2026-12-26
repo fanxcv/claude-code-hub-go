@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/fanxcv/claude-code-hub-go/go/internal/convert"
+	"github.com/fanxcv/claude-code-hub-go/go/internal/forward"
 	"github.com/fanxcv/claude-code-hub-go/go/internal/store"
 )
 
@@ -35,7 +36,10 @@ func TestCodexPriorityBillingTierSelection(t *testing.T) {
 		want         bool
 	}{
 		{name: "requested 档为 priority", source: "requested", providerType: "codex", requested: "priority", want: true},
+		{name: "requested 档为 fast（priority 更名后的等价档）", source: "requested", providerType: "codex", requested: "fast", want: true},
+		{name: "actual 响应返回 fast 同样计 priority 档", source: "actual", providerType: "codex", requested: "priority", actual: "fast", want: true},
 		{name: "requested 档非 priority", source: "requested", providerType: "codex", requested: "flex", want: false},
+		{name: "requested 档为 ultrafast 不计 priority 档", source: "requested", providerType: "codex", requested: "ultrafast", want: false},
 		{name: "requested 来源忽略响应值", source: "requested", providerType: "codex", requested: "flex", actual: "priority", want: false},
 		{name: "actual 来源优先响应值", source: "actual", providerType: "codex", requested: "flex", actual: "priority", want: true},
 		{name: "actual 来源响应缺失回退请求值", source: "actual", providerType: "codex", requested: "priority", actual: "", want: true},
@@ -60,6 +64,40 @@ func TestCodexPriorityBillingTierSelection(t *testing.T) {
 		var nilGate *codexPriorityGate
 		if nilGate.applied(ctx, "codex", "priority", "") {
 			t.Error("nil 门面不该计 priority 档")
+		}
+	})
+}
+
+// TestEffectiveRequestedServiceTierPrefersOutboundOverride 钉住「供应商覆写后的档位才是
+// 计费档位」：客户端未声明时，手动在 CCH 上开 fast 也必须按 Fast mode 计价。
+func TestEffectiveRequestedServiceTierPrefersOutboundOverride(t *testing.T) {
+	gate := newCodexPriorityGate(prioritySettingsStub{source: "requested"}, nil)
+	ctx := context.Background()
+
+	t.Run("客户端未声明档位、供应商覆写为 fast 时按 fast 计费", func(t *testing.T) {
+		state := &RequestState{}
+		plan := &forward.Plan{Body: []byte(`{"model":"gpt-6.1-sol","service_tier":"fast"}`)}
+		got := effectiveRequestedServiceTier(state, plan)
+		if got != "fast" {
+			t.Fatalf("生效档位 = %q，期望 fast", got)
+		}
+		if !gate.applied(ctx, "codex", got, "") {
+			t.Fatal("覆写为 fast 应计 priority 档")
+		}
+	})
+
+	t.Run("覆写覆盖客户端原档位", func(t *testing.T) {
+		state := &RequestState{requestedServiceTier: "default"}
+		plan := &forward.Plan{Body: []byte(`{"model":"gpt-6.1-sol","service_tier":"fast"}`)}
+		if got := effectiveRequestedServiceTier(state, plan); got != "fast" {
+			t.Fatalf("生效档位 = %q，期望 fast", got)
+		}
+	})
+
+	t.Run("无出站正文时回退客户端采集值", func(t *testing.T) {
+		state := &RequestState{requestedServiceTier: "priority"}
+		if got := effectiveRequestedServiceTier(state, nil); got != "priority" {
+			t.Fatalf("回退档位 = %q，期望 priority", got)
 		}
 	})
 }

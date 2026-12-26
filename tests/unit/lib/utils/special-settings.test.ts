@@ -226,6 +226,38 @@ describe("hasPriorityServiceTierSpecialSetting", () => {
     ).toBe(true);
   });
 
+  test("treats fast as the renamed priority tier in actual tier and override changes", () => {
+    expect(
+      hasPriorityServiceTierSpecialSetting([
+        {
+          type: "codex_service_tier_result",
+          scope: "response",
+          hit: true,
+          requestedServiceTier: "fast",
+          actualServiceTier: "fast",
+          billingSourcePreference: null,
+          resolvedFrom: null,
+          effectivePriority: false,
+        },
+      ])
+    ).toBe(true);
+
+    expect(
+      hasPriorityServiceTierSpecialSetting([
+        {
+          type: "provider_parameter_override",
+          scope: "provider",
+          providerId: 1,
+          providerName: "p",
+          providerType: "codex",
+          hit: true,
+          changed: true,
+          changes: [{ path: "service_tier", before: null, after: "fast", changed: true }],
+        },
+      ])
+    ).toBe(true);
+  });
+
   test("returns false when billing follows actual non-priority tier", () => {
     expect(
       hasPriorityServiceTierSpecialSetting([

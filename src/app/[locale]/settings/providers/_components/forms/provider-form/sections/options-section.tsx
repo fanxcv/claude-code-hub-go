@@ -461,7 +461,15 @@ export function OptionsSection({ subSectionRefs }: OptionsSectionProps) {
                             />
                           </SelectTrigger>
                           <SelectContent>
-                            {["inherit", "auto", "default", "flex", "priority"].map((val) => (
+                            {[
+                              "inherit",
+                              "auto",
+                              "default",
+                              "flex",
+                              "priority",
+                              "fast",
+                              "ultrafast",
+                            ].map((val) => (
                               <SelectItem key={val} value={val}>
                                 {t(`sections.routing.codexOverrides.serviceTier.options.${val}`)}
                               </SelectItem>

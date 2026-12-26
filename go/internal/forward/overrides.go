@@ -70,7 +70,7 @@ func (a *ProviderOverrideApplier) Apply(
 	if a == nil || len(body) == 0 {
 		return body, nil
 	}
-	if !hasConfiguredPreference(provider, protocol) && !mayCarryPriorityServiceTier(provider, body) {
+	if !hasConfiguredPreference(provider, protocol) && !mayCarryCodexServiceTier(provider, body) {
 		// 零配置早退：不解析、不拷贝。生产上绝大多数供应商没有任何偏好，而本函数在每次尝试
 		// 都会跑（重试/竞速各一次）——为了「可能什么都不做」把整份正文建树并深拷贝，
 		// 是拿热路径的内存换没发生的改写。
@@ -138,14 +138,25 @@ func hasConfiguredPreference(provider Provider, protocol convert.WireProtocol) b
 	}
 }
 
-// mayCarryPriorityServiceTier 是零配置早退的**例外**：codex 线上「请求自带 service_tier=priority」
-// 即使一个偏好都没配也要写审计条目（Node 的 `beforeServiceTier === "priority"` 分支），
-// 它是 priority 计费口径的取证点。
+// mayCarryCodexServiceTier 是零配置早退的**例外**：codex 线上「请求自带 service_tier 计费档」
+// 即使一个偏好都没配也要写审计条目（Node 的 `beforeServiceTier === "priority"` 分支，
+// 后扩展至更名后的 fast 与独立高速档 ultrafast），它是计费口径的取证点。
 //
 // 为何用字节扫描而不是解析：早退的全部意义就是避开解析。这里只做过近似——正文里没有
-// `"priority"` 字面量就一定不会命中（不会漏），有则白白解析一次（不会错）。
-func mayCarryPriorityServiceTier(provider Provider, body []byte) bool {
-	return provider.Type == convert.ProviderCodex && bytes.Contains(body, []byte(`"priority"`))
+// 这三个字面量就一定不会命中（不会漏），有则白白解析一次（不会错）。
+func mayCarryCodexServiceTier(provider Provider, body []byte) bool {
+	if provider.Type != convert.ProviderCodex {
+		return false
+	}
+	return bytes.Contains(body, []byte(`"priority"`)) ||
+		bytes.Contains(body, []byte(`"fast"`)) ||
+		bytes.Contains(body, []byte(`"ultrafast"`))
+}
+
+// isAuditedCodexServiceTier 报告档位是否属于需留审计的计费档：priority（旧名）、
+// fast（更名后的 Fast mode）与 ultrafast（独立高速档）。
+func isAuditedCodexServiceTier(tier string) bool {
+	return tier == "priority" || tier == "fast" || tier == "ultrafast"
 }
 
 // OverrideAuditEntries 返回本次 Apply 产生的审计条目（实现 OverrideAuditSource）。
@@ -352,7 +363,7 @@ func (a *ProviderOverrideApplier) applyCodex(
 	// （Node 的 `beforeServiceTier === "priority"`）——那是 priority 计费口径的取证点。
 	serviceTierNow, _ := out.StringField("service_tier")
 	if !hasParallelToolCalls && !hasImageGeneration && !hasReasoningEffort && !hasReasoningSummary &&
-		!hasTextVerbosity && !hasServiceTier && serviceTierNow != "priority" {
+		!hasTextVerbosity && !hasServiceTier && !isAuditedCodexServiceTier(serviceTierNow) {
 		return false, nil
 	}
 

@@ -65,7 +65,15 @@ const CODEX_REASONING_SUMMARY_PREFERENCE = z.enum(["inherit", "auto", "detailed"
 const CODEX_TEXT_VERBOSITY_PREFERENCE = z.enum(["inherit", "low", "medium", "high"]);
 const CODEX_PARALLEL_TOOL_CALLS_PREFERENCE = z.enum(["inherit", "true", "false"]);
 const CODEX_IMAGE_GENERATION_PREFERENCE = z.enum(CODEX_IMAGE_GENERATION_PREFERENCE_VALUES);
-const CODEX_SERVICE_TIER_PREFERENCE = z.enum(["inherit", "auto", "default", "flex", "priority"]);
+const CODEX_SERVICE_TIER_PREFERENCE = z.enum([
+  "inherit",
+  "auto",
+  "default",
+  "flex",
+  "priority",
+  "fast",
+  "ultrafast",
+]);
 
 // max_tokens / max_output_tokens 覆写偏好（claude / codex / openai-compatible 共用）
 // Values stored as JSON string: "inherit" or numeric string like "32000"

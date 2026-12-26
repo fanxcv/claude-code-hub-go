@@ -293,7 +293,7 @@ export function hasPriorityServiceTierSpecialSetting(
       codexServiceTierResult.resolvedFrom == null &&
       codexServiceTierResult.actualServiceTier != null
     ) {
-      return codexServiceTierResult.actualServiceTier === "priority";
+      return isCodexFastServiceTier(codexServiceTierResult.actualServiceTier);
     }
     return codexServiceTierResult.effectivePriority;
   }
@@ -303,9 +303,14 @@ export function hasPriorityServiceTierSpecialSetting(
       setting.type === "provider_parameter_override" &&
       setting.providerType === "codex" &&
       setting.changes.some(
-        (change) => change.path === "service_tier" && change.after === "priority"
+        (change) => change.path === "service_tier" && isCodexFastServiceTier(change.after)
       )
   );
+}
+
+// Fast mode 的 service_tier 有两个等价字面量：priority 是 2026-07-30 前的旧名，fast 是新名。
+function isCodexFastServiceTier(tier: unknown): boolean {
+  return tier === "priority" || tier === "fast";
 }
 
 export function getPriorityServiceTierSpecialSetting(

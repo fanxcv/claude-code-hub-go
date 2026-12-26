@@ -623,6 +623,19 @@ func TestCodexScalarPreferences(t *testing.T) {
 	}
 }
 
+func TestCodexServiceTierFastAndUltrafast(t *testing.T) {
+	for _, tier := range []string{"fast", "ultrafast"} {
+		t.Run(tier, func(t *testing.T) {
+			provider := codexOverrideProvider()
+			provider.CodexServiceTierPreference = tier
+			tree, _ := applyOverrides(t, provider, convert.ProtocolOpenAIResponses, `{"model":"gpt-5"}`)
+			if got := fieldJSON(t, tree, "service_tier"); got != `"`+tier+`"` {
+				t.Fatalf("service_tier = %s，期望 %q", got, tier)
+			}
+		})
+	}
+}
+
 func TestCodexReasoningGroupPreservesSiblings(t *testing.T) {
 	provider := codexOverrideProvider()
 	provider.CodexReasoningEffortPreference = "high"
@@ -792,6 +805,21 @@ func TestCodexAuditTrail(t *testing.T) {
 		}
 		if got := changeOf(t, entry, "service_tier")["changed"]; got != false {
 			t.Fatalf("priority 且无覆写时 changed 应为 false: %#v", got)
+		}
+	})
+
+	t.Run("请求自带 fast 或 ultrafast 时即使无偏好也写条目", func(t *testing.T) {
+		for _, tier := range []string{"fast", "ultrafast"} {
+			provider := codexOverrideProvider()
+			_, applier := applyOverrides(t, provider, convert.ProtocolOpenAIResponses,
+				`{"model":"gpt-5","service_tier":"`+tier+`"}`)
+			entry := auditEntryOf(t, applier)
+			if entry["hit"] != true {
+				t.Fatalf("%s 应触发审计: %#v", tier, entry)
+			}
+			if got := changeOf(t, entry, "service_tier")["changed"]; got != false {
+				t.Fatalf("%s 且无覆写时 changed 应为 false: %#v", tier, got)
+			}
 		}
 	})
 

@@ -37,7 +37,7 @@ var (
 	// 布尔偏好用 "true"/"false" 字符串（Node 的 Select 值必须是字符串）。
 	providerCodexBoolPreferences  = []string{"inherit", "true", "false"}
 	providerCodexImageGenerations = providerCodexBoolPreferences
-	providerCodexServiceTiers     = []string{"inherit", "auto", "default", "flex", "priority"}
+	providerCodexServiceTiers     = []string{"inherit", "auto", "default", "flex", "priority", "fast", "ultrafast"}
 	providerGeminiGoogleSearches  = []string{"inherit", "enabled", "disabled"}
 )
 

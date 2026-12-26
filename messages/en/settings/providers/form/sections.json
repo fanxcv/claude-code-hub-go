@@ -243,14 +243,16 @@
         }
       },
       "serviceTier": {
-        "help": "Controls the OpenAI service_tier for Codex (Responses API) requests. \"priority\" corresponds to fast mode. \"inherit\" follows the client request; other values force override service_tier. Unsupported tiers may cause upstream errors.",
+        "help": "Controls the OpenAI service_tier for Codex (Responses API) requests. \"fast\" and \"priority\" select Fast mode (equivalent); \"ultrafast\" selects the Ultra Fast tier. \"inherit\" follows the client request; other values force override service_tier. Unsupported tiers or models may cause upstream errors.",
         "label": "Service Tier Override",
         "options": {
           "auto": "auto (project default)",
           "default": "default (standard)",
+          "fast": "fast (Fast mode)",
           "flex": "flex (best-effort)",
           "inherit": "No override (follow client)",
-          "priority": "priority (fast)"
+          "priority": "priority (legacy Fast mode name)",
+          "ultrafast": "ultrafast (Ultra Fast)"
         }
       },
       "reasoningEffort": {

@@ -410,6 +410,8 @@ func TestProviderPreferenceWriteValidation(t *testing.T) {
 		{field: "codex_text_verbosity_preference", body: `{"codex_text_verbosity_preference":"low"}`},
 		{field: "codex_text_verbosity_preference", body: `{"codex_text_verbosity_preference":"LOUD"}`, wantIssue: true},
 		{field: "codex_service_tier_preference", body: `{"codex_service_tier_preference":"priority"}`},
+		{field: "codex_service_tier_preference", body: `{"codex_service_tier_preference":"fast"}`},
+		{field: "codex_service_tier_preference", body: `{"codex_service_tier_preference":"ultrafast"}`},
 		{field: "codex_service_tier_preference", body: `{"codex_service_tier_preference":"turbo"}`, wantIssue: true},
 		// 布尔偏好用 "true"/"false" 字符串（Node 的 Select 值必须是字符串）
 		{field: "codex_parallel_tool_calls_preference", body: `{"codex_parallel_tool_calls_preference":"true"}`},
